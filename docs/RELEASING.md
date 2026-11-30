@@ -77,7 +77,9 @@ every pull request: an `X.Y.Z` or `X.Y.Z-dev` version, the pins, and no
       ```
       The second line refreshes the lockfiles of the backend templates, which
       depend on the workspace crates by path. Also set the `version` of the
-      BibTeX entry in `README.md`.
+      BibTeX entry in `README.md`, and `extra.version` and `extra.released`
+      in `mkdocs.yml` to `X.Y.Z` (the site's banner then describes the
+      release).
    2. Assemble the changelog fragments into `CHANGELOG.md`:
       ```bash
       pipx run --spec towncrier==26.9.0 towncrier build --version X.Y.Z --date YYYY-MM-DD --yes
@@ -128,8 +130,9 @@ every pull request: an `X.Y.Z` or `X.Y.Z-dev` version, the pins, and no
    cargo set-version --workspace X.Y.(Z+1)-dev
    for t in examples/*-backend-template; do cargo metadata --format-version 1 --manifest-path "$t/Cargo.toml" > /dev/null; done
    ```
-   `CHANGELOG.md` keeps its empty `## [Unreleased]`; `CITATION.cff` and the
-   README BibTeX keep the release.
+   Set `extra.version` in `mkdocs.yml` to the same `-dev` version.
+   `CHANGELOG.md` keeps its empty `## [Unreleased]`; `CITATION.cff`, the
+   README BibTeX and `extra.released` in `mkdocs.yml` keep the release.
 
 ## crates.io
 

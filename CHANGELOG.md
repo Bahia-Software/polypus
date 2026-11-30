@@ -17,8 +17,8 @@ Entries were curated from the Conventional Commits history. Releases before
 
 ### Upgrading from 0.8
 
-Breaking changes are marked **BREAKING** under *Changed* and *Fixed*. Where
-to look first:
+Breaking changes are marked **BREAKING** under *Changed*, *Removed* and
+*Fixed*. Where to look first:
 
 - **Python users.** The native QML API is stricter: a bool or NumPy `bool_`
   where it takes a count or an execution integer (`num_qubits`, `reps`,
@@ -39,9 +39,8 @@ to look first:
   with `PauliSum::new`, `photon_polarization_hamiltonian` returns a `Result`,
   and `PhysicsError` is `#[non_exhaustive]` with new variants (#529, #535).
   `polypus-qml`: `QmlError`, `ValidationError` and `Layer` have new variants
-  (#504, #505, #513, #570, #572, #631). Adjoint derivatives are named by an
-  `AngleRef` instead of a gate position, and `SimError` has a new variant
-  (#561). `OptimizationOutcome` has a `stop_reason` field (#431), `TrainFlow`
+  (#501, #504, #505, #513, #570, #572, #631). `OptimizationOutcome` has a
+  `stop_reason` field (#431), `TrainFlow`
   and `RunCircuitFlow` a `trace` field (`None` keeps the old behaviour), and
   `polypus_sim::MAX_QUBITS` is 40 (#428).
 - **Build.** The `qmio` feature needs Rust 1.89 (`zeromq` 0.7, #383); the
@@ -374,6 +373,12 @@ to look first:
 - **BREAKING (Rust):** `polypus_qml::ValidationError` has two new variants,
   `StronglyEntanglingRangesLength` and `StronglyEntanglingRangeOutOfBounds`,
   so an exhaustive `match` on it outside its crate must handle them (#505).
+- **BREAKING (Rust):** `polypus_qml::Layer` has a new variant,
+  `StronglyEntangling`, so an exhaustive `match` on it outside its crate must
+  handle it (#505).
+- **BREAKING (Rust):** `polypus_qml::QmlError` has a new variant,
+  `NoInputGradient`, so an exhaustive `match` on it outside its crate must
+  handle it (#501).
 - **BREAKING (Rust):** `polypus_qml::ValidationError` has a new variant,
   `NoFeatures`, so an exhaustive `match` on it outside its crate must handle
   it (#513).
@@ -413,9 +418,10 @@ to look first:
   `polypus.EvaluationError` (from `Model.fit`) or `ValueError` (from
   `qml.jacobian`), starts `no exact gradient for this model:` instead of
   `no exact parameter-shift gradient for this model:` (#561).
-- **BREAKING (Rust):** an adjoint derivative is named by an `AngleRef`
-  (`position`, `angle`) instead of a gate position, so a gate with several
-  angles can have one derivative per angle (#561):
+- An adjoint derivative is named by an `AngleRef` (`position`, `angle`)
+  instead of a gate position, so a gate with several angles can have one
+  derivative per angle (#561). The adjoint API is new in this release (#503),
+  so code written against 0.8 is not affected:
   `StatevectorSimulator::adjoint_gradient`'s `wrt`, `AdjointTask::wrt` in
   `polypus-infrastructure` and `AdjointRun::wrt` in `polypus-qml` are
   `&[AngleRef]`/`Vec<AngleRef>`. A Pauli rotation's angle is
@@ -641,8 +647,7 @@ to look first:
 - The documentation site (MkDocs Material) is published at the Pages root,
   with the rustdoc of every crate under `/rust/`. Only the crate index pages
   of the old rustdoc URLs (`.../polypus/<crate>/`) redirect to
-  `.../polypus/rust/<crate>/`; deeper rustdoc links change. The
-  `documentation` link of the `polypus` crate points at its new rustdoc home.
+  `.../polypus/rust/<crate>/`; deeper rustdoc links change.
 - The site takes the Polypus cyan and octopus mark, Inter and JetBrains Mono
   served from the site itself (no third-party font requests), and a new
   landing page with a tabbed quickstart.
