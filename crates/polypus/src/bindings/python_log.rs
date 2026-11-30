@@ -486,6 +486,14 @@ impl Walk {
     /// the same object under every name walked mean that no `polypus` logger
     /// was created since. Neither check runs Python code when the keys are
     /// all strings, as `logging`'s are.
+    ///
+    /// That rests on entries never being removed, which `logging` never does
+    /// but code can (`del logging.Logger.manager.loggerDict[name]`, as some
+    /// test fixtures do to reset logging). An entry removed and a `polypus`
+    /// logger created afterwards keep the size, so the walk is reused without
+    /// the new logger, whose records are filtered by its nearest ancestor's
+    /// levels until the size changes again. That filters some records
+    /// wrongly; it never blocks.
     fn is_current(&self, loggers: &Bound<'_, PyDict>) -> PyResult<bool> {
         if loggers.len() != self.len {
             return Ok(false);
