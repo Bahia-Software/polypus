@@ -80,7 +80,7 @@ expectation_function = polypus.SampleCost(log_likelihood)
 
 `polypus.Rotosolve` needs a fitness that averages a cost per bitstring, so it does not train with a `SampleCost`: `qml.train` raises `polypus.ConfigurationError` (a `ValueError`) before anything runs. It trains the ansatz only, so the feature map's gates are free; see [Rotosolve](training.md#rotosolve).
 
-Integer labels (Python or NumPy ints and bools) reach your function as `int`; if any label is not an integer, all of them arrive as `float` (regression targets). `y_train` is validated before anything runs: a length other than the number of rows, a `NaN`/`inf`, a string or a one-hot row is rejected with the offending index. Without `y_train`, one `expectation_function(bitstring)` is shared by every sample, as before.
+Integer labels (Python or NumPy ints and bools) reach your function as `int`; if any label is not an integer, all of them arrive as `float` (regression targets). `y_train` is validated before anything runs: a length other than the number of rows, a `NaN`/`inf`, a string, a complex number (even a NumPy one with no imaginary part) or a one-hot row is rejected with the offending index. Without `y_train`, one `expectation_function(bitstring)` is shared by every sample, as before.
 
 ### Prediction
 
@@ -142,17 +142,19 @@ Everything after `y` is keyword-only. The execution arguments have defaults (`sh
 
 `Encoder(num_qubits)` and `Ansatz(num_qubits)` declare their width, which must match. Each method appends a layer and returns the same object, so calls chain. A layer that cannot work is rejected where you write it: pooling below two qubits raises `ValueError` at that `.pool(...)`, and the object keeps its previous layers.
 
+A model is also bounded in size, before any circuit is built. It has at most 1 000 000 qubits (`Encoder(num_qubits)` and `Ansatz(num_qubits)` refuse more), and its layers emit at most 4 000 000 gates in all. The layer that would pass that budget raises `ValueError` where you add it, naming the gate count it would reach; a `reps` so large that the count does not even fit in 64 bits gets its own message. Encoders count their gates for the features they carry, so a model with many features can only pass the budget once it meets the data: in `fit`, `predict` or `run` the error is then a `polypus.ConfigurationError`. The readout's basis change and measurements are not counted. An amplitude encoder emits `2^(n+1) − 3` gates on `n` qubits, so it takes at most 20.
+
 | Layer | Method | Trainable parameters |
 |---|---|---|
 | Angle encoding: feature `j` as a rotation of qubit `j` | `angle_encoder("rx" \| "ry" \| "rz")` | none |
-| Amplitude encoding: up to `2^n` features in the amplitudes (must come first) | `amplitude_encoder()` (`Encoder` only) | none |
+| Amplitude encoding: up to `2^n` features in the amplitudes (must come first; `n` at most 20) | `amplitude_encoder()` (`Encoder` only) | none |
 | Basis encoding: `X` on qubit `j` when feature `j` is `1.0` | `basis_encoder()` | none |
 | IQP (`ZZFeatureMap`) encoding | `iqp_encoder(entanglement="full")` | none |
 | Hardware-efficient block (Qiskit's `TwoLocal`) | `hardware_efficient(reps, rotations=["ry", "rz"], entangler="cx", entanglement="linear", final_rotation_layer=True)` (`Ansatz` only) | one per rotation gate |
 | `RealAmplitudes` | `real_amplitudes(reps)` (`Ansatz` only) | one per rotation gate |
 | PennyLane's `StronglyEntanglingLayers`: per layer, `Rz(φ)`, `Ry(θ)`, `Rz(ω)` (in that order) on every qubit, then an entangler from each qubit `i` to `(i + r) mod n` | `strongly_entangling(reps, ranges=None, entangler="cx")` (`Ansatz` only) | `3·n·reps` (`n`: qubits active at that point) |
 | PennyLane's `SimplifiedTwoDesign`: an `Ry` on every qubit, then per block `CZ` + `Ry` on the even and then the odd pairs | `simplified_two_design(reps)` (`Ansatz` only) | `n + 2·(n − 1)·reps` (`n`: qubits active at that point) |
-| QCNN convolution, one block shared by every pair | `conv("basic" \| "cartan", pairing="alternating")` (`Ansatz` only) | 4 (`"basic"`) or 3 (`"cartan"`) |
+| QCNN convolution, one block shared by every pair; `"odd_pairs"` needs at least 3 active qubits, the other pairings at least 2 | `conv("basic" \| "cartan", pairing="alternating")` (`Ansatz` only) | 4 (`"basic"`) or 3 (`"cartan"`) |
 | QCNN pooling: each pair of active qubits becomes one | `pool("basic", keep="even_positions")` (`Ansatz` only) | 3 |
 
 In `strongly_entangling`, `ranges` gives each layer's `r`: one per layer, each from `1` to `n − 1`, or `None` for PennyLane's default `r = (layer mod (n − 1)) + 1` (`1, 2, …`). A range outside those bounds, or a count other than `reps`, raises `ValueError` at the call. One active qubit gets no entanglers, only the rotations. The parameters go layer by layer, qubit by qubit, `(φ, θ, ω)` each: PennyLane's `(reps, n, 3)` weights flattened in C order.
@@ -181,7 +183,7 @@ The `Ansatz` may also re-encode the data between its trainable layers (data re-u
 
 ### Training
 
-`model.fit(x, y=None, *, method, loss=None, ...)` takes rows of features (a list or a NumPy array) or a `qml.Dataset`, and any optimizer: `polypus.Adam` gets the exact gradient, and `DE`, `PSO`, `QNG`, `CMAES`, `SPSA` and `polypus.External` work as in `train()`. `polypus.Rotosolve` needs a fitness that is a sinusoid of each parameter, so it takes only `loss="expectation"` and models whose trainable parameters each sit in one rotation: a `conv` or `pool` layer over more than one pair shares its parameters, and `fit` raises `polypus.ConfigurationError` for it before anything runs.
+`model.fit(x, y=None, *, method, loss=None, ...)` takes rows of features (a list or a NumPy array of real numbers: a complex feature or label, even a NumPy one with no imaginary part, is a `TypeError` naming its position) or a `qml.Dataset`, and any optimizer: `polypus.Adam` gets the exact gradient, and `DE`, `PSO`, `QNG`, `CMAES`, `SPSA` and `polypus.External` work as in `train()`. `polypus.Rotosolve` needs a fitness that is a sinusoid of each parameter, so it takes only `loss="expectation"` and models whose trainable parameters each sit in one rotation: a `conv` or `pool` layer over more than one pair shares its parameters, and `fit` raises `polypus.ConfigurationError` for it before anything runs.
 
 | `loss` | Labels | Scores `⟨O₀⟩` (or all `⟨O_k⟩`) as |
 |---|---|---|
@@ -307,7 +309,7 @@ optimizer = torch.optim.Adam(net.parameters(), lr=0.1)
 - **Arguments.** `QuantumLayer(model, *, initial_params=None, seed=None, ...)` takes a `Model` and `qml.expval`'s execution arguments (`shots`, `infrastructure`, `backend`, `exact`, …), which `expval` checks at the first forward pass. Without `initial_params` the parameters start uniform in `[-π, π)`, drawn with PyTorch's generator (`torch.manual_seed` repeats them). `layer.num_params` and `layer.num_observables` (also `model.num_observables`) size the neighbouring layers. For a model trained with `fit` or read with `qml.load`, `polypus.torch.from_trained(trained, ...)` starts from its parameters.
 - **Shapes.** The input is `(batch, features)` and the output `(batch, num_observables)`; a 1-D input is one sample and gives `(num_observables,)`. Each forward pass is one `expval` call with the whole batch, and each backward pass one `vjp` call with the incoming gradient as its cotangent, with respect to what needs a gradient: the parameters, the input (which a layer before it needs), or both.
 - **Inputs.** The gradient with respect to the input needs an angle or IQP encoder, as `qml.jacobian` and `qml.vjp` do: with an amplitude or basis encoder, an input that requires a gradient makes the backward pass raise `polypus.ConfigurationError`. Put such a layer first, or detach its input.
-- **dtype and device.** The quantum computation runs in `float64` on the CPU. The output comes back in the dtype and on the device of the input, and each gradient in its tensor's, so a `float32` network needs no `.double()`; the input is rounded at the boundary. The layer's own parameter is `float64` unless you convert the layer. GPU tensors are moved to the CPU and back; CI does not test that path.
+- **dtype and device.** The quantum computation runs in `float64` on the CPU. The output comes back in the dtype and on the device of the input, and each gradient in its tensor's, so a `float32` network needs no `.double()`; the input is rounded at the boundary. A complex input is a `TypeError`. The layer's own parameter is `float64` unless you convert the layer. GPU tensors are moved to the CPU and back; CI does not test that path.
 - **Seeds.** With `shots`, `seed=` makes training repeatable: every forward and backward pass gets its own seed, derived from `seed` and the number of the forward pass, so two layers built with the same `seed` and fed the same batches give the same values and gradients at every step. That counter is not saved in the `state_dict`: to replay, build a new layer with the same `seed`. A seeded layer is not safe to call from several threads at once. Without `seed`, each call draws its own.
 - **Cost.** Every forward pass and every backward pass opens and closes a backend: two per training step, so on CUNQA two `qraise` allocations per step. Prefer `exact=True` on the local simulator while you develop.
 - **Limits.** No second derivatives (no `create_graph=True` through the layer), no `torch.compile` and no `torch.vmap`. Save the `state_dict`; `copy.deepcopy(layer)` works too.

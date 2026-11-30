@@ -334,7 +334,7 @@ shutdown); `interpreter_unavailable_in_external_maps_to_keyboard_interrupt`,
 (`create_backend_with_a_noise_model_fails_typed_when_attaching_is_forbidden`
 among them); `signal_polling_cancels_when_the_interpreter_is_unavailable` and
 `statevector_cancellation_raises_keyboard_interrupt` in
-`crates/polypus/src/bindings/mod.rs`.
+`crates/polypus/src/bindings/interrupt.rs`.
 An external optimizer: `an_exception_is_recorded_with_its_class`,
 `a_failed_run_calls_neither_method` and
 `an_unavailable_interpreter_is_recorded_without_calling_python` in
@@ -471,7 +471,11 @@ simulator's adjoint gradient (`StatevectorSimulator::adjoint_gradient`)
 differentiates the Pauli rotations and the adjoint-only kinds above, each
 angle through the generator `G = i·(∂U)·U†` of the matrix it simulates (the
 table of generators, `family` in `crates/polypus-sim/src/adjoint.rs`; a
-gate's angles are numbered as `polypus_circuit::AngleRef` documents), and
+gate's angles are numbered in the order `GateInstruction::angles` lists
+them — the one definition of that order in the workspace, which
+`polypus-qml`'s untying also follows, and which
+`c2_angles_follow_the_qasm_argument_order` holds to the OpenQASM 2.0
+argument order; a call of a declared gate has none), and
 steps back through the inverse of every other instruction
 (`Statevector::push_inverse`, which takes `GateInstruction::push_inverse`'s
 table below, the one table of the workspace, and itself only keeps the
@@ -963,11 +967,12 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
   - `EvaluationOracle::evaluate_batch_with_shots(candidates, shots)` has
     `evaluate_batch`'s contract (exactly `candidates.len()` finite values, in
     order) with every circuit measured with `shots` shots. Its default calls
-    `evaluate_batch`, which is exact for an oracle without shots; `VqcOracle`
-    and `QmlOracle` put `shots` in every `CircuitTask` of the batch, every
-    training circuit of each candidate for QML, and the Planner reads them
-    from the tasks. `Arc<T>` and the walltime watch forward it. No optimizer
-    calls it.
+    `evaluate_batch`, which is exact for an oracle without shots; `VqcOracle`,
+    `QmlOracle` and `PauliSumOracle` put `shots` in every `CircuitTask` of the
+    batch, every training circuit of each candidate for QML and every
+    measurement group's circuit of each candidate for a Pauli sum, and the
+    Planner reads them from the tasks. `Arc<T>` and the walltime watch
+    forward it. No optimizer calls it.
   - Seed: the batch is the run's last call to the backend, which gives it a
     sampling stream of its own (C-7), so its shot noise is independent of
     the training's even for a candidate re-evaluated at the position it was
@@ -1030,9 +1035,13 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     shots and the expected candidates) with the error, interrupt, optimizer
     error, failing final batch, its warning and `Some(0)` tests there,
     `a_batch_with_shots_is_forwarded_untimed` in `src/walltime.rs`, the
-    `a_batch_with_shots_puts_them_in_every_task` tests of `VqcOracle` and
-    `QmlOracle` (the shots and the run's seed in every wave), the trait's
-    tests in
+    `a_batch_with_shots_puts_them_in_every_task` tests of `VqcOracle`,
+    `QmlOracle` and `PauliSumOracle` (the shots and the run's seed in every
+    wave), `a_final_shots_batch_does_not_repeat_the_training_noise` and
+    `de_trains_h2_to_within_three_sigma_of_fci` in
+    `crates/polypus-evaluation/tests/pauli_sum_h2.rs` (new noise for the
+    same candidate, and a final batch through `TrainFlow` that does not
+    repeat `best_fitness`), the trait's tests in
     `crates/polypus-optimizers/src/objective.rs`, and
     `tests/python/test_final_shots.py` (the `ValueError`s and `TypeError`s
     before the CUNQA seam, the final batch of every optimizer through both
@@ -1144,7 +1153,7 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     `TypeError` for any other value; an exception recorded as itself; a
     failed run not calling Python; the `TypeError` for a non-callable) and
     `a_callback_is_checked_after_final_shots_and_before_the_backend` in
-    `bindings/mod.rs`, `tests/python/test_callback.py` (the `TypeError`
+    `bindings/entry_tests.rs`, `tests/python/test_callback.py` (the `TypeError`
     before the CUNQA seam in all three entry points and after `final_shots`;
     keyword-only; one call per iteration for every optimizer through `train`,
     `qml.train` and `Model.fit`, with `evaluations` equal to the circuits
@@ -2076,9 +2085,10 @@ counts and a mocked-backend `qml.train` on any platform, native `train`
 trajectories on the fixture's build only, opt-in with
 `POLYPUS_DETERMINISM_STRICT=1`, and the same trajectories replayed in a fresh
 process on every CI leg, #407), plus the Rust tests in
-`crates/polypus/src/bindings/mod.rs` (native seed round-trip through
-`run_quantum_circuit`, the `qmio` rejection path, the seed-resolution
-precedence / optimizer determinism, the default-seed entropy-failure path
+`crates/polypus/src/bindings/run.rs` (native seed round-trip through
+`run_quantum_circuit`, the `qmio` rejection path) and
+`crates/polypus/src/bindings/seeds.rs` (the seed-resolution precedence /
+optimizer determinism, the default-seed entropy-failure path
 (`seed_or_entropy`, `resolve_optimizer_seed`), and the run-id entropy-failure
 path and id format (`unique_id_from`)), `crates/polypus/src/exceptions.rs`
 (the entropy-failure `polypus.BackendError` mapping),
@@ -2126,10 +2136,12 @@ labels.
 - **Labels.** `y_train` (keyword-only, optional) holds **exactly one label per
   `x_train` row**, in row order, because the oracle pairs circuits with labels by
   position; a mismatch is a `ValueError` naming both counts. Each label is a
-  single finite number: a `str`, another non-number or a nested row (one-hot,
-  column vector) is a `TypeError`, and `NaN`/`inf` a `ValueError`, each naming the
-  0-based index. All-integer labels reach the objective as `int`, otherwise all as
-  `float`. With labels, `expectation_function` must be a callable
+  single finite real number: a `str`, a complex number (Python's or NumPy's,
+  whatever its imaginary part, refused by its type before `float()` could drop
+  that part), another non-number or a nested row (one-hot, column vector) is a
+  `TypeError`, and `NaN`/`inf` a `ValueError`, each naming the 0-based index.
+  All-integer labels reach the objective as `int`, otherwise all as `float`.
+  With labels, `expectation_function` must be a callable
   `(bitstring, label) -> float`, a `polypus.CachedCost(callable)` or a
   `polypus.SampleCost((counts, label) -> float)`; a `Qubo`/`Ising` is a
   `TypeError`, and so is a `SampleCost` without labels. These checks run before
@@ -2153,7 +2165,9 @@ than the feature map, a feature value Qiskit rejects) is raised as
 #218).
 
 **Enforcing test:** `tests/python/test_qml_train_validation.py` (every rejection,
-with nothing executed), `tests/python/test_qml_supervised.py` (each sample's
+with nothing executed, NumPy's complex labels included), the `extract_labels_*`
+unit tests in `crates/polypus/src/bindings/extract.rs` (the label checks, a
+complex label included), `tests/python/test_qml_supervised.py` (each sample's
 counts meet its own label; the objective calling convention) and
 `tests/python/test_qml_predict.py` (the inference agreements) and
 `tests/python/test_qml_native.py` (native pieces rejected by both).
@@ -2508,11 +2522,12 @@ batching and distribution are the oracle's concern.
     `cu`/`cu3` relative to the control included, `u0` with derivative `0`. A
     model with one is built like any other; its occurrences are its trainable
     angles, numbered in gate order and, within a gate, in angle order
-    (`AngleRef`: `θ, φ, λ`, then `cu`'s `γ`; `u2`'s `φ, λ`), and `adjoint_runs`
-    / `gradient_from_adjoint` give its exact gradient — the derivative of the
-    fitness, a parameter several angles share summed — while every
-    parameter-shift method (`num_gradient_circuits`, `gradient_circuits`,
-    `gradient_from_counts`, `gradient_from_probabilities`) fails with
+    (`GateInstruction::angles`: `θ, φ, λ`, then `cu`'s `γ`; `u2`'s `φ, λ`),
+    and `adjoint_runs` / `gradient_from_adjoint` give its exact gradient —
+    the derivative of the fitness, a parameter several angles share summed —
+    while every parameter-shift method (`num_gradient_circuits`,
+    `gradient_circuits`, `gradient_from_counts`,
+    `gradient_from_probabilities`) fails with
     `NoExactGradient`. One that reads the sample, an expression angle, or the
     call of a declared gate still has no exact gradient at all, and that
     error comes first. No layer emits these gates today, so no model built
@@ -2672,8 +2687,8 @@ batching and distribution are the oracle's concern.
   num_features)` compiles encoders alone (no ansatz, no readout) through the
   layers' own `plan` (`plan_layers`, shared with `QuantumModel::compile`), so a
   stack raises the errors it raises in a model (`AmplitudeEncoderNotFirst`,
-  `TooManyFeatures`, `NotEnoughQubits`, …); a layer that reserves parameters is
-  `ValidationError::TrainableLayerInFeatureMap`. Its `circuit(x)` is `U(x)`:
+  `TooManyFeatures`, `NotEnoughQubits`, `ConvNeedsQubits`, …); a layer that
+  reserves parameters is `ValidationError::TrainableLayerInFeatureMap`. Its `circuit(x)` is `U(x)`:
   gate for gate what a model's template emits for those layers, unmeasured, and
   a sample they reject is that `QmlError`. A `FidelityKernel` over the states of
   `x` (rows) and `y` (columns, or `x` again for the symmetric kernel) numbers
@@ -2730,9 +2745,11 @@ that does not depend on the data is checked where it is written, as a plain
 `predict` and `run` below are `polypus.ConfigurationError`):
 
 - each `Encoder`/`Ansatz` builder call re-checks its layers (a misplaced
-  amplitude encoder, pooling below two active qubits, a
-  `strongly_entangling` range out of bounds) and leaves the object as it was
-  when it raises;
+  amplitude encoder, pooling below two active qubits, a convolution whose
+  `pairing` selects no pair (`"odd_pairs"` below three active qubits,
+  `"even_pairs"` and `"alternating"` below two;
+  `ValidationError::ConvNeedsQubits`), a `strongly_entangling` range out of
+  bounds) and leaves the object as it was when it raises;
 - `Model` checks that the `Encoder` and the `Ansatz` have the same width, that
   some layer loads the data, that the layers reserve trainable parameters, and
   that the readout's positions exist among the qubits still active at the end;
@@ -2740,10 +2757,25 @@ that does not depend on the data is checked where it is written, as a plain
   refused at the call, before the layer is checked: `reps`, the
   `num_qubits` of `Encoder`/`Ansatz` (where `0` is refused too, with its own
   message), and a Pauli position, in `Z`/`X`/`Y` and in the
-  `[(pauli, position), …]` list (below). A parameter count that does not fit
-  in a `usize` (a huge `reps`, or any layer after one) is
-  `ValidationError::TooManyParams`. Both are a `ValueError` that leaves the
-  object as it was, never PyO3's `OverflowError` or a panic. A count of
+  `[(pauli, position), …]` list (below). A model has at most
+  `MAX_MODEL_QUBITS` (1 000 000) qubits: `Encoder`/`Ansatz` refuse more at
+  construction, and `compile` (so `qml.load` and the kernel's `FeatureMap`)
+  with `ValidationError::TooManyQubits`. The gates a model's layers emit
+  are counted in each layer's `plan`, before any gate or parameter of it
+  exists, against `MAX_MODEL_GATES` (4 000 000): a layer that takes the
+  model past it is `ValidationError::ModelTooLarge` with
+  `SizeLimit::Budget`, and one whose count does not fit in a `usize` (a
+  huge `reps`) the same variant with `SizeLimit::Overflow`; the two
+  messages differ. Encoders are counted for the feature count `compile` is
+  given: none at the builder; the samples' wherever the model meets data,
+  where the error is that call's own (a `polypus.ConfigurationError` in
+  `fit`, `predict`, `run`, `qml.expval`/`jacobian`/`vjp` and
+  `qml.kernel_matrix`, a `ValueError` in `circuit(x)`). The basis encoder
+  is counted as if every feature were `1.0`; the readout's basis change and
+  measurements are not counted. An amplitude encoder emits `2^(n+1) − 3`
+  gates, so it takes at most 20 qubits. All of these are a `ValueError`
+  that leaves the object as it was, never PyO3's `OverflowError` or a
+  panic. A count of
   another type (a `bool`, a `str`, a `float`) is a `TypeError`; an object
   with `__index__` (a NumPy integer) is the integer it returns, which an
   out-of-range message shows.
@@ -2822,10 +2854,18 @@ is also a `ValueError` (#418), as `train`'s do:
 
 - **Data.** `x` is rows of features or a `polypus.qml.Dataset`; with a
   `Dataset`, `y` is an error (it carries its own labels, or none).
-  Labels from `y` follow C-8's checks; the rows must be non-empty, each with
-  at least one feature (a zero-width row would encode nothing and predict a
-  constant, #513), of equal width and finite. Fewer features than qubits
-  stays accepted.
+  Labels from `y` follow C-8's checks, their messages naming `y`; the rows
+  must be non-empty, each with at least one feature (a zero-width row would
+  encode nothing and predict a constant, #513), of equal width and finite.
+  Fewer features than qubits stays accepted. Every value of `x` is a real
+  number (a `bool` reads as 0 or 1): a complex one, Python's or NumPy's, in
+  any container (a list, a NumPy array of complex dtype, an object array, a
+  0-d array in a list, or a 0-d object array holding one), is a `TypeError`
+  naming its 0-based row and column, whatever its imaginary part, rather than
+  losing its imaginary part (#602).
+  The same holds for every native reader of rows (`predict`, `run`,
+  `qml.Dataset`, the primitives, `qml.kernel_matrix`) and, naming the index,
+  for the labels of `y` and of `qml.Dataset(x, y)`.
 - **Labels and loss.** With labels, `loss` is required and is a supervised
   loss; `"expectation"` (which ignores labels) is an error. Without
   labels (`y=None`, or a `Dataset` built without them), `loss=None` means
@@ -2900,7 +2940,9 @@ the native simulator with the same seed and shots it gives `run([x])`'s counts,
 and its statevector gives `run([x], exact=True)`'s probabilities. `x` is
 checked as a row of `fit`: a feature count the encoders cannot carry, a
 non-finite value or, for the amplitude encoder, a zero sample is a
-`ValueError`; several rows or a `Dataset` is a `TypeError`. These are plain
+`ValueError`; several rows or a `Dataset` is a `TypeError`, and so is a
+complex value, naming its 0-based position in `x` as a row's does (not the
+`TypeError` for what is not one sample). These are plain
 `ValueError`s, as `bind` raises, not `polypus.ConfigurationError`: `circuit`
 builds a circuit and runs nothing, so the same row that `run` rejects with a
 `ConfigurationError` is a `ValueError` here. The model is unchanged, and each
@@ -2920,11 +2962,12 @@ Python, for a training loop of the caller's own:
   by infrastructure, `seed` is drawn when omitted and refused on `qmio` (C-7).
   `vjp`'s `cotangent`, `v`, is rows as lists or tuples, or a NumPy array, of
   shape exactly `(rows, observables)`, the rows of `x` and the model's
-  observables; a complex one is refused rather than losing its imaginary
-  part. Its values are read as `x`'s are, each a real number (a `bool`
+  observables. Its values are read as `x`'s are, each a real number (a `bool`
   included; a real or boolean NumPy dtype is converted to `float64`), so a
-  string, `None` or another object is the `TypeError` `x` raises for it; a
-  `NaN` or an infinity is taken as it is, not refused.
+  string, `None`, another object or a complex value (a complex dtype, or a
+  complex number in an object array) is the `TypeError` `x` raises for it,
+  rather than losing its imaginary part; a `NaN` or an infinity is taken as
+  it is, not refused.
 - **Results.** `float64` `numpy.ndarray`s, C-contiguous, rows in row order:
   `expval` → `(rows, observables)` with every readout observable, whatever the
   decision (one column per class for `"argmax"`, the weighted sum for an
@@ -2985,13 +3028,15 @@ Python, for a training loop of the caller's own:
   of them (for `vjp`'s `"params"`, which sums over the rows, their sum, to
   rounding: the rows are summed in row order whatever the blocks).
 - **Checks.** Every one runs before a backend exists and raises
-  `polypus.ConfigurationError`, the cotangent's values excepted (`x`'s
-  `TypeError`, below), in order: `wrt`; `shots` and `n_qpus`, the
-  CUNQA allocation and `exact`; the rows against the model; `params`; for
-  `vjp`, the `cotangent` (its rows not ragged, real, then its shape, the
-  error naming the expected and the received one; then each value read as a
-  number, a `TypeError` as for `x`); the model and rows against `wrt` ((g)'s
-  errors); a `seed` on `qmio`. The `TypeError` for `model` comes first. Only
+  `polypus.ConfigurationError`, the `TypeError`s of `x`'s and the
+  cotangent's values excepted (below), in order: `wrt`; `shots` and
+  `n_qpus`, the CUNQA allocation and `exact`; the rows (each value read as a
+  real number, a complex one `x`'s `TypeError`), then the rows against the
+  model; `params`; for `vjp`, the `cotangent` (its rows not ragged; a complex
+  dtype, `x`'s `TypeError`; then its shape, the error naming the expected and
+  the received one; then each value read as a number, a `TypeError` as for
+  `x`); the model and rows against `wrt` ((g)'s errors); a `seed` on `qmio`.
+  The `TypeError` for `model` comes first. Only
   NumPy's `ValueError` becomes the cotangent's `ConfigurationError`; any other
   exception of NumPy's (a `MemoryError`) propagates as it is.
 
@@ -3048,11 +3093,13 @@ seed=None, exact=False)` exposes (h) to Python:
 - **Checks.** The `TypeError` for `encoder` comes first. Then each of these is
   a `polypus.ConfigurationError` raised before a backend exists, in order:
   `shots` and `n_qpus`, the CUNQA allocation and `exact`; the rows of `x1`
-  (empty, zero-width, ragged, non-finite), an `Encoder` with no layers, the
-  feature count against the encoder and every sample the encoders reject (a
-  zero sample for amplitude encoding, a non-binary one for basis encoding);
-  the same for `x2`, whose rows must be as wide as `x1`'s; a matrix too large;
-  a `seed` on `qmio`. The messages name `x1` or `x2`.
+  (a complex value, read before the other checks of the rows, is `x`'s
+  `TypeError` naming `x1` and its position; then empty, zero-width, ragged,
+  non-finite), an `Encoder` with no layers, the feature count against the
+  encoder and every sample the encoders reject (a zero sample for amplitude
+  encoding, a non-binary one for basis encoding); the same for `x2`, whose
+  rows must be as wide as `x1`'s; a matrix too large; a `seed` on `qmio`. The
+  messages name `x1` or `x2`.
 
 **The PyTorch layer (`polypus.torch`).** `polypus.torch.QuantumLayer(model, *,
 initial_params=None, <qml.expval's execution arguments>)` is a
@@ -3094,7 +3141,9 @@ above.
 - **dtype and device.** The computation is `float64` on the CPU: the input and
   parameter are converted at the boundary; the output comes back in the
   input's dtype (`float64` for a non-floating input) and device, each gradient
-  in its tensor's dtype and device.
+  in its tensor's dtype and device. A complex input is a `TypeError`, after the
+  one for an input that is not a tensor and before the shape's `ValueError`,
+  and before `qml.expval` is called (#602).
 - **Seeds (C-7).** With `seed=s`, forward pass `n` (counted per layer from 0,
   not in the `state_dict`, so not thread-safe) calls `expval` with
   `SeedSequence([s, n, 0]).generate_state(1, uint64)[0] & (2**63 - 1)` (below
@@ -3237,6 +3286,11 @@ reads, a JSON file shared with the `polypus-qml` crate's `TrainedModel`:
   shaped cotangent, a row that cannot be combined leaving the others bit for
   bit, the cotangent taking exactly the values `x` takes, NumPy's other
   errors propagating, every rejection),
+  `test_qml_native_complex.py` (a complex value refused with a `TypeError`
+  naming its position, and no `ComplexWarning`, by every native reader of
+  `x`, `x1`/`x2` and `y`, in every container, whatever its imaginary part;
+  `x` read before the cotangent; a `bool` still 0 or 1; the other rejections
+  of `x` unchanged),
   `test_qml_native_kernel.py` (`qml.kernel_matrix`: types, shape and
   contiguity, every encoder against a NumPy closed form and Qiskit's own
   statevectors, symmetry bit for bit, the executed diagonal, PSD, the circuits
