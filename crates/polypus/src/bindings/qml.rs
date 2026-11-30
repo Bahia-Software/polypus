@@ -1327,7 +1327,7 @@ impl Model {
         exact: bool,
         batch_size: Option<BatchSizeArg>,
         initial_point: Option<Vec<f64>>,
-        final_shots: Option<Bound<'py, PyAny>>,
+        final_shots: Option<UnsignedArg<u32>>,
         callback: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let start = Instant::now();

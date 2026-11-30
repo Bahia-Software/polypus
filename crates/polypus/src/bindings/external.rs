@@ -20,7 +20,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyList};
 use pyo3::{PyTraverseError, PyVisit};
 
-use super::extract::is_numpy_bool;
+use super::extract::{is_numpy_bool, UnsignedArg};
 use crate::evaluation::{EvaluationError, OracleErrorSlot};
 use crate::infrastructure::{attach_or, InterpreterUnavailable};
 use polypus_optimizers::{AskTell, AskTellError};
@@ -72,10 +72,12 @@ use polypus_optimizers::{AskTell, AskTellError};
 /// counts each run's evaluations on their own. Two runs at the same time must
 /// not share one optimizer.
 ///
-/// `max_evaluations` must be an integer `>= 1`: a smaller one raises
-/// `ValueError`, and a value that is not an integer (a `bool` or a `float`
-/// too) `TypeError`; an `optimizer` without callable `ask` and `tell` raises
-/// `TypeError`. Both are checked here and whenever they are set.
+/// `max_evaluations` must be an integer from 1 to 2⁶⁴ − 1: another one raises
+/// `ValueError` (`polypus.ConfigurationError`) naming the integer (a NumPy
+/// integer by the integer it holds), and a value that is not an integer (a
+/// `bool`, NumPy's `bool_` or a `float` too) `TypeError`; an `optimizer`
+/// without callable `ask` and `tell` raises `TypeError`. Both are checked here
+/// and whenever they are set.
 ///
 /// `External` takes part in Python's garbage collection, so an optimizer that
 /// refers back to its `External` (a cycle) is freed with it.
@@ -89,9 +91,12 @@ pub struct External {
 impl External {
     #[new]
     #[pyo3(signature = (optimizer, max_evaluations))]
-    pub fn new(optimizer: Bound<'_, PyAny>, max_evaluations: Bound<'_, PyAny>) -> PyResult<Self> {
+    pub(crate) fn new(
+        optimizer: Bound<'_, PyAny>,
+        max_evaluations: UnsignedArg<u64>,
+    ) -> PyResult<Self> {
         check_optimizer(&optimizer)?;
-        let max_evaluations = parse_max_evaluations(&max_evaluations)?;
+        let max_evaluations = checked_max_evaluations(&max_evaluations)?;
         Ok(External {
             optimizer: optimizer.unbind(),
             max_evaluations,
@@ -118,8 +123,8 @@ impl External {
     }
 
     #[setter]
-    fn set_max_evaluations(&mut self, max_evaluations: Bound<'_, PyAny>) -> PyResult<()> {
-        self.max_evaluations = parse_max_evaluations(&max_evaluations)?;
+    fn set_max_evaluations(&mut self, max_evaluations: UnsignedArg<u64>) -> PyResult<()> {
+        self.max_evaluations = checked_max_evaluations(&max_evaluations)?;
         Ok(())
     }
 
@@ -190,13 +195,13 @@ fn check_optimizer(optimizer: &Bound<'_, PyAny>) -> PyResult<()> {
 }
 
 /// `max_evaluations` as a `u64`: an integer from 1 to 2⁶⁴ − 1, otherwise
-/// `ValueError`, or `TypeError` for a value that is not an integer (see
-/// [`positive_index`](super::optimizer::positive_index)).
-fn parse_max_evaluations(value: &Bound<'_, PyAny>) -> PyResult<u64> {
-    let index = super::optimizer::positive_index(value, "max_evaluations")?;
-    index
-        .extract::<u64>()
-        .map_err(|_| super::optimizer::too_large(value, "max_evaluations", u64::MAX))
+/// `polypus.ConfigurationError` naming the integer. Its `TypeError` (a
+/// `bool`, a `float`…) was raised as the argument was read ([`UnsignedArg`]),
+/// as for `final_shots`.
+fn checked_max_evaluations(value: &UnsignedArg<u64>) -> PyResult<u64> {
+    value
+        .at_least_one("max_evaluations", u64::MAX)
+        .map_err(crate::exceptions::configuration_error)
 }
 
 /// The [`AskTell`] that calls a Python object's `ask()` and `tell()`.
@@ -468,11 +473,8 @@ class Scripted:
 ";
 
     fn py_ask_tell(optimizer: &Bound<'_, PyAny>, errors: &OracleErrorSlot) -> PyAskTell {
-        let external = External::new(
-            optimizer.clone(),
-            10_i64.into_pyobject(optimizer.py()).unwrap().into_any(),
-        )
-        .expect("a valid External");
+        let external =
+            External::new(optimizer.clone(), UnsignedArg::of(10)).expect("a valid External");
         external
             .for_run(optimizer.py(), 2, errors, "external-test")
             .1
@@ -757,67 +759,88 @@ class Counted:
         Python::attach(|py| {
             let module = module(py, SCRIPTED, "external_config");
             let optimizer = module.getattr("Scripted").unwrap().call1(((),)).unwrap();
-            // An integer out of range is a `ValueError`, anything else a
-            // `TypeError`, as an integer argument's.
-            for (bad, is_an_integer) in [
-                ("0", true),
-                ("-3", true),
-                ("2**64", true),
-                ("True", false),
-                ("4.0", false),
-                ("'7'", false),
-                ("None", false),
+            // Built from Python, as a user builds it: an integer out of range
+            // is a `ValueError` naming it, anything else the `TypeError` of
+            // reading an integer argument (C-11).
+            let class = py.get_type::<External>();
+            for (bad, message) in [
+                ("0", Some("max_evaluations must be an integer >= 1, got 0")),
+                (
+                    "-3",
+                    Some("max_evaluations must be an integer >= 1, got -3"),
+                ),
+                (
+                    "2**64",
+                    Some(
+                        "max_evaluations must be at most 18446744073709551615, \
+                         got 18446744073709551616",
+                    ),
+                ),
+                ("True", None),
+                ("4.0", None),
+                ("'7'", None),
+                ("None", None),
             ] {
                 let code = CString::new(bad).unwrap();
                 let value = py.eval(&code, None, None).unwrap();
-                let err = External::new(optimizer.clone(), value)
+                let err = class
+                    .call1((optimizer.clone(), value))
                     .err()
                     .unwrap_or_else(|| panic!("{bad} must be rejected"));
-                if is_an_integer {
-                    assert!(err.is_instance_of::<PyValueError>(py), "{bad}: {err}");
-                } else {
-                    assert!(err.is_instance_of::<PyTypeError>(py), "{bad}: {err}");
+                match message {
+                    Some(message) => {
+                        assert!(err.is_instance_of::<PyValueError>(py), "{bad}: {err}");
+                        assert_eq!(err.value(py).to_string(), message, "{bad}");
+                    }
+                    None => assert!(err.is_instance_of::<PyTypeError>(py), "{bad}: {err}"),
                 }
-                assert!(
-                    err.value(py)
-                        .to_string()
-                        .starts_with("max_evaluations must be"),
-                    "{bad}: {err}"
-                );
             }
+            let err = class.call1((optimizer.clone(), true)).unwrap_err();
+            assert_eq!(
+                err.value(py).to_string(),
+                "expected an integer, got a bool (True)"
+            );
             let largest = py.eval(c"2**64 - 1", None, None).unwrap();
-            let external = External::new(optimizer.clone(), largest).expect("the largest u64");
-            assert_eq!(external.max_evaluations, u64::MAX);
+            let external = class
+                .call1((optimizer.clone(), largest))
+                .expect("the largest u64");
+            assert_eq!(
+                external
+                    .cast::<External>()
+                    .unwrap()
+                    .borrow()
+                    .max_evaluations,
+                u64::MAX
+            );
 
             let class = module.getattr("Scripted").unwrap();
             let builtins = PyModule::import(py, "builtins").unwrap();
             let object = builtins.getattr("object").unwrap().call0().unwrap();
             for not_an_optimizer in [object, 3_i32.into_pyobject(py).unwrap().into_any()] {
-                let err = External::new(
-                    not_an_optimizer,
-                    5_i32.into_pyobject(py).unwrap().into_any(),
-                )
-                .err()
-                .expect("no ask/tell");
+                let err = External::new(not_an_optimizer, UnsignedArg::of(5))
+                    .err()
+                    .expect("no ask/tell");
                 assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
                 assert!(err.to_string().contains("callable ask()"), "{err}");
             }
             // The class itself has the methods, as functions: accepted here, it
             // fails when called, as any wrong `ask()` does.
-            assert!(External::new(class, 5_i32.into_pyobject(py).unwrap().into_any()).is_ok());
+            assert!(External::new(class, UnsignedArg::of(5)).is_ok());
 
             // The setters check the same, and leave the value unchanged.
             let external = Bound::new(
                 py,
-                External::new(
-                    optimizer.clone(),
-                    5_i32.into_pyobject(py).unwrap().into_any(),
-                )
-                .unwrap(),
+                External::new(optimizer.clone(), UnsignedArg::of(5)).unwrap(),
             )
             .unwrap();
             let err = external.setattr("max_evaluations", 0).unwrap_err();
             assert!(err.is_instance_of::<PyValueError>(py), "{err}");
+            let err = external.setattr("max_evaluations", true).unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+            assert_eq!(
+                err.value(py).to_string(),
+                "expected an integer, got a bool (True)"
+            );
             let err = external.setattr("optimizer", 3).unwrap_err();
             assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
             let read: u64 = external

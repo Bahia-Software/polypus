@@ -228,8 +228,8 @@ const CUNQA_AT_LEAST_ONE: &str = ">= 1 for the 'cunqa' infrastructure";
 /// What a negative `seed` must be, in the words of `polypus.torch`'s check.
 const SEED_LOWEST: &str = "an integer >= 0 or None";
 
-/// `shots` and `n_qpus` checked as every native entry point checks them, one
-/// after the other: `shots` within a `u32` (a negative one with the message
+/// `shots` and `n_qpus` checked as every entry point checks them, one after
+/// the other: `shots` within a `u32` (a negative one with the message
 /// of `0`), then `>= 1` ([`validate_shots_and_qpus`]), then `n_qpus` the same
 /// way. Each refusal a `polypus.ConfigurationError` naming the argument and
 /// the value.
@@ -249,14 +249,14 @@ pub(super) fn checked_shots_and_qpus(
     Ok((shots, n_qpus))
 }
 
-/// `nodes` and `cores_per_qpu` checked as every native entry point checks
-/// them, one after the other: each within a `u32` on any infrastructure, then
-/// its part of the CUNQA allocation ([`validate_cunqa_allocation`], which
-/// refuses `0` on `cunqa` only), and `walltime` last. Each
-/// refusal a `polypus.ConfigurationError` naming the argument and the value;
-/// a negative one says what `0`'s refusal says on `cunqa`
-/// (`nodes must be >= 1 for the 'cunqa' infrastructure, got -1`) and
-/// `nodes must be an integer >= 0, got -1` elsewhere.
+/// `nodes` and `cores_per_qpu` checked as every entry point and `polypus.Cunqa`
+/// check them, one after the other: each within a `u32` on any infrastructure,
+/// then its part of the CUNQA allocation ([`validate_cunqa_allocation`], which
+/// refuses `0` on `cunqa` only), and `walltime` last. Each refusal a
+/// `polypus.ConfigurationError` naming the argument and the value; a negative
+/// one says what `0`'s refusal says on `cunqa` (`nodes must be >= 1 for the
+/// 'cunqa' infrastructure, got -1`) and `nodes must be an integer >= 0, got -1`
+/// elsewhere.
 pub(super) fn checked_allocation(
     infrastructure: &str,
     nodes: &UnsignedArg<u32>,
@@ -291,6 +291,16 @@ pub(super) fn checked_seed(
     seed.map(|seed| seed.in_range("seed", SEED_LOWEST, u64::MAX))
         .transpose()
         .map_err(wrap)
+}
+
+/// The `dimensions` of `train` and `qml.train` within a `u32`, checked right
+/// before it is compared with the circuit's or the ansatz's parameters: a
+/// negative one is `dimensions must be an integer >= 0, got -1`, the bound of
+/// its type, since the binding takes `0` (some optimizers refuse it, C-5).
+pub(super) fn checked_dimensions(dimensions: &UnsignedArg<u32>) -> PyResult<u32> {
+    dimensions
+        .in_range("dimensions", NON_NEGATIVE, u32::MAX)
+        .map_err(configuration_error)
 }
 
 /// Maximum length accepted for the caller-supplied `id` prefix

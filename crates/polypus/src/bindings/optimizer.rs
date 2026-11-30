@@ -4,13 +4,13 @@
 //! training observer of a `callback`.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyModule};
 
 use super::adam::Adam;
 use super::callback::PyTrainObserver;
 use super::cmaes::CMAES;
 use super::de::DE;
 use super::external::External;
+use super::extract::UnsignedArg;
 use super::pso::PSO;
 use super::qng::QNG;
 use super::rotosolve::Rotosolve;
@@ -118,21 +118,18 @@ pub(super) fn validate_method(
 }
 
 /// Check the `final_shots` of `train`, `qml.train` and `Model.fit` before
-/// anything runs (contract C-5), as `shots` is checked: `None`, or an integer
-/// from 1 to 4294967295, the shots a circuit takes, before any backend or CUNQA
-/// allocation exists. What is and is not an integer, and which error each
-/// raises, is [`positive_index`]'s.
+/// anything runs (contract C-5): `None`, or an integer from 1 to 4294967295,
+/// the shots a circuit takes, before any backend or CUNQA allocation exists.
+/// Its `TypeError` (a `bool`, a `float`…) was raised as the arguments were
+/// read ([`UnsignedArg`]); `0`, a negative or an oversized one is a
+/// `polypus.ConfigurationError` here, showing the integer.
 pub(super) fn validate_final_shots(
-    final_shots: Option<&Bound<'_, PyAny>>,
+    final_shots: Option<&UnsignedArg<u32>>,
 ) -> PyResult<Option<u32>> {
-    let Some(value) = final_shots.filter(|value| !value.is_none()) else {
-        return Ok(None);
-    };
-    let index = positive_index(value, "final_shots")?;
-    match index.extract::<u32>() {
-        Ok(shots) => Ok(Some(shots)),
-        Err(_) => Err(too_large(value, "final_shots", u32::MAX)),
-    }
+    final_shots
+        .map(|final_shots| final_shots.at_least_one("final_shots", u32::MAX))
+        .transpose()
+        .map_err(crate::exceptions::configuration_error)
 }
 
 /// The run's observer for a validated `callback` of `train`, `qml.train` or
@@ -145,57 +142,6 @@ pub(crate) fn training_observer(
     callback.map(|callback| -> Box<dyn TrainObserver> {
         Box::new(PyTrainObserver::new(callback, errors, run_id))
     })
-}
-
-/// `value` as a Python `int` `>= 1`, for the setting `name`: a Python `int` or
-/// anything with `__index__` (a NumPy integer) is an integer, and one below 1
-/// raises `ValueError` (a `polypus.ConfigurationError`). A `bool`, a `float`
-/// (even `4.0`), a `str`, `None` or anything else is not an integer and raises
-/// `TypeError`, as an integer argument such as `shots` does. Only the
-/// `TypeError` of `operator.index` means "not an integer"; any other
-/// exception, raised inside a custom `__index__` or a `KeyboardInterrupt`,
-/// propagates unchanged. The caller converts the result to its own type and
-/// reports a value too large for it with [`too_large`].
-pub(super) fn positive_index<'py>(
-    value: &Bound<'py, PyAny>,
-    name: &str,
-) -> PyResult<Bound<'py, PyAny>> {
-    let message = || format!("{name} must be an integer >= 1, got {}", shown_repr(value));
-    let not_an_integer = || pyo3::exceptions::PyTypeError::new_err(message());
-    if value.is_instance_of::<PyBool>() {
-        return Err(not_an_integer());
-    }
-    let py = value.py();
-    let index = match PyModule::import(py, "operator")?.call_method1("index", (value,)) {
-        Ok(index) => index,
-        Err(err) if err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) => {
-            return Err(not_an_integer());
-        }
-        Err(err) => return Err(err),
-    };
-    if index.lt(1)? {
-        return Err(crate::exceptions::configuration_error(message()));
-    }
-    Ok(index)
-}
-
-/// The `ValueError` for a setting `name` whose integer `value` is above `max`.
-pub(super) fn too_large(
-    value: &Bound<'_, PyAny>,
-    name: &str,
-    max: impl std::fmt::Display,
-) -> PyErr {
-    crate::exceptions::configuration_error(format!(
-        "{name} must be at most {max}, got {}",
-        shown_repr(value)
-    ))
-}
-
-/// `value`'s `repr` for an error message, or a fixed text when it fails.
-fn shown_repr(value: &Bound<'_, PyAny>) -> String {
-    value
-        .repr()
-        .map_or_else(|_| "an unprintable value".to_string(), |r| r.to_string())
 }
 
 /// Parse a `polypus.DE` / `PSO` / `QNG` / `CMAES` / `Adam` / `SPSA` / `Rotosolve` /
@@ -575,8 +521,7 @@ mod tests {
             .expect("the optimizer instantiates");
             let external = Bound::new(
                 py,
-                External::new(optimizer, 12_i32.into_pyobject(py).unwrap().into_any())
-                    .expect("a valid External"),
+                External::new(optimizer, UnsignedArg::of(12)).expect("a valid External"),
             )
             .expect("the pyclass instantiates");
             assert_eq!(method_seed(external.as_any()), None);

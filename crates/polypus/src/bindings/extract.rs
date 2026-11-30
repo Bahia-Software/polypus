@@ -446,12 +446,11 @@ impl OutOfRangeCount {
 /// PyO3's own error for anything else (a `TypeError` for another type).
 ///
 /// A `bool` is not an integer here, although Python makes it an `int`: it is a
-/// `TypeError`, as `final_shots` treats one. So is a NumPy `bool_`, which is
-/// not a Python `bool` and which NumPy 2.0 still reads through `__index__` as
-/// `1`/`0`, with a `DeprecationWarning`. An object with `__index__` (a NumPy
-/// integer, say) is the integer it returns: an out-of-range one is described
-/// by that integer, never compared or printed as the object itself, which may
-/// support neither.
+/// `TypeError`. So is a NumPy `bool_`, which is not a Python `bool` and which
+/// NumPy 2.0 still reads through `__index__` as `1`/`0`, with a
+/// `DeprecationWarning`. An object with `__index__` (a NumPy integer, say) is
+/// the integer it returns: an out-of-range one is described by that integer,
+/// never compared or printed as the object itself, which may support neither.
 pub(super) fn extract_unsigned<'py, T>(
     ob: &Bound<'py, PyAny>,
 ) -> PyResult<Result<T, OutOfRangeCount>>
@@ -489,14 +488,18 @@ pub(super) fn is_numpy_bool(ob: &Bound<'_, PyAny>) -> bool {
     module == "numpy" && (name == "bool_" || name == "bool")
 }
 
-/// An execution integer of the native API: `shots`, `n_qpus`, `nodes` and
-/// `cores_per_qpu` (`T = u32`) and `seed` (`T = u64`) of `Model.fit`,
-/// `TrainedModel.predict`/`run` and the primitives, and the `seed` of
-/// `Dataset.train_test_split`. The value when it fits in `T`, or the
-/// integer that does not (negative or oversized), kept so that the entry
-/// point refuses it at its place in the order of checks (contract C-11),
-/// naming the argument, rather than PyO3's `OverflowError` at the call. A
-/// `bool` or any other type is a `TypeError`.
+/// An unsigned integer argument of the binding, read the one way it reads
+/// them (contract C-11, **Execution integers**): `shots`, `n_qpus`, `nodes`
+/// and `cores_per_qpu` (`T = u32`) and `seed` (`T = u64`) of every entry
+/// point, native (`Model.fit`, `TrainedModel.predict`/`run`, the primitives)
+/// and Qiskit (`run_quantum_circuit`, `train`, `qml.train`, `qml.predict`),
+/// the `dimensions` of `train` and `qml.train`, `polypus.Cunqa`'s `nodes` and
+/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`) and the
+/// `seed` of `Dataset.train_test_split`. The value when it fits in `T`, or the
+/// integer that does not (negative or oversized), kept so that the caller
+/// refuses it at its place in the order of checks, naming the argument,
+/// rather than PyO3's `OverflowError` at the call. A `bool` or any other type
+/// is a `TypeError`.
 pub(crate) struct UnsignedArg<T>(Result<T, OutOfRangeCount>);
 
 impl<'a, 'py, T> FromPyObject<'a, 'py> for UnsignedArg<T>
@@ -530,6 +533,49 @@ impl<T: Copy> UnsignedArg<T> {
             Ok(value) => Ok(*value),
             Err(out_of_range) => Err(out_of_range.refusal(name, lowest, max)),
         }
+    }
+}
+
+/// What a setting read with [`UnsignedArg::at_least_one`] must be.
+const AT_LEAST_ONE_INTEGER: &str = "an integer >= 1";
+
+impl<T: Copy + PartialEq + From<u8> + std::fmt::Display> UnsignedArg<T> {
+    /// The integer when it is at least 1, or why the setting `name` cannot be
+    /// it: `"{name} must be an integer >= 1, got …"` for `0` and for a
+    /// negative one, `"{name} must be at most {max}, got …"` above `max`, the
+    /// largest value of `T`. `final_shots` and `External.max_evaluations`
+    /// read their value this way.
+    pub(super) fn at_least_one(
+        &self,
+        name: &str,
+        max: impl std::fmt::Display,
+    ) -> Result<T, String> {
+        let value = self.in_range(name, AT_LEAST_ONE_INTEGER, max)?;
+        if value == T::from(0) {
+            return Err(format!(
+                "{name} must be {AT_LEAST_ONE_INTEGER}, got {value}"
+            ));
+        }
+        Ok(value)
+    }
+}
+
+/// The integer as Python prints it, in range or not: what a log line written
+/// before the argument is checked shows.
+impl<T: std::fmt::Display> std::fmt::Display for UnsignedArg<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Ok(value) => value.fmt(f),
+            Err(out_of_range) => f.write_str(&out_of_range.shown),
+        }
+    }
+}
+
+/// As [`Display`](std::fmt::Display), so that an `Option<UnsignedArg<T>>`
+/// logs as an `Option<T>` does (`Some(5)`).
+impl<T: std::fmt::Display> std::fmt::Debug for UnsignedArg<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
