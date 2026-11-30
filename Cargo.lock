@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "polypus"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "log",
  "numpy",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-backend"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "log",
  "polypus-circuit",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-backend-conformance"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "polypus-backend",
  "polypus-circuit",
@@ -799,14 +799,14 @@ dependencies = [
 
 [[package]]
 name = "polypus-circuit"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "polypus-evaluation"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "polypus-circuit",
  "polypus-infrastructure",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-infrastructure"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "log",
  "polypus-backend",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-logger"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "jiff",
  "log",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-observable"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "polypus-circuit",
  "polypus-physics",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-optimizers"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "log",
  "ndarray",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-orchestration"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "log",
  "polypus-backend-conformance",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-physics"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "csv",
  "libm",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-qml"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "log",
  "polypus-circuit",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-sim"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "fs4",
  "log",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "polypus-subprocess-backend"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
  "log",
  "nix",
