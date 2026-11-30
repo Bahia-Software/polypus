@@ -651,10 +651,13 @@ impl Selection {
         )
     }
 
-    /// Whether the run goes to the native simulator. On the string path this
-    /// reads `backend` alone, whatever the infrastructure, as the native-only
-    /// circuit checks always did.
-    pub(crate) fn is_native(&self) -> bool {
+    /// Whether the selection names the native simulator: a `Native` target,
+    /// or on the string path a native device name in `backend`, whatever the
+    /// infrastructure. It does not say whether the run goes to the native
+    /// simulator: on `qmio` that string is read as a program format, and on
+    /// `cunqa` and the registered backends `resolve` rejects it. That is why
+    /// `reject_foreign_circuit` checks QMIO first.
+    pub(crate) fn names_native_backend(&self) -> bool {
         match &self.typed {
             Some(target) => matches!(target, Target::Native { .. }),
             None => is_native_device(&self.backend),

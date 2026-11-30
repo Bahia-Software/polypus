@@ -202,9 +202,14 @@ pub(super) fn check_arguments(
 
 /// The one rule on where a circuit can run: a Qiskit circuit (`foreign`) runs
 /// on neither the native backend nor QMIO, which read circuits in Rust,
-/// without the interpreter. Each entry point raises its own message, the
-/// native one first; `qml.train` and `qml.predict` always pass `foreign`,
-/// since a QML model is a Qiskit circuit.
+/// without the interpreter. Each entry point raises its own message, QMIO's
+/// first: on `qmio` the `backend` string is read as a program format, never
+/// as a device, so a native device name there (`backend="polypus"`) does not
+/// select the native simulator, and the native message's advice to use
+/// `backend="aer"` does not apply (#617). Anywhere else a native name gets the
+/// native message; on `cunqa` and the registered backends, which refuse that
+/// name later in `resolve`, its advice is the one they need. `qml.train` and
+/// `qml.predict` always pass `foreign`, since a QML model is a Qiskit circuit.
 pub(super) fn reject_foreign_circuit(
     entry: Entry,
     selection: &Selection,
@@ -213,11 +218,11 @@ pub(super) fn reject_foreign_circuit(
     if !foreign {
         return Ok(());
     }
-    if selection.is_native() {
-        return Err(configuration_error(entry.native_rejection()));
-    }
     if selection.infrastructure == "qmio" {
         return Err(configuration_error(entry.qmio_rejection()));
+    }
+    if selection.names_native_backend() {
+        return Err(configuration_error(entry.native_rejection()));
     }
     Ok(())
 }
@@ -311,10 +316,11 @@ mod tests {
     }
 
     /// The circuit rule over every entry point, every kind of destination and
-    /// both kinds of circuit: a Qiskit circuit is refused on the native
-    /// backend (the native message first, whatever the infrastructure) and on
-    /// QMIO, each entry point with its own message; a native circuit, and any
-    /// circuit elsewhere, passes.
+    /// both kinds of circuit: a Qiskit circuit is refused on QMIO and on the
+    /// native backend, each entry point with its own message; a native
+    /// circuit, and any circuit elsewhere, passes. QMIO's message comes first,
+    /// even for a native device name (#617); anywhere else a native name gets
+    /// the native message, `cunqa` and a registered backend included.
     #[test]
     fn a_qiskit_circuit_is_refused_on_native_and_qmio_with_each_entry_points_message() {
         Python::initialize();
@@ -354,8 +360,16 @@ mod tests {
                         Some(native_message),
                     ),
                     (
-                        selection(entry, None, Some("qmio"), "polypus"),
+                        selection(entry, None, Some("cunqa"), "polypus"),
                         Some(native_message),
+                    ),
+                    (
+                        selection(entry, None, Some("a-registered-name"), "polypus"),
+                        Some(native_message),
+                    ),
+                    (
+                        selection(entry, None, Some("qmio"), "polypus"),
+                        Some(qmio_message),
                     ),
                     (
                         selection(entry, None, Some("qmio"), "openqasm"),
@@ -386,8 +400,8 @@ mod tests {
                         None => assert!(outcome.is_ok(), "{place}: a Qiskit circuit must pass"),
                         Some(message) => {
                             let err = outcome.expect_err(&place);
-                            crate::exceptions::tests::assert_configuration_error(&err, message);
                             assert_eq!(err.value(py).to_string(), message, "{place}");
+                            crate::exceptions::tests::assert_configuration_error(&err, message);
                         }
                     }
                 }
@@ -443,13 +457,13 @@ mod tests {
 
     /// `qml.train` and `qml.predict` call [`backend_config`], which calibrates
     /// the native threshold for a `BackendConfig::LocalNative`, only after
-    /// [`reject_foreign_circuit`] has refused every `is_native()` selection.
-    /// That keeps calibration out of them only while every selection that
-    /// resolves to `LocalNative` is `is_native()`, which this pins over the
-    /// string path and the typed targets. #617 may narrow `is_native()` on the
-    /// string path; it must not lose any of these.
+    /// [`reject_foreign_circuit`] has refused every `names_native_backend()`
+    /// selection. That keeps calibration out of them only while every
+    /// selection that resolves to `LocalNative` is `names_native_backend()`,
+    /// which this pins over the string path and the typed targets.
+    /// `names_native_backend()` must keep covering every one of these.
     #[test]
-    fn every_selection_that_resolves_to_the_native_backend_is_native() {
+    fn every_selection_that_resolves_to_the_native_backend_names_it() {
         Python::initialize();
         Python::attach(|py| {
             let targets = [
@@ -459,7 +473,7 @@ mod tests {
             ];
             let mut resolved_native = 0;
             let mut check = |selection: Selection, what: &str| {
-                let native = selection.is_native();
+                let native = selection.names_native_backend();
                 let Ok(target) = selection.resolve(None) else {
                     return;
                 };
@@ -470,7 +484,7 @@ mod tests {
                     resolved_native += 1;
                     assert!(
                         native,
-                        "{what} resolves to LocalNative but is not is_native()"
+                        "{what} resolves to LocalNative but is not names_native_backend()"
                     );
                 }
             };

@@ -563,8 +563,9 @@ class TestRunQuantumCircuit:
         with pytest.raises(polypus.BackendError, match="'command' option is empty"):
             _run(target=polypus.Registered("subprocess"), options={"command": []})
 
-    def test_a_native_backend_name_rejects_qiskit_on_any_infrastructure(self):
-        """As before targets: the native check reads `backend` alone."""
+    def test_a_native_backend_name_rejects_qiskit_on_cunqa(self):
+        """Outside QMIO a native backend name still gets the native reason:
+        the native check reads `backend` alone (#617)."""
         qc = QuantumCircuit(1)
         qc.measure_all()
         with pytest.raises(
