@@ -13,6 +13,645 @@ Entries were curated from the Conventional Commits history. Releases before
 
 <!-- towncrier release notes start -->
 
+## [0.9.0] - 2026-11-30
+
+### Upgrading from 0.8
+
+Breaking changes are marked **BREAKING** under *Changed*, *Removed* and
+*Fixed*. Where to look first:
+
+- **Python users.** The native QML API is stricter: a bool or NumPy `bool_`
+  where it takes a count or an execution integer (`num_qubits`, `reps`,
+  `shots`, `seed`, `batch_size`, ...) is a `TypeError` (#571, #607); a
+  complex `x`, `y` or `y_train` is a `TypeError` instead of losing its
+  imaginary part (#602); a model is limited to 1 000 000 qubits and
+  4 000 000 gates (#572); and `Ansatz.conv(..., pairing="odd_pairs")` below
+  three active qubits is a `ValueError` (#631). `qml.load` refuses saved
+  models that break these rules. An explicit `seed` of `2**63` or more with
+  `backend="aer"` or `infrastructure="cunqa"` raises
+  `polypus.ConfigurationError`: pass `seed & (2**63 - 1)` to replay such a
+  run (#393). On Linux, a native circuit of 31 to 40 qubits runs when the
+  memory budget holds it and raises `polypus.InsufficientMemoryError`
+  otherwise (#428). The internal `polypus_python` package drops
+  `test_connection` and the unread `Local(num_qpus=...)` arguments (#419).
+- **Rust users.** `polypus-physics`: `PauliAxis`, `PauliTerm` and `PauliSum`
+  moved to `hamiltonians::pauli` and became multi-qubit, `PauliSum` is built
+  with `PauliSum::new`, `photon_polarization_hamiltonian` returns a `Result`,
+  and `PhysicsError` is `#[non_exhaustive]` with new variants (#529, #535).
+  `polypus-qml`: `QmlError`, `ValidationError` and `Layer` have new variants
+  (#501, #504, #505, #513, #570, #572, #631). `OptimizationOutcome` has a
+  `stop_reason` field (#431), `TrainFlow`
+  and `RunCircuitFlow` a `trace` field (`None` keeps the old behaviour), and
+  `polypus_sim::MAX_QUBITS` is 40 (#428).
+- **Build.** The `qmio` feature needs Rust 1.89 (`zeromq` 0.7, #383); the
+  default features still build with Rust 1.85.
+- **Third-party backend authors.** Depend on `"0.9"`. `polypus-backend` has
+  only additions, such as `shot_groups` (#419) and the memory-budget helpers
+  of #428.
+
+### Added
+- `polypus_backend::shot_groups` is public: it splits a per-replica shot list
+  into runs of equal shot counts, as `(first replica, shots, replicas)`, the
+  grouping the default `QuantumBackend::run_shots_distributed` and the CUNQA
+  backend submit by, for a backend that overrides that method (#419).
+- The native simulator now goes beyond 30 qubits where the memory budget
+  allows it (#428). Up to `polypus_sim::MAX_QUBITS` = 40, a known budget
+  (`POLYPUS_MEM_BUDGET`, or the RAM/cgroup limit detected on Linux)
+  decides: a statevector that fits runs, one that does not is refused with
+  `polypus.InsufficientMemoryError` before anything is allocated. Where no
+  memory limit is detected (macOS, Windows) statevectors still stop at 30
+  qubits with the same error as before, whose message now names
+  `POLYPUS_MEM_BUDGET` as the way to lift it. A direct `polypus-sim` caller
+  gets the new `SimError::AllocationFailed` instead of an abort when the
+  system refuses a statevector's memory. Calibration still reports `31` for
+  *never* (so caches keep their meaning), and the new
+  `CalibrationResult::parallel_threshold()` and
+  `CalibrationOutcome::parallel_threshold()` give the value to set as a
+  simulator's `parallel_threshold`, with *never* as `usize::MAX`, now that
+  31-qubit circuits exist.
+- `TrainResult.stop_reason` and `TrainResult.n_evaluations` on `train`,
+  `qml.train` and `Model.fit`. `stop_reason` names what ended the
+  optimizer's loop: `"iteration_budget"`, `"evaluation_budget"` (L-SHADE's
+  schedule, `External`'s `max_evaluations`), `"fitness_tolerance"`,
+  `"parameter_tolerance"` (PSO), `"degenerate"` (CMA-ES),
+  `"optimizer_finished"` (`External`'s empty `ask()`) or `"callback"`.
+  `n_evaluations` counts the candidates scored as a fitness, as
+  `TrainProgress.evaluations` does, plus the re-score of `best_params` on
+  the whole training set when a gradient-free optimizer trains on
+  minibatches; the shifted circuits of an exact gradient (`Adam` in
+  `qml.Model.fit`) and the final batch are not counted. In
+  Rust: `polypus_optimizers::StopReason`, `OptimizationOutcome::stop_reason`
+  and `TrainOutcome::n_evaluations`. Seeded results are unchanged (#431).
+- Typed execution targets: `polypus.Aer`, `Native`, `Cunqa`, `Qmio` and
+  `Registered`, each checking its own fields when built (except `sim_method`,
+  which Aer checks when the run starts), and a `target=`
+  keyword on `run_quantum_circuit`, `train`, `qml.train` and `qml.predict`
+  that replaces `infrastructure`, `backend` and their provider arguments
+  (passing one of those next to it is a `ConfigurationError`, except
+  `backend` or `sim_method` left at its default). Strings stay as shorthand; every accepted
+  `infrastructure`/`backend` spelling now resolves through one alias table
+  with unchanged errors. `infrastructure` (and, for `train`/`qml.train`,
+  `nodes`, `cores_per_qpu` and `id`) now defaults to `None` so a call with
+  `target=` can omit them; without `target=` they are still required (#434).
+- `polypus.log_to_python()` forwards the Rust core's log records to Python's `logging`, as an alternative to `polypus.init_logger()` (only one of the two can be installed per process). Each record goes to the logger named after the Rust module that emitted it under `polypus` (`polypus_optimizers::util` to `polypus.optimizers.util`), so `logging.getLogger("polypus")` sets the level, handlers and format of everything Polypus logs. Records carry the Rust file and line, the levels are read from Python at the start of each call, a disabled record never takes the GIL, and an `ERROR` or `WARNING` record emitted while the interpreter is shutting down goes to stderr as one fixed line instead of being lost (#458).
+- `polypus.qml.Model.num_observables`, the readout's observables (the columns
+  of `qml.expval`), and pickling of `Model`, so `copy.deepcopy` works: it
+  travels as the JSON of its spec, rebuilt through the checks of `qml.load`
+  (#502).
+- `polypus.torch.QuantumLayer(model, *, initial_params=None, seed=None, ...)`,
+  a `torch.nn.Module` over a native `qml.Model` for hybrid quantum-classical
+  networks: forward = `qml.expval` over the batch, backward = one `qml.vjp`
+  call with the incoming gradient (parameters, inputs or both; #559), so
+  it trains with any `torch.optim` optimizer; float32 networks work as is (the
+  computation is float64 on the CPU; a complex input is a `TypeError`, #602),
+  and a `seed` derives one per backend call so a training replays.
+  `polypus.torch.from_trained(trained, ...)` starts one from a `TrainedModel`.
+  PyTorch is the new optional extra `pip install "polypus-quantum[torch]"`
+  (`torch>=2.14.1,<3`); `import polypus` does not import it (#502). See
+  `examples/qml_torch_hybrid.py`.
+- Exact gradients of native QML by adjoint differentiation (#503): with
+  `exact=True` on the native backend, `Model.fit`'s Adam gradient,
+  `qml.jacobian` and `polypus.torch.QuantumLayer`'s backward pass take about
+  three simulations per row (and observable) whatever the number of
+  parameters, instead of two circuits per trainable gate; no API changes.
+  The result is the parameter-shift gradient to rounding; shots keep the
+  parameter shift, and so does exact mode when the memory budget holds one
+  statevector of the model's width but not the two the adjoint needs (logged
+  at `info` once per fit or `qml.jacobian` call). A Ctrl+C now also stops an
+  exact `qml.jacobian` inside a block. In `polypus-sim`:
+  `StatevectorSimulator::adjoint_gradient`, `AdjointGradient`,
+  `ADJOINT_STATEVECTORS` and four `SimError` variants (`GateIndexOutOfRange`,
+  `NotDifferentiable`, `PartialMeasurement`, `NonFiniteWeight`). In
+  `polypus-qml`: `QmlProblem::adjoint_runs`/`gradient_from_adjoint`,
+  `JacobianBlock::adjoint_runs`/`num_adjoint_runs`/`jacobian_from_adjoint` (and
+  `ExpectationJacobian`'s), `AdjointRun` and `DiagonalObservable`. In
+  `polypus-infrastructure`: `NativeStatevectorBackend::adjoint_fits`/
+  `run_adjoint` and `AdjointTask`. `benchmarks/bench_adjoint.py` measures it.
+- `polypus.qml.kernel_matrix(encoder, x1, x2=None, *, ...)`, the fidelity
+  quantum kernel `K[i, j] = |⟨φ(x1_i)|φ(x2_j)⟩|²` of a native `Encoder` as a
+  `float64` NumPy array, ready for scikit-learn's
+  `SVC(kernel="precomputed")`. With `exact=True` it takes the inner products of
+  the native simulator's statevectors, each state simulated once when they fit
+  in the memory budget; with shots, the `0…0` frequency of one
+  compute-uncompute circuit (`U(x1_i)` then `U(x2_j)†`) per entry. Without
+  `x2` only the upper triangle, diagonal included, runs (`N(N+1)/2` circuits)
+  and the matrix is symmetric bit for bit; the diagonal is executed, not set
+  to 1. It takes `qml.expval`'s execution arguments and rules, checks
+  everything before a backend exists (a complex value in `x1` or `x2` is the
+  `TypeError` `qml.expval` raises for it, #602), and runs the pairs in blocks
+  over one backend per call. In `polypus-circuit`: `ConcreteCircuit::inverse`,
+  `CircuitError::NotInvertible`, and `GateInstruction::push_inverse`, public:
+  the one inverse table of the workspace, which the native simulator's
+  adjoint gradient now steps back through too (`csx`, `rc3x` and `c3sqrtx` are
+  inverted through their decomposition). In `polypus-qml`: `FeatureMap`,
+  `FeatureStates` and `FidelityKernel`, and the variants
+  `ValidationError::TrainableLayerInFeatureMap`, `QmlError::KernelTooLarge`
+  and `QmlError::StateWidthMismatch`. In `polypus-infrastructure`:
+  `NativeStatevectorBackend::fidelity_matrix`, which counts its matrix
+  against the memory budget and, with room for one statevector beside it but
+  not two, computes each entry from one statevector instead of refusing. In
+  `polypus-backend`: `InsufficientMemoryForResult` and the
+  `BackendError::InsufficientMemoryForResult` variant (`BackendError` is
+  `#[non_exhaustive]`), raised in Python as
+  `polypus.InsufficientMemoryError` when a result leaves no room for its
+  statevectors. See `examples/qml_kernel_svc.py` (#504).
+- `polypus.qml.Ansatz.strongly_entangling(reps, ranges=None, entangler="cx")`,
+  PennyLane's `StronglyEntanglingLayers`: per layer, a general rotation on
+  every qubit, emitted as `Rz(φ)`, `Ry(θ)`, `Rz(ω)`, in that order, so the
+  exact parameter-shift gradient still applies, then an entangler (`"cx"` or
+  `"cz"`) from each qubit `i` to `(i + r) mod n`, with PennyLane's default
+  ranges or one per layer; `3·n·reps` parameters. A range outside `1..=n−1`
+  for the qubits active at that point is a `ValueError` at the call, and the
+  layer saves and loads with `TrainedModel.save`/`qml.load` (format version
+  still 1). In `polypus-qml`: `StronglyEntanglingAnsatz`,
+  `Layer::StronglyEntangling`, `QuantumModel::strongly_entangling` and the
+  `ValidationError` variants `StronglyEntanglingRangesLength` and
+  `StronglyEntanglingRangeOutOfBounds`. The QML guide shows how `EfficientSU2`
+  and `BasicEntanglerLayers` map onto `hardware_efficient` (#505).
+- Multi-qubit Pauli sums and an exact H₂ Hamiltonian in `polypus-physics`
+  (#529), the reference for molecular simulation (#528). In
+  `hamiltonians`: `PauliString` (text form `"X0 X1 Y2 Y3"`, product with a
+  `Phase`), `PauliSum::new`/`simplified`/`chop`; `PauliSum::to_dense_real`,
+  `eigenvalues` and `ground_energy` (little-endian basis, up to
+  `MAX_DENSE_QUBITS` = 10, real matrices only; symmetric to within
+  `SYMMETRY_TOLERANCE` relative to the largest entry); `FermionOperator` and
+  `FermionHamiltonian` from spatial integrals (spin-orbitals in block order;
+  integral symmetries checked to `INTEGRAL_SYMMETRY_TOLERANCE` and
+  symmetrized); `FermionOperator::to_qubits` with `QubitMapping::JordanWigner`
+  or `Parity` (Hermitian to within `HERMITICITY_TOLERANCE` times the sum of
+  the operator's |coefficients|); `PauliSum::taper` and `parity_reduction_qubits`, which fix the
+  parities of `N↑` and `N`, not their values (exact for H₂; sector
+  diagonalization for larger molecules is #535). A new `chemistry` module:
+  STO-3G integrals over normalized s-type contracted Gaussians and
+  `H2Molecule` in `H2Encoding::JordanWigner` (4 qubits) or `ParityTapered`
+  (2 qubits), which implements `PhysicsHamiltonian`. Validated against
+  PySCF/OpenFermion data in `reference-data/h2-sto3g/` (FCI at 0.7414 Å:
+  −1.1372701747 Ha). `constants::BOHR_RADIUS_ANGSTROM`. New dependency:
+  `libm` (`erf` for the Boys function).
+- Measuring a sum of multi-qubit Pauli strings from counts, in
+  `polypus_observable`: `Pauli` and `PauliMask` (a Pauli string as two `u64`
+  bitmasks, up to `MAX_QUBITS` = 64 qubits); `group_qubit_wise`, a greedy
+  qubit-wise-commuting grouping into a `Grouping` of `MeasurementGroup`s, each
+  with its basis rotations (`BasisRotation::H` or `BasisRotation::SdgThenH`)
+  and its reducer, while identity terms go to `Grouping::constant`; and
+  `ParityObservable`, a `CostObservable` for `Z` strings of any weight
+  evaluated by bit parity, with `expectation_from_probabilities` for exact
+  statevector probabilities. A `Σ|c|·|scale|` above `MAX_WEIGHT_BOUND` is
+  rejected, so no result can overflow, and counts whose total overflows `u64`
+  are an error (#530).
+- Training a cost given as a sum of multi-qubit Pauli strings, such as a
+  molecular Hamiltonian, in `polypus-evaluation` (Rust; Python bindings follow
+  in #532): `PauliSumOracleFactory::new(template, terms)` checks a native,
+  measurement-free template and the `(coefficient, PauliMask)` terms, groups
+  them into qubit-wise-commuting groups, and builds a `PauliSumOracle` that
+  measures each candidate once per group (the template, the group's basis
+  rotations, a full measurement) with the run's shots, or `final_shots`, and
+  returns the energy with its sign flipped, since the optimizers maximise. A
+  candidate therefore costs one circuit and the run's shots per group. Invalid
+  input is a `PauliSumOracleError`. The design is ADR 0009 (#531).
+- Generic `Z₂`-symmetry tapering in `polypus-physics`:
+  `PauliSum::z_symmetries` finds every Z-type symmetry of a qubit
+  Hamiltonian, and `Tapering` turns each into a single `Z` with CNOTs and
+  removes that qubit, with the values `±1` of a reference basis state or
+  given explicitly; `Tapering::for_sector` does it for a molecule's
+  `FermionHamiltonian` in the Jordan–Wigner or parity encoding with the
+  Hartree–Fock determinant's values (H₂, LiH and BeH₂ in STO-3G go from 4,
+  12 and 14 qubits to 1, 8 and 9). `Tapering::apply` tapers any operator that
+  commutes with the symmetries, `tapered_basis_state` maps a basis state
+  (e.g. a VQE initial state) into the tapered space, and
+  `PauliSum::restricted_eigenvalues` over `Tapering::sector_basis` gives the
+  exact energy of an electron sector after tapering (#535).
+- Molecules beyond H₂ in `polypus-physics`: `chemistry::Fcidump` reads the
+  integrals of an FCIDUMP file (as PySCF, Molpro or Psi4 write it; restricted,
+  real integrals) into a `FermionHamiltonian`, with the electron sector
+  `(N↑, N↓)` that its `NELEC` and `MS2` give; and
+  `FermionHamiltonian::sector_eigenvalues` / `sector_ground_energy` compute the
+  exact energies of one electron sector, the FCI energy of a molecule with
+  given charge and spin projection (`MS2`; any total spin and spatial
+  symmetry), from a matrix of `C(K, N↑)·C(K, N↓)` determinants
+  (up to `MAX_SECTOR_DIMENSION` = 2500) instead of the whole `4^K` space.
+  Reference FCIDUMP files and FCI energies of H₂, LiH and BeH₂ in STO-3G,
+  generated with PySCF, are in `reference-data/fcidump-sto3g/` (#535).
+- Adjoint differentiation of the gates the parameter shift has no rule for
+  (#561): `polypus-sim`'s `StatevectorSimulator::adjoint_gradient` also
+  differentiates `Crx`, `Cry`, `Crz`, `Cp`, `Cu1`, `P`, `U1`, `U`, `UGate`,
+  `U2`, `Cu3` and `Cu` (each of their angles, through its generator, the phase
+  of `Cu`/`Cu3` relative to the control included) and `U0` (derivative `0`),
+  with a new reduction kernel that gives the same bits with and without the
+  `parallel` feature. In `polypus-qml` a model with such gates is built like
+  any other and gets its exact gradient, Jacobian and vector-Jacobian product
+  by the adjoint (`adjoint_runs`, `gradient_from_adjoint`,
+  `jacobian_from_adjoint`, `vjp_runs`), while the parameter-shift methods fail
+  with `QmlError::NoExactGradient`, which names the instruction and points at
+  exact mode; when exact mode cannot fit the adjoint's two statevectors it has
+  no shift to fall back to, and the error says so
+  (`QmlProblem::check_shift_fallback`, `ExpectationJacobian::check_shift_fallback`).
+  No layer emits these gates yet, so nothing changes for a model built from
+  Python. New: `AngleRef` in `polypus-circuit` (re-exported by `polypus-sim`),
+  the `SimError` variant `AngleIndexOutOfRange`, and `polypus-qml`'s
+  `test-support` feature (hidden constructors for the tests of the crates
+  downstream; never enabled in a library or wheel build).
+- `polypus.qml.Ansatz.simplified_two_design(reps)`, PennyLane's
+  `SimplifiedTwoDesign`: an `Ry` on every qubit, then `reps` blocks that apply
+  `CZ` and an `Ry` on both qubits of each even pair and then each odd pair;
+  `n + 2·(n−1)·reps` parameters for the `n` qubits active at that point, in
+  PennyLane's order (initial weights, then `(reps, n−1, 2)`). Only `Ry` and
+  `CZ`, so the exact parameter-shift gradient still applies; one active qubit
+  is the initial layer alone, whatever `reps`. The layer saves and loads with
+  `TrainedModel.save`/`qml.load` (format version still 1). In `polypus-qml`:
+  `SimplifiedTwoDesignAnsatz`, `Layer::SimplifiedTwoDesign` and
+  `QuantumModel::simplified_two_design` (#505, #570).
+- `polypus-circuit`'s `GateInstruction::angles` and
+  `GateInstruction::angles_mut` list a built-in gate's angles in `AngleRef`
+  order (none for a call of a declared gate) (#600). This order is now written
+  in one place: `polypus-sim`'s adjoint gradient and `polypus-qml`'s untying
+  take it from there instead of listing it themselves. Their results do not
+  change.
+- For Rust users, the workspace's seeded generator is public in
+  `polypus_circuit::rng`: `SplitMix64` with `new`, `next_u64`, `next_f64`, the
+  increment `SplitMix64::GAMMA` and the finaliser `SplitMix64::mix`. The shot
+  sampler, the per-call seeds of contract C-7, the `polypus-qml` dataset splits
+  and minibatches and the probe for colliding expression checksums all draw
+  from this one definition, and `polypus_sim::SplitMix64` is now a re-export
+  of the same type. No seeded stream changes (#614).
+- For Rust users: `NativeStatevectorBackend::run_circuits_exact_on_states` hands a reader each circuit's amplitudes and key width instead of a map of its probabilities, and `polypus_qml::ExactState` reads them as that map, bit for bit, through `QmlProblem::read_state`, `CompiledModel::expectations_from_state` and `CompiledModel::predict_from_state`; no map is built (#628).
+- For Rust users: `NativeStatevectorBackend::run_circuits_exact_with` reads each circuit's exact probabilities as soon as they are computed and keeps only what the reader returns; `QmlProblem::read_probabilities`, `fitness_from_expectations`, `gradient_from_expectations` and `adjoint_runs_from_expectations`, `ExpectationJacobian::jacobian_from_expectations` and `JacobianBlock::jacobian_from_expectations` take those readings instead of the probability maps, with the same results bit for bit; `ExpectationJacobian::model` returns the model it differentiates (#645).
+- A call trace for `polypus.train` and `polypus.run_quantum_circuit`
+  (contract C-12): the keyword-only `trace=` (a path to a new file) or
+  `POLYPUS_CALL_TRACE=<directory>` writes one JSON Lines line per planner
+  batch, backend wave, optimizer iteration and QNG metric call, with sizes and
+  times only, capped by `POLYPUS_CALL_TRACE_MAX_MB` (512 MiB by default). It
+  never changes a result.
+- The call trace in Rust: the `trace` module of `polypus-orchestration`, with
+  `CallTracer`, which writes, caps and closes a trace, the types of its lines
+  (`TraceHeader`, `TraceEvent`, `RunStatus`, …), `DEFAULT_MAX_BYTES`, and four
+  decorators, `TracingPlanner`, `TracingBackend`, `TracingObserver` and
+  `TracingVariance`, which record the calls they forward; and
+  `Method::name()`, the optimizer's name that a trace's header records.
+- `polypus.qml.expval(model, x, params, *, ...)` and
+  `polypus.qml.jacobian(model, x, params, *, wrt="params", ...)` for a training
+  loop of your own over a native `Model`: the expectation of every readout
+  observable per row as a `float64` NumPy array `(rows, observables)`, and its
+  exact parameter-shift Jacobian with respect to the parameters
+  (`(rows, observables, num_params)`), the inputs of angle and IQP encoders
+  (`(rows, observables, features)`) or both (`wrt="both"`, a tuple). They take
+  `TrainedModel.run`'s execution arguments, check everything before a backend
+  exists (a complex value in `x`, Python's or NumPy's, is a `TypeError` naming
+  its position, never cut to its real part; #602), and run the rows in blocks
+  over one backend per call. In `polypus-qml`: `CompiledModel::jacobian` with
+  `ExpectationJacobian`, `JacobianBlock`, `Jacobian` and `JacobianWrt`,
+  `CompiledModel::expectations_from_counts`/`expectations_from_probabilities`
+  and `num_observables`, and `QmlError::NoInputGradient`. In
+  `polypus-evaluation`: `window_size` and `candidate_window_size`, the
+  `QmlOracle`'s window policy, now public, which also sizes the primitives'
+  blocks. See `examples/qml_expval_jacobian_loop.py`.
+- `polypus.qml.vjp(model, x, params, cotangent, *, wrt="params", ...)`, the
+  vector-Jacobian product of `qml.jacobian` with a `(rows, observables)`
+  cotangent, what a reverse-mode backward pass needs: `(num_params,)` summed
+  over the rows for `wrt="params"`, `(rows, features)` for `"inputs"`, the
+  tuple for `"both"`. With `exact=True` it takes one adjoint run per row
+  whatever the number of observables (`qml.jacobian` takes one per row and
+  observable), so the exact backward pass of `polypus.torch.QuantumLayer`,
+  which now calls it, is up to `K` times cheaper for a `K`-observable readout;
+  with shots it runs `qml.jacobian`'s circuits and gives its contraction for
+  the same `seed`. The layer's gradients move in the last bits, no more:
+  exactly, they come from one combined observable instead of one run per
+  observable, and with shots the parameter product is summed in row order.
+  The cotangent's shape is checked right after `params` (a
+  `polypus.ConfigurationError`) and its values are read as `x`'s are (a
+  string, `None` or a complex value is the same `TypeError`); a `NaN` or an
+  infinity in it propagates as through the contraction, and changes only its
+  own row's route. `qml.jacobian` does not change. In `polypus-qml`:
+  `Jacobian::vjp`, `JacobianBlock::vjp_runs`/`num_vjp_runs`/
+  `vjp_weight_bounds`/`vjp_from_adjoint` (and
+  `ExpectationJacobian`'s), `Vjp` and `DiagonalObservable::weight_bound`.
+  `benchmarks/bench_vjp.py` measures it (#559, ADR 0008).
+
+### Changed
+- **BREAKING (build):** the `qmio` feature needs Rust 1.89: `zeromq` goes from
+  0.6 to 0.7, which raised its MSRV. Default features keep Rust 1.85. The
+  QMIO reply-size cap is still checked after the reply is received; 0.7 has
+  no receive size limit yet (#383).
+- **BREAKING:** an explicit `seed` (the `seed` argument, or the `seed` of an optimizer such as `DE(seed=...)` passed to `train` or `qml.train`) of `2**63` or more with `backend="aer"` or `infrastructure="cunqa"` now raises `polypus.ConfigurationError` (a `ValueError`) instead of reaching Qiskit Aer masked to 63 bits, which gave two seeds differing only in bit 63 the same counts; pass `seed & (2**63 - 1)` to replay a run made with such a seed. The native backend still takes any 64-bit seed. `polypus.torch.QuantumLayer(seed=...)` masks the seed it derives for each call to 63 bits, so a seeded layer gives the same values as before on Aer and CUNQA; on the native backend the calls whose derived seed had bit 63 set now sample differently (#393).
+- For contributors: every workspace crate inherits a `[workspace.lints]` table
+  from the root `Cargo.toml` that denies `unsafe_code` and
+  `clippy::undocumented_unsafe_blocks`, so the three `unsafe` sites
+  `docs/ENGINEERING.md` §5 authorises are the only ones that compile, each with
+  its own block-scoped `allow`. `missing_docs` is on in the crates that are
+  already fully documented, and `cargo deny` keeps `pyo3` out of the pure
+  crates (#408).
+- CI reports how well the tests check the code, not only what they run: the
+  SonarQube Cloud workflow's coverage jobs write Rust line coverage per crate
+  in their summary, and a weekly `mutation.yml` runs `cargo mutants` over the
+  pure-Rust crates (report only) and comments the score per crate on a
+  tracking issue. New tests catch the mutants that survived in
+  `polypus-observable`, CMA-ES and SHADE, and `polypus-backend`'s memory guard
+  and planner, and property tests check the OpenQASM round trip and that the
+  parallel kernels match the sequential ones on random circuits (#409).
+- **BREAKING:** on Linux, a native circuit of 31 to 40 qubits is no longer
+  refused with the qubit ceiling's `ValueError` / `polypus.NativeCircuitError`:
+  it runs if the memory budget holds it and raises
+  `polypus.InsufficientMemoryError` (not a `ValueError`) otherwise. Above 40
+  qubits, and above 30 where no memory limit is detected, the ceiling error is
+  unchanged. For Rust users, `polypus_sim::MAX_QUBITS` is 40 instead of 30, so
+  `StatevectorSimulator::default()` and `Statevector::new` accept up to 40
+  qubits; the 30-qubit fallback ceiling is
+  `polypus_backend::mem_budget::FALLBACK_MAX_QUBITS` (#428). The parallelism
+  calibration cache keeps reading existing files as before.
+- **BREAKING (Rust):** `polypus_optimizers::OptimizationOutcome` has a new
+  public field, `stop_reason`, so a struct literal of it outside its crate
+  must set it (#431).
+- CUNQA: the seal looks up a family's QPUs with `get_QPUs` once instead of
+  once per wave, and looks them up again after `qdrop` or a failed wave
+  (#437).
+- **BREAKING (Rust):** `polypus_qml::QmlError` has two new variants,
+  `KernelTooLarge` and `StateWidthMismatch`, so an exhaustive `match` on it
+  outside its crate must handle them (#504).
+- **BREAKING (Rust):** `polypus_qml::ValidationError` has a new variant,
+  `TrainableLayerInFeatureMap`, so an exhaustive `match` on it outside its
+  crate must handle it (#504).
+- **BREAKING (Rust):** `polypus_qml::ValidationError` has two new variants,
+  `StronglyEntanglingRangesLength` and `StronglyEntanglingRangeOutOfBounds`,
+  so an exhaustive `match` on it outside its crate must handle them (#505).
+- **BREAKING (Rust):** `polypus_qml::Layer` has a new variant,
+  `StronglyEntangling`, so an exhaustive `match` on it outside its crate must
+  handle it (#505).
+- **BREAKING (Rust):** `polypus_qml::QmlError` has a new variant,
+  `NoInputGradient`, so an exhaustive `match` on it outside its crate must
+  handle it (#501).
+- **BREAKING (Rust):** `polypus_qml::ValidationError` has a new variant,
+  `NoFeatures`, so an exhaustive `match` on it outside its crate must handle
+  it (#513).
+- **BREAKING (Rust):** `PauliAxis`, `PauliTerm` and `PauliSum` moved from
+  `hamiltonians::photon_polarization` to `hamiltonians::pauli`; the old
+  paths `hamiltonians::photon_polarization::{PauliAxis, PauliTerm, PauliSum}`
+  no longer exist. Import them from `polypus_physics::hamiltonians` (#529).
+- **BREAKING (Rust):** `polypus_physics::hamiltonians::PauliTerm` is
+  `{ coefficient, string: PauliString }` instead of a single Pauli on one
+  qubit (`qubit`, `axis`), and `PauliSum`'s fields are private: build it with
+  `PauliSum::new`, which validates, and read it with `num_qubits()` and
+  `terms()` (#529).
+- **BREAKING (Rust):** `photon_polarization_hamiltonian` returns
+  `Result<PauliSum, PhysicsError>`, rejecting non-finite parameters (#529).
+- **BREAKING (Rust):** `polypus_physics::error::PhysicsError` has new
+  variants, `InvalidPauliSum`, `UnsupportedOperation`,
+  `InvalidFermionOperator` and `InvalidIntegrals`, so an exhaustive `match`
+  on it outside its crate must handle them (#529).
+- **BREAKING (Rust):** `polypus_physics::error::PhysicsError` is
+  `#[non_exhaustive]`, so a `match` on it outside its crate needs a wildcard
+  arm, and has two new variants, `InvalidFcidump` and `InvalidSector`. Later
+  variants will no longer be breaking changes (#535).
+- Exact native QML gradients are faster where a batch of them used to take the
+  parallel gate kernels (from 12 qubits on, on the 16-thread node measured): a
+  batch of two or more adjoint runs (`NativeStatevectorBackend::run_adjoint`)
+  now runs each one on the sequential gate kernels and leaves the cores to the
+  runs themselves. Forking every short pass of a run onto the shared pool cost
+  more than it saved, and that made the adjoint's cost jump from 10 to 12
+  qubits. On 16 threads with 8 rows, `qml.jacobian(..., exact=True)` is
+  2.3–6.6× faster at 12 qubits and 2.5–3.9× faster at 14, and an exact
+  `Model.fit` epoch is 1.3–2.0× faster (`benchmarks/bench_adjoint.py`). From
+  about 18 qubits on, a batch of two runs can be up to ~1.4× slower than
+  before on the 12–16 threads measured, and on wider nodes a batch smaller
+  than the thread count may lose more (#593). The results are the same bit
+  for bit (#560).
+- The message of `QmlError::NoExactGradient`, which reaches Python as
+  `polypus.EvaluationError` (from `Model.fit`) or `ValueError` (from
+  `qml.jacobian`), starts `no exact gradient for this model:` instead of
+  `no exact parameter-shift gradient for this model:` (#561).
+- An adjoint derivative is named by an `AngleRef` (`position`, `angle`)
+  instead of a gate position, so a gate with several angles can have one
+  derivative per angle (#561). The adjoint API is new in this release (#503),
+  so code written against 0.8 is not affected:
+  `StatevectorSimulator::adjoint_gradient`'s `wrt`, `AdjointTask::wrt` in
+  `polypus-infrastructure` and `AdjointRun::wrt` in `polypus-qml` are
+  `&[AngleRef]`/`Vec<AngleRef>`. A Pauli rotation's angle is
+  `AngleRef::new(position, 0)`; its derivative is unchanged, bit for bit.
+  `SimError` has the new variant `AngleIndexOutOfRange`, and
+  `NotDifferentiable` now means a gate without angles or the call of a
+  declared gate.
+- **BREAKING (Rust):** `polypus_qml::Layer` has a new variant,
+  `SimplifiedTwoDesign`, so an exhaustive `match` on it outside its crate
+  must handle it (#570).
+- **BREAKING:** a bool is no longer accepted as a count of the native QML API
+  (`num_qubits`, `reps`, `ranges`, a Pauli position, `batch_size`):
+  `Z(True)`, `Encoder(True)` or `fit(batch_size=True)` were read as `1` (and
+  `False` as `0`); they are now a `TypeError`, as `final_shots` already was
+  (#571).
+- **BREAKING:** a native QML model is now bounded in size before its circuit
+  is built. `polypus.qml.Encoder`/`Ansatz` refuse more than 1 000 000 qubits,
+  and a layer that takes the model's gates past 4 000 000 is a `ValueError`
+  where it is added (or, for an encoder that meets more features than at
+  construction, the error of the call that brings the data: a
+  `polypus.ConfigurationError` in `fit`, `predict` and `run`). Models over
+  those limits that were accepted before, such as `hardware_efficient(2**40)`
+  or an amplitude encoder over more than 20 qubits, are now refused, by
+  `qml.load` too. A count too large to fit in 64 bits now reads
+  `layer N needs more gates than fit in a usize`. In Rust, `polypus_qml`
+  exports `MAX_MODEL_GATES`, `MAX_MODEL_QUBITS` and the `SizeLimit` enum, and
+  `ValidationError` has two new variants, `ModelTooLarge` and
+  `TooManyQubits`, so an exhaustive `match` on it outside its crate must
+  handle them (#572).
+- Building Polypus from source needs maturin 1.9.4 or later (it was 1.9.2),
+  the first release that exports `PYO3_BUILD_EXTENSION_MODULE` to the build
+  (#599).
+- **BREAKING:** a bool is no longer accepted as an execution integer of the
+  native QML API (`shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed` of
+  `Model.fit`, `TrainedModel.predict`/`run`, `qml.expval`, `qml.jacobian`,
+  `qml.vjp` and `qml.kernel_matrix`, and the `seed` of
+  `Dataset.train_test_split`): `shots=True` was read as `1` (and `False` as
+  `0`); it is now a `TypeError`, before any backend exists, as the counts of
+  the native API and `final_shots` already were. A NumPy `bool_`, which NumPy
+  2.0 still reads as `1`/`0`, is now a `TypeError` too, there and in the counts
+  of the native API (#607).
+- `polypus-logger` uses `jiff` instead of the unmaintained `chrono`
+  (RUSTSEC-2026-0543) for its local timestamps; the log line prefix, the JSON
+  `"timestamp"` field and the default log file name keep their format. For Rust
+  users, the minimum supported versions rise to `log` 0.4.21 (every workspace
+  crate) and `serde` 1.0.221 (the crates that use it), the floors `jiff`'s
+  optional dependencies need (#618).
+- **BREAKING:** `polypus.qml.Ansatz.conv(..., pairing="odd_pairs")` below three
+  active qubits is now a `ValueError` at the call: there is no odd pair to act
+  on, so no gate read the parameters it reserved. `qml.load` and unpickling
+  refuse a saved model with such a layer. To keep using one, delete the layer
+  from its `spec` and, for a saved trained model, also delete its 4 (`"basic"`)
+  or 3 (`"cartan"`) entries from `params`, the ones right after the parameters
+  of the layers before it: left in, `load` fails on the parameter count, and
+  deleting others shifts the values every later layer reads. Those entries were
+  never read, so the model computes what it computed before. A convolution below
+  two active qubits keeps raising `ValueError`, with a message that now names
+  the convolution and its pairing (#631).
+- **BREAKING (Rust):** `polypus_qml::ValidationError` has a new variant,
+  `ConvNeedsQubits`, which `ConvLayer`'s planning returns for every qubit
+  shortfall (including fewer than two active qubits, formerly
+  `NotEnoughQubits`), so an exhaustive `match` on it outside its crate must
+  handle it (#631).
+- `PauliSumOracle` (#531) now runs a batch in windows of whole candidates,
+  sized by `candidate_window_size` as the QML oracle's are, so at most
+  `window × groups` bound circuits are alive at once however large the
+  population or the Hamiltonian; the expected values are unchanged, and a
+  seeded run on the native backend gives the same values bit for bit (a
+  backend seeded per call, such as Aer, now draws one stream per window). An empty batch no longer calls the planner, and a
+  group whose counts do not total the shots asked for (contract C-3), an empty
+  map included, is an `EvaluationError` naming the group and the candidate
+  under any planner, not only the built-in ones, which already reject such
+  counts; before, a planner of one's own could bias the energy silently.
+  `group_qubit_wise` leaves terms whose coefficient is exactly zero out of
+  every group, as it does identity terms, so they no longer cost circuits; a
+  Hamiltonian with nothing else to measure is
+  `PauliSumOracleError::NothingToMeasure` (#667).
+- **BREAKING:** for Rust users, `TrainFlow` and `RunCircuitFlow`
+  (`polypus-orchestration`) have a new public field,
+  `trace: Option<Arc<CallTracer>>`, so a struct literal must set it;
+  `trace: None` keeps today's behaviour.
+- For contributors: changelog entries go in `changelog.d/`, one file per
+  change, and the release pull request assembles them into `CHANGELOG.md`
+  with towncrier, so pull requests no longer conflict on `CHANGELOG.md`. See
+  *Changelog entries* in `docs/CONTRIBUTING.md`.
+- For contributors: the CI, Hygiene and SonarQube Cloud workflows also run on
+  GitHub merge-queue groups, a prerequisite for enabling the queue on `main`.
+  Hygiene checks the queue's candidate commit against `main` with the public
+  rules; SonarQube Cloud skips its jobs there, since the quality gate already
+  ran on the pull request and the push to `main` reports on the merged commit.
+- For contributors: the Hygiene check also scans the messages of the commits
+  it analyses (merge base to head on pull requests, base to head on merge-queue
+  groups and pushes to `main`) with the same public rules as file content, plus
+  the private patterns on `main`, and flags internal `bahia<N>` host names
+  alongside login-node names. Commit messages admit no allow-list exceptions.
+- For contributors: the Hygiene check rejects a change to `CHANGELOG.md`
+  while `Cargo.toml` carries an `X.Y.Z-dev` version; entries go in
+  `changelog.d/`, and only the release pull request assembles them into
+  `CHANGELOG.md`.
+
+### Removed
+- **BREAKING (`polypus_python`):** the internal `polypus_python` package no
+  longer exports `test_connection`, a placeholder that only printed a message,
+  and its infrastructure classes no longer take or store `num_qpus`,
+  `qubits_per_qpu` and `qpu_types`, which nothing read: build `Local()` instead
+  of `Local(num_qpus=..., ...)`. `polypus` itself is unchanged (#419).
+
+### Fixed
+- A seed drawn from OS entropy is now below `2**63`, the range of Aer's `seed_simulator`, so on a run's first call Aer receives the seed the run reports and a one-call run replays with `AerSimulator(seed_simulator=seed)`; about half of the drawn seeds used to be above it (#393).
+- On Windows the gate-parallel calibration is now cached under
+  `%LOCALAPPDATA%\polypus\` when `XDG_CACHE_HOME` is not set. PowerShell and cmd
+  define neither `XDG_CACHE_HOME` nor `HOME`, so the first native simulation of
+  every process measured the threshold again and never saved it.
+  `XDG_CACHE_HOME` still wins on every platform, and macOS and Linux are
+  unchanged. A Windows user who has `HOME` set and an existing cache in
+  `%HOME%\.cache\polypus\` measures once more, in under a second;
+  `calibrate_parallel_threshold()["cache_path"]` shows the new location (#416).
+- `polypus.qml.Ansatz.hardware_efficient` and `real_amplitudes` with a
+  negative `reps` raised `OverflowError`, and with a `reps` whose parameter
+  count does not fit in 64 bits a `PanicException` (which `except Exception`
+  does not catch); both, and any integer too large for a count, are now a
+  `ValueError` at the call that leaves the `Ansatz` as it was. A saved file
+  edited to such a count fails the same way. In `polypus-qml`,
+  `QuantumModel::compile` returns a `ValidationError` instead of panicking
+  (#505).
+- The native QML API now rejects samples with zero features. `qml.Dataset`,
+  `Model.fit`, `TrainedModel.predict` / `run`, `Model.circuit` /
+  `TrainedModel.circuit`, `qml.expval` / `qml.jacobian` / `qml.vjp` and
+  `qml.kernel_matrix` raise a `ValueError` (a `polypus.ConfigurationError` where
+  the entry point already raised one) saying that every sample needs at least one
+  feature, where they used to run a model that never saw the data and predicted a
+  constant. The amplitude encoder gets that message too, instead of the
+  zero-norm one. Fewer features than qubits stays accepted (contract C-11, #513).
+- The OpenQASM 2.0 export of a barrier on every qubit in order and of the
+  measurements `q[k] -> c[k]` of every qubit in order is now written as
+  `barrier q;` and `measure q -> c;`, the form the importer reads them back
+  in, as the OpenQASM 3 export already did. So
+  `to_qasm2(from_qasm2(to_qasm2(c)))` is byte-identical to `to_qasm2(c)` for
+  these circuits too (contract C-2), and the exported text of those two shapes
+  changes for the same program (#568).
+- The rest of the native QML API's integer arguments followed: a negative or
+  oversized `num_qubits` of `polypus.qml.Encoder`/`Ansatz`, or position of
+  `Z`/`X`/`Y`, raised `OverflowError`, and the same position in a
+  `[(pauli, position), …]` list (a `Readout` observable or an `Observable`
+  term) a `TypeError` that did not name it; all are now a `ValueError`, the
+  list form naming the term or observable and the factor. `Model.fit` with a
+  negative or oversized `batch_size` raised `OverflowError`; it is now the
+  `polypus.ConfigurationError` that `0` already raised, before any backend
+  exists. An object with `__index__` (a NumPy integer) is read as the integer
+  it returns, which an out-of-range message shows. Another type is still a
+  `TypeError` (#571).
+- A native QML model whose size fit in 64 bits but no circuit could hold was
+  accepted by its builder and only failed later, out of memory or time, in
+  `circuit`, `bind` or `fit`: `Ansatz(2).hardware_efficient(2**40)` built,
+  and so did a `hardware_efficient(reps, rotations=[])` on two or more qubits,
+  with no parameters but `reps` blocks of entanglers.
+  `Ansatz(2**40).real_amplitudes(0)` aborted the process on a failed
+  allocation, `Ansatz(2**62).real_amplitudes(0)` raised a `PanicException`,
+  and so did `Encoder(64).amplitude_encoder()`. All are now a `ValueError` at
+  the call, which leaves the object as it was, and so is a saved file edited
+  to such a model. On a single active qubit, where it emits no gate at all, a
+  `hardware_efficient(reps, rotations=[])` is still accepted, and building its
+  circuit no longer takes time in `reps` (#572).
+- **BREAKING:** the native QML entry points of 0.8.0 refuse a complex value
+  instead of dropping its imaginary part: a complex `x` (`Model.fit`,
+  `TrainedModel.predict`/`run`, `qml.Dataset`,
+  `Model.circuit`/`TrainedModel.circuit`), `y` (`Model.fit`, `qml.Dataset`) or
+  `y_train` (`train`, `qml.train`) is a `TypeError` naming the value's
+  position, whatever its imaginary part and whatever holds it. A NumPy complex
+  array, or a NumPy complex scalar in a list, was accepted cut to its real part
+  with a `ComplexWarning`, while the same value as a Python `complex` was
+  already a `TypeError` (#602).
+- A negative or oversized `shots`, `n_qpus`, `nodes` or `cores_per_qpu` (more
+  than 4294967295) or `seed` (more than 18446744073709551615) of `Model.fit`,
+  `TrainedModel.predict`/`run`, `qml.expval`, `qml.jacobian`, `qml.vjp` and
+  `qml.kernel_matrix` raised `OverflowError`; it is now a
+  `polypus.ConfigurationError` naming the argument and the value, before any
+  backend exists, on every infrastructure; a negative `shots`/`n_qpus` (and
+  `nodes`/`cores_per_qpu` on `cunqa`) gets the message of `0`. The same `seed`
+  of `Dataset.train_test_split` is now a `ValueError`. An out-of-range object
+  with `__index__` (a NumPy integer) is shown as the integer it returns (#607).
+- `run_quantum_circuit`, `train`, `qml.train` and `qml.predict` with `infrastructure="qmio"` and a native `backend` name (`"polypus"`) now reject a Qiskit circuit with QMIO's message instead of the native backend's, whose advice to use `backend="aer"` does not apply on QMIO (#617).
+- `QuboObservable` and `IsingObservable` (`polypus.Qubo` and `polypus.Ising`)
+  panicked when the shot counts of one candidate added up to more than
+  `u64::MAX`; they now return `ObservableError::Invalid`, as
+  `ParityObservable` does, and a total of exactly `u64::MAX` is still
+  evaluated. They also evaluated to `inf` when finite coefficients added up
+  past `f64::MAX` (two linear terms of `1e308`); a QUBO whose
+  `(|constant| + Σ|linear| + Σ|quadratic|)·|scale|` exceeds
+  `MAX_WEIGHT_BOUND` (about `4.9e288`) is now rejected at construction, a
+  `ValueError` from Python, and an Ising cost is checked on its QUBO form,
+  whose coefficients add up to as much as 9 times the Ising ones. Results of
+  every accepted cost are unchanged (#625).
+- An exact run on the native backend (`exact=True`) checked only its statevector against the memory budget, while it also held a vector of `2^n` probabilities and a map of up to `2^n` results per circuit: a dense 34-qubit run on a 512 GiB host passed the check and was then killed by the out-of-memory killer, with no Python exception. The probabilities vector is gone. `TrainedModel.run(exact=True)`, which returns those maps, now counts them against the budget beside the statevectors in flight: one that would not fit raises `polypus.InsufficientMemoryError` before it is allocated, after the run has dropped to one circuit at a time, while a sparse output stays cheap at any width; each map is freed as its Python dictionary is built, though those dictionaries (1.1 to 1.2 times the maps) are not counted. Exact training and gradients, `qml.expval`, `qml.jacobian`, `qml.vjp` and `TrainedModel.predict(exact=True)` build no map at all: they read each circuit's expectation values straight from its statevector, bit for bit what the map would give, so they need only the statevector budget, and the parameter-shift fallback of the exact gradient needs one statevector where the adjoint needs two. Under the fallback budget (no memory limit detected) nothing is refused, as before (#628).
+- The exact native path (`exact=True`) kept the map of probabilities of circuits it only reads for a few expectation values: an exact gradient of `qml.train` or `Model.fit` held one map per circuit of the gradient until the step ended (one per shifted circuit for the parameter-shift fallback, so on a dense output it needed far more memory than the adjoint gradient it replaces), the exact fitness one per circuit of a candidate window, the exact `qml.expval`, `qml.jacobian` and `qml.vjp` one per circuit of a block, and `TrainedModel.predict(exact=True)` one per row. Each circuit is now read as soon as its probabilities are computed and only its expectation values are kept, which also makes exact training faster; every result is unchanged, bit for bit. `TrainedModel.run(exact=True)` and the exact kernel, which return or read the probabilities themselves, are unchanged (#645).
+- `IsingObservable` (`polypus.Ising`) reported the errors of its expanded
+  QUBO as if they were about the caller's input. A finite field or coupling
+  whose expanded coefficients overflow `f64` (`-2h`, or `4J` for a coupling
+  near `f64::MAX`) was reported as a QUBO "linear" or "quadratic coefficient
+  … is not finite", and a sum above `MAX_WEIGHT_BOUND` as a bare
+  `Σ|c|·|scale|`, which can be up to 9 times the caller's own. The error now
+  names the field or coupling (or the constant they fold into) that
+  overflows and says the expanded QUBO cannot be built, and it reports the
+  bound as the expanded QUBO's sum, saying how much each field and coupling
+  adds to it. A variable whose expanded linear coefficient overflows while
+  the `-2h` and `-2J` on it are added up is named too. A `Σ|c|` that
+  overflows `f64` is reported as such, before the scale multiplies it,
+  instead of as `inf` or `NaN` "exceeding" the bound (with `scale = 0` the
+  product was `NaN`); this also changes the message of `QuboObservable`,
+  `ParityObservable` and `group_qubit_wise`. The error type
+  (`ObservableError::Invalid`, a `ValueError` from Python) is unchanged.
+
+### Documentation
+- The `documentation` link of the `polypus` crate, and the site's and README's Rust API links, point at docs.rs, which keeps the API of each release; the rustdoc on the site under `/rust/`, built from `main`, is linked as the unreleased API. For contributors, a root `justfile` holds every check CI runs and CI calls its recipes, so `just ci` reproduces them locally (`just ci-all` adds the MSRV, dependency-floor, packaging, semver, fuzz and Miri jobs); optional pre-commit hooks run rustfmt, ruff and nbstripout. ADR 0006 is marked accepted (#421).
+- The `ValueError`s of `polypus.Qubo`, `polypus.Qubo.from_matrix` and
+  `polypus.Ising` are now in the docstrings Python shows: they were written on
+  the constructors, whose doc comments PyO3 does not expose, so `help()` never
+  listed them. They now include the coefficient bound
+  (`sys.float_info.max / 2**65`, about 4.9e288; checked on the expanded QUBO
+  for `Ising`), and the `polypus.EvaluationError` raised when one candidate's
+  counts add up to more than `2**64 - 1`. The training guide states the bound.
+- The Qiskit Aer example of `examples/python-backend-template/worker.py` passed each request's seed to `AerSimulator(seed_simulator=...)` as is, though a registered backend receives any 64-bit seed and Aer rejects one of `2**63` or more, so a provider copying it would have failed on about half of a run's requests. It now masks the seed to 63 bits (`seed & (2**63 - 1)`, keeping `None`), and the protocol description in the worker, in `worker_template.py` and in the backends guide says when to mask (#642).
+- The documentation site (MkDocs Material) is published at the Pages root,
+  with the rustdoc of every crate under `/rust/`. Only the crate index pages
+  of the old rustdoc URLs (`.../polypus/<crate>/`) redirect to
+  `.../polypus/rust/<crate>/`; deeper rustdoc links change.
+- The site takes the Polypus cyan and octopus mark, Inter and JetBrains Mono
+  served from the site itself (no third-party font requests), and a new
+  landing page with a tabbed quickstart.
+
 ## [0.8.0] - 2026-10-30
 
 ### Upgrading from 0.7
@@ -860,7 +1499,8 @@ to look first:
 
 Initial release.
 
-[Unreleased]: https://github.com/Bahia-Software/polypus/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Bahia-Software/polypus/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Bahia-Software/polypus/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Bahia-Software/polypus/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/Bahia-Software/polypus/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/Bahia-Software/polypus/compare/v0.7.0...v0.7.1

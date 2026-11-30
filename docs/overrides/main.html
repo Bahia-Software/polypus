@@ -9,6 +9,11 @@
 {% endblock %}
 
 {% block announce %}
-  These docs follow the development branch ({{ config.extra.version }}). For the released 0.8.0, see the
+  {% if config.extra.version == config.extra.released %}
+  These docs describe the released {{ config.extra.released }}, also on
+  <a href="https://pypi.org/project/polypus-quantum/">PyPI</a>.
+  {% else %}
+  These docs follow the development branch ({{ config.extra.version }}). For the released {{ config.extra.released }}, see the
   <a href="https://pypi.org/project/polypus-quantum/">README on PyPI</a>.
+  {% endif %}
 {% endblock %}
