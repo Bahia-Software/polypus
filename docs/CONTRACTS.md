@@ -2903,7 +2903,9 @@ is also a `ValueError` (#418), as `train`'s do:
   must be non-empty, each with at least one feature (a zero-width row would
   encode nothing and predict a constant, #513), of equal width and finite.
   Fewer features than qubits stays accepted. Every value of `x` is a real
-  number (a `bool` reads as 0 or 1): a complex one, Python's or NumPy's, in
+  number (a `bool`, Python's or NumPy's, reads as 0 or 1, unlike an
+  execution integer or a count, where it is a `TypeError`, above): a
+  complex one, Python's or NumPy's, in
   any container (a list, a NumPy array of complex dtype, an object array, a
   0-d array in a list, or a 0-d object array holding one), is a `TypeError`
   naming its 0-based row and column, whatever its imaginary part, rather than
