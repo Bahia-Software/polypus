@@ -54,7 +54,8 @@ def bitstring_to_obj(bitstring):
 def check_bit_order():
     """Fail fast if the counts-key-to-node mapping is wrong: with only qubit 0
     set, the one edge at node 0 must be cut. Statevector, not Aer: Aer's
-    OpenMP threads in this process would deadlock the forked scipy workers."""
+    OpenMP threads in this process would deadlock scipy's workers where they
+    are forked (the default on Linux before Python 3.14)."""
     probe = QuantumCircuit(3)
     probe.x(0)
     (key,) = Statevector(probe).sample_counts(1)
@@ -184,12 +185,12 @@ def make_variance_function(graph, n_qubits, n_shots):
     return variance_fn
 
 
-def qaoa_expectation(params):
+def qaoa_expectation(params, qc, graph):
     qc_bound = qc.assign_parameters(params)
     backend = AerSimulator()
     result = backend.run(qc_bound, shots=10**4).result()
     counts = result.get_counts()
-    return -expectation_value(counts, bitstring_to_obj)
+    return -expectation_value(counts, lambda key: len(cut_edges(graph, key)))
 
 
 def compute_mean_energy(graph, counts):
@@ -423,6 +424,7 @@ if __name__ == "__main__":
         res = differential_evolution(
             qaoa_expectation,
             bounds,
+            args=(qc, graph),
             maxiter=MAX_GENERATIONS,
             polish=False,
             popsize=max(1, POPULATION_SIZE // (2 * layers)),
