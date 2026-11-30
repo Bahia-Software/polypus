@@ -342,7 +342,7 @@ pub fn qml_train<'py>(
     // non-fusing backend" rejection for a value the caller never chose.
     // `reject_foreign_circuit` above refused every native selection, so this
     // never calibrates the native threshold (pinned by `prepare`'s
-    // `every_selection_that_resolves_to_the_native_backend_is_native`).
+    // `every_selection_that_resolves_to_the_native_backend_names_it`).
     let backend_config = prepare::backend_config(py, selection, options, Some(effective_seed))?;
     // Suffix the caller-supplied `id` with a UUID v4 (see `train` and #75) so
     // concurrent qml.train runs sharing the same `id` never collide on the
