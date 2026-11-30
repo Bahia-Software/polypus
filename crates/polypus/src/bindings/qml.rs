@@ -1535,6 +1535,8 @@ impl Model {
     ) -> PyResult<Py<PyAny>> {
         let start = Instant::now();
         let py = x.py();
+        // Read Python's log levels before the GIL is released below (`python_log`).
+        super::python_log::refresh_levels(py);
         let (shots, n_qpus) = checked_shots_and_qpus(&shots, &n_qpus)?;
         let (nodes, cores_per_qpu) =
             checked_allocation(infrastructure, &nodes, &cores_per_qpu, walltime.as_deref())?;
@@ -2022,6 +2024,8 @@ impl TrainedModel {
         read: RowRead,
     ) -> PyResult<RowsRun> {
         let py = x.py();
+        // Read Python's log levels before the GIL is released below (`python_log`).
+        super::python_log::refresh_levels(py);
         let start = Instant::now();
         let checked = exec.check()?;
         let backend = checked.backend;
@@ -3429,6 +3433,8 @@ fn run_primitive<P: Primitive + Send>(
     exec: Execution<'_, '_>,
     checked: CheckedExecution<'_>,
 ) -> PyResult<()> {
+    // Read Python's log levels before the GIL is released below (`python_log`).
+    super::python_log::refresh_levels(py);
     let start = Instant::now();
     let (infrastructure, backend, n_qpus, shots, exact) = (
         exec.infrastructure,
