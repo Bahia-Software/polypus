@@ -204,8 +204,10 @@ depends on the term order, and a term can vanish below
    finite difference, as before #536. That is not silent:
    `PauliSumOracleFactory::gradient_unavailable()` returns the
    `SingleFrequencyError` naming the parameter and the gate, and `new` logs
-   it once with `log::warn!`. It is not an error either, because the factory
-   does not know the optimizer, and DE, PSO and the others need no gradient.
+   it once with `log::info!`. It is neither an error nor a warning, because
+   the factory does not know the optimizer, and DE, PSO and the others need
+   no gradient: a QAOA-style template, with γ repeated, would otherwise warn
+   on every DE or PSO run.
 
 ## Deviation from issue #536
 
@@ -232,10 +234,11 @@ the gradient "on the exact path". Neither is possible as written:
   either. The oracle's gradient therefore builds its candidates and combines
   their values in one private function that takes the evaluator as an
   argument: the oracle passes its windowed, shot-based evaluation, and the
-  test passes an exact evaluator built from the native backend's exact
-  probabilities (`run_circuits_exact`) and each group's `ParityObservable`,
-  the same pieces #534's exact path will use. The test cannot pass without
-  running the code the oracle ships.
+  test passes an exact evaluator that applies each group's bound circuit to
+  a `polypus_sim::Statevector` and reduces its probabilities with the
+  group's `ParityObservable`. It does not go through the native backend's
+  `run_circuits_exact`; covering that path is #534's job. The test cannot
+  pass without running the code the oracle ships.
 
 ## Deviation from issue #531
 

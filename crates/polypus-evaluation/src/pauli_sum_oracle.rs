@@ -162,9 +162,10 @@ impl PauliSumOracleFactory {
     /// [`Oracles`] carry the parameter-shift gradient of
     /// [`PauliSumOracle`]'s [`GradientOracle`] implementation; otherwise
     /// they carry none, Adam differentiates by finite differences, the reason
-    /// is logged once with `log::warn!`, and
+    /// is logged once with `log::info!`, and
     /// [`gradient_unavailable`](Self::gradient_unavailable) returns it. That
-    /// is not an error: the optimizers other than Adam need no gradient.
+    /// is not an error, nor a warning: the factory does not know the
+    /// optimizer, and the optimizers other than Adam need no gradient.
     ///
     /// # Errors
     ///
@@ -213,7 +214,7 @@ impl PauliSumOracleFactory {
             .map_err(PauliSumOracleError::Circuit)?;
         let gradient_unavailable = template.check_single_frequency().err();
         if let Some(reason) = &gradient_unavailable {
-            log::warn!(
+            log::info!(
                 "Pauli-sum cost: no exact parameter-shift gradient ({reason}); Adam will use \
                  finite differences"
             );
@@ -1621,12 +1622,13 @@ mod tests {
         );
     }
 
-    /// A captured `WARN` line, for the one test that reads the log.
-    struct Warnings(Mutex<Vec<String>>);
+    /// The captured `INFO` (and more severe) lines, for the one test that
+    /// reads the log.
+    struct Captured(Mutex<Vec<(log::Level, String)>>);
 
-    impl log::Log for Warnings {
+    impl log::Log for Captured {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() <= log::Level::Warn
+            metadata.level() <= log::Level::Info
         }
 
         fn log(&self, record: &log::Record<'_>) {
@@ -1634,14 +1636,14 @@ mod tests {
                 self.0
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .push(record.args().to_string());
+                    .push((record.level(), record.args().to_string()));
             }
         }
 
         fn flush(&self) {}
     }
 
-    static WARNINGS: Warnings = Warnings(Mutex::new(Vec::new()));
+    static CAPTURED: Captured = Captured(Mutex::new(Vec::new()));
 
     /// A template that fails `check_single_frequency` gets no gradient: the
     /// factory says why and logs it, and the run's `Oracles` carry no
@@ -1649,9 +1651,15 @@ mod tests {
     /// still evaluate it.
     #[test]
     fn a_template_without_single_frequency_parameters_has_no_gradient() {
-        // The only test of this binary that installs a logger.
-        log::set_logger(&WARNINGS).expect("no other logger in this test binary");
-        log::set_max_level(log::LevelFilter::Warn);
+        // A logger can be installed once per process. If another test of this
+        // binary installed one first, `set_logger` fails, and the check below
+        // says so instead of a panic inside `set_logger`'s `expect`.
+        let _ = log::set_logger(&CAPTURED);
+        assert!(
+            std::ptr::addr_eq(log::logger(), &CAPTURED),
+            "another test of this binary installed its own logger first"
+        );
+        log::set_max_level(log::LevelFilter::Info);
         let z0 = PauliMask::new([(0, Pauli::Z)]).expect("a valid string");
         // θ₀ in two angles.
         let repeated = ParameterizedCircuit::new(2)
@@ -1666,12 +1674,13 @@ mod tests {
             matches!(reason, SingleFrequencyError::Repeated { param: 0, .. }),
             "{reason:?}"
         );
-        let logged = WARNINGS.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let logged = CAPTURED.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // Logged at `INFO`, not `WARN`: a DE or PSO run on this template
+        // needs no gradient, so nothing is wrong.
         assert!(
-            logged
-                .iter()
-                .any(|line| line.contains("no exact parameter-shift gradient")
-                    && line.contains(&reason.to_string())),
+            logged.iter().any(|(level, line)| *level == log::Level::Info
+                && line.contains("no exact parameter-shift gradient")
+                && line.contains(&reason.to_string())),
             "{logged:?}"
         );
         let resources =
