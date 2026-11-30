@@ -17,9 +17,10 @@
 
 use pyo3::exceptions::{PyAttributeError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyList};
+use pyo3::types::{PyBool, PyFloat, PyList};
 use pyo3::{PyTraverseError, PyVisit};
 
+use super::extract::is_numpy_bool;
 use crate::evaluation::{EvaluationError, OracleErrorSlot};
 use crate::infrastructure::{attach_or, InterpreterUnavailable};
 use polypus_optimizers::{AskTell, AskTellError};
@@ -382,26 +383,14 @@ fn rows_of(
 struct Reals<'py> {
     real: Bound<'py, PyAny>,
     complex: Bound<'py, PyAny>,
-    /// `numpy.bool_`, when NumPy is imported (a NumPy value cannot exist
-    /// otherwise); NumPy is never imported here.
-    numpy_bool: Option<Bound<'py, PyAny>>,
 }
 
 impl<'py> Reals<'py> {
     fn new(py: Python<'py>) -> PyResult<Self> {
         let numbers = py.import("numbers")?;
-        let modules = py.import("sys")?.getattr("modules")?;
-        let numpy_bool = match modules.cast::<PyDict>() {
-            Ok(modules) => match modules.get_item("numpy")? {
-                Some(numpy) => numpy.getattr("bool_").ok(),
-                None => None,
-            },
-            Err(_) => None,
-        };
         Ok(Self {
             real: numbers.getattr("Real")?,
             complex: numbers.getattr("Complex")?,
-            numpy_bool,
         })
     }
 
@@ -415,12 +404,8 @@ impl<'py> Reals<'py> {
         if value.is_instance_of::<PyFloat>() {
             return value.extract::<f64>().map(Ok);
         }
-        let is_bool = value.is_instance_of::<PyBool>()
-            || match &self.numpy_bool {
-                Some(numpy_bool) => value.is_instance(numpy_bool)?,
-                None => false,
-            };
-        if is_bool {
+        // NumPy's `bool_` is recognised by its type, without importing NumPy.
+        if value.is_instance_of::<PyBool>() || is_numpy_bool(value) {
             return Ok(Err(format!("{}, a bool, not a number", shown(value))));
         }
         if value.is_instance(&self.complex)? && !value.is_instance(&self.real)? {

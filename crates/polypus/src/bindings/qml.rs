@@ -21,11 +21,10 @@ use std::time::{Duration, Instant};
 use numpy::ndarray::{Array2, Array3, ShapeError};
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArrayDyn};
 use pyo3::exceptions::{
-    PyFileNotFoundError, PyOSError, PyOverflowError, PyPermissionError, PyRuntimeError,
-    PyTypeError, PyValueError,
+    PyFileNotFoundError, PyOSError, PyPermissionError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyModule, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PyModule, PyTuple, PyType};
 
 use polypus_circuit::{CircuitError, ConcreteCircuit, ParameterizedCircuit};
 use polypus_qml::{
@@ -37,11 +36,11 @@ use polypus_qml::{
 };
 
 use super::backend_config::{
-    config_from_strings, validate_cunqa_allocation, validate_id, validate_shots_and_qpus,
+    checked_allocation, checked_seed, checked_shots_and_qpus, config_from_strings, validate_id,
 };
 use super::callback::validate_callback;
 use super::circuit::Circuit;
-use super::extract::{extract_labels, RealReader};
+use super::extract::{extract_labels, extract_unsigned, OutOfRangeCount, RealReader, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
@@ -78,92 +77,10 @@ fn validation_to_config_err(e: ValidationError) -> PyErr {
     configuration_error(e.to_string())
 }
 
-/// An integer (or an `__index__` one) that does not fit in the unsigned type
-/// it is read as (a `usize` count, a `u32` such as `shots`, a `u64` seed), as
-/// [`extract_unsigned`] finds it: the integer (what `__index__` returns, for
-/// an object that is not an `int`) as Python prints it, and its sign, which
-/// picks the message.
-struct OutOfRangeCount {
-    shown: String,
-    negative: bool,
-}
-
-impl OutOfRangeCount {
-    /// Why a count cannot be this value, the text of [`CountArg`]'s
-    /// `ValueError`.
-    fn message(&self) -> String {
-        let shown = &self.shown;
-        if self.negative {
-            format!("expected a non-negative integer, got {shown}")
-        } else {
-            format!("expected an integer of at most {}, got {shown}", usize::MAX)
-        }
-    }
-
-    /// Why the setting `name` cannot be this value: below zero,
-    /// `"{name} must be {lowest}, got …"`, in the words of the setting's own
-    /// lower bound; above `max`, the largest value its type holds,
-    /// `"{name} must be at most {max}, got …"`.
-    fn refusal(&self, name: &str, lowest: &str, max: impl std::fmt::Display) -> String {
-        let shown = &self.shown;
-        if self.negative {
-            format!("{name} must be {lowest}, got {shown}")
-        } else {
-            format!("{name} must be at most {max}, got {shown}")
-        }
-    }
-}
-
 /// `ob` as a `usize`, the conversion every count-like argument of the native
 /// API shares (contract C-11): [`extract_unsigned`] for a `usize`.
 fn extract_count(ob: &Bound<'_, PyAny>) -> PyResult<Result<usize, OutOfRangeCount>> {
     extract_unsigned(ob)
-}
-
-/// `ob` as the unsigned integer type `T` (`usize`, `u32` or `u64`): the value
-/// when it fits, an [`OutOfRangeCount`] for an integer outside `T`, which each
-/// caller refuses in its own words instead of PyO3's `OverflowError`, and
-/// PyO3's own error for anything else (a `TypeError` for another type).
-///
-/// A `bool` is not an integer here, although Python makes it an `int`: it is a
-/// `TypeError`, as `final_shots` treats one. So is a NumPy `bool_`, which is
-/// not a Python `bool` and which NumPy 2.0 still reads through `__index__` as
-/// `1`/`0`, with a `DeprecationWarning`. An object with `__index__` (a NumPy
-/// integer, say) is the integer it returns: an out-of-range one is described
-/// by that integer, never compared or printed as the object itself, which may
-/// support neither.
-fn extract_unsigned<'py, T>(ob: &Bound<'py, PyAny>) -> PyResult<Result<T, OutOfRangeCount>>
-where
-    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
-{
-    let py = ob.py();
-    if ob.is_instance_of::<PyBool>() || is_numpy_bool(ob) {
-        return Err(PyTypeError::new_err(format!(
-            "expected an integer, got a bool ({})",
-            ob.str()?
-        )));
-    }
-    match ob.extract::<T>() {
-        Ok(count) => Ok(Ok(count)),
-        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
-            let index = PyModule::import(py, "operator")?.call_method1("index", (ob,))?;
-            Ok(Err(OutOfRangeCount {
-                shown: index.str()?.to_string(),
-                negative: index.lt(0)?,
-            }))
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Whether `ob` is a NumPy boolean scalar (`numpy.bool_`, named `numpy.bool`
-/// from NumPy 2), recognised by its type without importing NumPy, as the
-/// training callback recognises its return value.
-fn is_numpy_bool(ob: &Bound<'_, PyAny>) -> bool {
-    let kind = ob.get_type();
-    let module = kind.module().map(|m| m.to_string()).unwrap_or_default();
-    let name = kind.name().map(|n| n.to_string()).unwrap_or_default();
-    module == "numpy" && (name == "bool_" || name == "bool")
 }
 
 /// A count argument, such as `reps` or `num_qubits`: a Python `int` that fits
@@ -216,126 +133,6 @@ impl std::fmt::Display for BatchSizeArg {
             BatchSizeArg::OutOfRange(out_of_range) => f.write_str(&out_of_range.shown),
         }
     }
-}
-
-/// An execution integer of the native API: `shots`, `n_qpus`, `nodes` and
-/// `cores_per_qpu` (`T = u32`) and `seed` (`T = u64`) of `Model.fit`,
-/// `TrainedModel.predict`/`run` and the primitives, and the `seed` of
-/// `Dataset.train_test_split`. The value when it fits in `T`, or the
-/// integer that does not (negative or oversized), kept so that the entry
-/// point refuses it at its place in the order of checks (contract C-11),
-/// naming the argument, rather than PyO3's `OverflowError` at the call. A
-/// `bool` or any other type is a `TypeError`.
-pub(crate) struct UnsignedArg<T>(Result<T, OutOfRangeCount>);
-
-impl<'a, 'py, T> FromPyObject<'a, 'py> for UnsignedArg<T>
-where
-    T: for<'b> FromPyObject<'b, 'py, Error = PyErr>,
-{
-    type Error = PyErr;
-
-    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        Ok(UnsignedArg(extract_unsigned(&ob)?))
-    }
-}
-
-impl<T: Copy> UnsignedArg<T> {
-    /// `value`, which fits: a signature's default. PyO3 shows a default that
-    /// is not a literal as `...`, so each signature with one restates itself
-    /// in a `text_signature`.
-    fn of(value: T) -> Self {
-        UnsignedArg(Ok(value))
-    }
-
-    /// The integer, or why the setting `name` cannot be it
-    /// ([`OutOfRangeCount::refusal`], with `max` the largest value of `T`).
-    fn in_range(&self, name: &str, lowest: &str, max: impl std::fmt::Display) -> Result<T, String> {
-        match &self.0 {
-            Ok(value) => Ok(*value),
-            Err(out_of_range) => Err(out_of_range.refusal(name, lowest, max)),
-        }
-    }
-}
-
-/// What a negative `shots` or `n_qpus` must be: the words of `0`'s refusal
-/// (`validate_shots_and_qpus`), so `-1` reads as `0` does.
-const AT_LEAST_ONE: &str = ">= 1";
-
-/// What a negative `nodes` or `cores_per_qpu` must be off `cunqa`: their
-/// type's bound, since only `cunqa` refuses `0`.
-const NON_NEGATIVE: &str = "an integer >= 0";
-
-/// What a negative `nodes` or `cores_per_qpu` must be on `cunqa`: the words of
-/// `0`'s refusal there (`validate_cunqa_allocation`), so `-1` reads as `0`
-/// does.
-const CUNQA_AT_LEAST_ONE: &str = ">= 1 for the 'cunqa' infrastructure";
-
-/// What a negative `seed` must be, in the words of `polypus.torch`'s check.
-const SEED_LOWEST: &str = "an integer >= 0 or None";
-
-/// `shots` and `n_qpus` checked as every native entry point checks them, one
-/// after the other: `shots` within a `u32` (a negative one with the message
-/// of `0`), then `>= 1` ([`validate_shots_and_qpus`]), then `n_qpus` the same
-/// way. Each refusal a `polypus.ConfigurationError` naming the argument and
-/// the value.
-fn checked_shots_and_qpus(
-    shots: &UnsignedArg<u32>,
-    n_qpus: &UnsignedArg<u32>,
-) -> PyResult<(u32, u32)> {
-    let shots = shots
-        .in_range("shots", AT_LEAST_ONE, u32::MAX)
-        .map_err(configuration_error)?;
-    // `shots`' own `>= 1` before `n_qpus`'s range: an `n_qpus` of 1 passes it.
-    validate_shots_and_qpus(shots, 1)?;
-    let n_qpus = n_qpus
-        .in_range("n_qpus", AT_LEAST_ONE, u32::MAX)
-        .map_err(configuration_error)?;
-    validate_shots_and_qpus(shots, n_qpus)?;
-    Ok((shots, n_qpus))
-}
-
-/// `nodes` and `cores_per_qpu` checked as every native entry point checks
-/// them, one after the other: each within a `u32` on any infrastructure, then
-/// its part of the CUNQA allocation ([`validate_cunqa_allocation`], which
-/// refuses `0` on `cunqa` only), and `walltime` last. Each
-/// refusal a `polypus.ConfigurationError` naming the argument and the value;
-/// a negative one says what `0`'s refusal says on `cunqa`
-/// (`nodes must be >= 1 for the 'cunqa' infrastructure, got -1`) and
-/// `nodes must be an integer >= 0, got -1` elsewhere.
-fn checked_allocation(
-    infrastructure: &str,
-    nodes: &UnsignedArg<u32>,
-    cores_per_qpu: &UnsignedArg<u32>,
-    walltime: Option<&str>,
-) -> PyResult<(u32, u32)> {
-    let lowest = if infrastructure == "cunqa" {
-        CUNQA_AT_LEAST_ONE
-    } else {
-        NON_NEGATIVE
-    };
-    let nodes = nodes
-        .in_range("nodes", lowest, u32::MAX)
-        .map_err(configuration_error)?;
-    // `nodes`' own part of the allocation before `cores_per_qpu`'s range: a
-    // `cores_per_qpu` of 1 and no `walltime` pass the rest of it.
-    validate_cunqa_allocation(infrastructure, nodes, 1, None)?;
-    let cores_per_qpu = cores_per_qpu
-        .in_range("cores_per_qpu", lowest, u32::MAX)
-        .map_err(configuration_error)?;
-    validate_cunqa_allocation(infrastructure, nodes, cores_per_qpu, walltime)?;
-    Ok((nodes, cores_per_qpu))
-}
-
-/// An explicit `seed` within a `u64`, or `None`: one outside it is refused
-/// with `wrap` (a `polypus.ConfigurationError` at the entry points, a plain
-/// `ValueError` in the `Dataset` builder), naming `seed` and the value.
-fn checked_seed(
-    seed: Option<&UnsignedArg<u64>>,
-    wrap: impl FnOnce(String) -> PyErr,
-) -> PyResult<Option<u64>> {
-    seed.map(|seed| seed.in_range("seed", SEED_LOWEST, u64::MAX))
-        .transpose()
-        .map_err(wrap)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4106,6 +3903,7 @@ pub(crate) fn register(qml: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bindings::extract::index_only;
     use polypus_qml::SizeLimit;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4466,13 +4264,6 @@ mod tests {
         });
     }
 
-    /// A Python expression for an object whose only integer protocol is
-    /// `__index__`, returning `value`: no `__lt__`, and a `str` that is not
-    /// the integer.
-    fn index_only(value: &str) -> String {
-        format!("type('IndexOnly', (), {{'__index__': lambda self: {value}}})()")
-    }
-
     #[test]
     fn a_batch_size_out_of_range_is_kept_for_fit_to_refuse() {
         Python::initialize();
@@ -4509,107 +4300,6 @@ mod tests {
                 let err = extract(source).err().unwrap();
                 assert!(err.is_instance_of::<PyTypeError>(py), "{source}: {err}");
             }
-        });
-    }
-
-    #[test]
-    fn pyo3_overflows_on_an_integer_outside_u32_or_u64() {
-        // What `extract_unsigned` relies on to tell "out of range" from
-        // "not an integer": PyO3's own `u32`/`u64` conversion raises
-        // `OverflowError`, never another exception, for both signs.
-        Python::initialize();
-        Python::attach(|py| {
-            let eval = |source: &str| {
-                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
-                    .unwrap()
-            };
-            let index_huge = index_only("2**70");
-            for source in ["-1", "2**32", "-2**70", index_huge.as_str()] {
-                let err = eval(source).extract::<u32>().unwrap_err();
-                assert!(err.is_instance_of::<PyOverflowError>(py), "{source}: {err}");
-            }
-            for source in ["-1", "2**64", "-2**70", index_huge.as_str()] {
-                let err = eval(source).extract::<u64>().unwrap_err();
-                assert!(err.is_instance_of::<PyOverflowError>(py), "{source}: {err}");
-            }
-        });
-    }
-
-    #[test]
-    fn an_execution_integer_out_of_range_is_kept_for_the_entry_point_to_refuse() {
-        Python::initialize();
-        Python::attach(|py| {
-            let eval = |source: &str| {
-                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
-                    .unwrap()
-            };
-            let as_u32 = |source: &str| eval(source).extract::<UnsignedArg<u32>>();
-            let as_u64 = |source: &str| eval(source).extract::<UnsignedArg<u64>>();
-            let shots = |arg: UnsignedArg<u32>| arg.in_range("shots", ">= 1", u32::MAX);
-            let seed =
-                |arg: UnsignedArg<u64>| arg.in_range("seed", "an integer >= 0 or None", u64::MAX);
-
-            // In range: the value, the whole of each type included, and an
-            // object with only `__index__` as the integer it returns.
-            let index_three = index_only("3");
-            for (source, value) in [
-                ("0", 0),
-                ("16", 16),
-                ("2**32 - 1", u32::MAX),
-                (index_three.as_str(), 3),
-            ] {
-                assert_eq!(shots(as_u32(source).unwrap()), Ok(value), "{source}");
-            }
-            for (source, value) in [("0", 0), ("2**64 - 1", u64::MAX), (index_three.as_str(), 3)] {
-                assert_eq!(seed(as_u64(source).unwrap()), Ok(value), "{source}");
-            }
-
-            // Outside it: kept, never PyO3's `OverflowError`, and described by
-            // the integer (never the object) with the setting's own words.
-            let index_minus_one = index_only("-1");
-            for (source, message) in [
-                ("-1", "shots must be >= 1, got -1"),
-                (index_minus_one.as_str(), "shots must be >= 1, got -1"),
-                ("2**32", "shots must be at most 4294967295, got 4294967296"),
-                (
-                    "2**70",
-                    "shots must be at most 4294967295, got 1180591620717411303424",
-                ),
-            ] {
-                assert_eq!(
-                    shots(as_u32(source).unwrap()),
-                    Err(message.to_string()),
-                    "{source}"
-                );
-            }
-            for (source, message) in [
-                ("-1", "seed must be an integer >= 0 or None, got -1"),
-                (
-                    "2**64",
-                    "seed must be at most 18446744073709551615, got 18446744073709551616",
-                ),
-            ] {
-                assert_eq!(
-                    seed(as_u64(source).unwrap()),
-                    Err(message.to_string()),
-                    "{source}"
-                );
-            }
-
-            // Another type is a `TypeError`, a `bool` included, for both.
-            for source in ["True", "False", "4.0", "'4'", "None", "4j"] {
-                let err = as_u32(source).err().unwrap();
-                assert!(err.is_instance_of::<PyTypeError>(py), "{source}: {err}");
-                let err = as_u64(source).err().unwrap();
-                assert!(err.is_instance_of::<PyTypeError>(py), "{source}: {err}");
-            }
-            // An `__index__` that raises propagates its own exception.
-            let raising = "type('Raising', (), {'__index__': \
-                           lambda self: (_ for _ in ()).throw(RuntimeError('boom'))})()";
-            let err = as_u32(raising).err().unwrap();
-            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
-            let err = as_u64(raising).err().unwrap();
-            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
         });
     }
 
