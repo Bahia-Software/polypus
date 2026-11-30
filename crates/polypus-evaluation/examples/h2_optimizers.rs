@@ -26,16 +26,23 @@
 //! - **The same budget.** Each run may execute at most `--budget` training
 //!   circuits (10 000 by default) of 10⁴ shots each, counted by the planner,
 //!   so Adam's shifted candidates count too. A run is stopped at the end of
-//!   the iteration after which the next one would exceed the budget.
+//!   the iteration after which the next one would exceed the budget. The
+//!   `final_shots` batch is outside the budget and not the same for every
+//!   optimizer (`Method::final_candidates`): up to five candidates for DE,
+//!   PSO and CMA-ES, `best_params` alone for the others, so the population
+//!   methods get an uncounted selection, at most 5 · 5 groups · 2.5·10⁵
+//!   shots, about 6 % of the training shots.
 //! - **The energy reported** is never the optimizer's best value (biased
 //!   low): the run's `final_shots` batch picks `final_params`, which are then
 //!   evaluated once more with another seed and 2.5·10⁵ shots per group
-//!   (σ ≈ 0.5 mHa). Its error against FCI is the accuracy; the exact energy
-//!   at `final_params` (no shots) gives the convergence apart from the noise.
+//!   (σ ≲ 0.5 mHa, the epic's bound for chemical accuracy; the measured
+//!   spread was 0.3 mHa). Its error against FCI is the accuracy; the exact
+//!   energy at `final_params` (no shots) gives the convergence apart from
+//!   the noise.
 //! - **Optimizer settings** are the defaults of the Python classes, except
 //!   what sets the budget (iterations, generations, sweeps; DE's population
 //!   is 10, as in the H₂ tests) and early stopping, which is off so that
-//!   every run spends its budget. "Adam (finite differences)" is Adam
+//!   no run stops on a tolerance. "Adam (finite differences)" is Adam
 //!   without the oracle's exact gradient, to show what #536 brings. COBYLA
 //!   needs the Python bindings of #532 and is not run.
 
