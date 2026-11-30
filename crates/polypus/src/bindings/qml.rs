@@ -36,14 +36,20 @@ use polypus_qml::{
     RotationAxis, SimplifiedTwoDesignAnsatz, StronglyEntanglingAnsatz, ValidationError,
 };
 
+use super::backend_config::{
+    config_from_strings, validate_cunqa_allocation, validate_id, validate_shots_and_qpus,
+};
 use super::callback::validate_callback;
 use super::circuit::Circuit;
-use super::{
-    check_seed_for_backend, config_from_strings, counts_to_pylist, extract_labels,
-    finish_optimization, interruptible_token, is_rotosolve, log_training_start,
-    method_from_pyclass, method_seed, resolve_optimizer_seed, seed_or_entropy, training_observer,
-    unique_id, validate_cunqa_allocation, validate_final_shots, validate_id, validate_method,
-    validate_shots_and_qpus, OptionsArg, RunResult,
+use super::extract::{extract_labels, RealReader};
+use super::interrupt::interruptible_token;
+use super::optimizer::{
+    is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
+};
+use super::options::OptionsArg;
+use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
+use super::seeds::{
+    check_seed_for_backend, method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id,
 };
 use crate::evaluation::{
     candidate_window_size, Label, MinibatchConfig, OracleErrorSlot, QmlOracleFactory, QmlSource,
@@ -581,11 +587,20 @@ fn check_layers(num_qubits: usize, layers: &[Layer]) -> PyResult<usize> {
     }
 }
 
-/// `num_qubits` must be at least 1; shared by `Encoder` and `Ansatz`.
+/// `num_qubits` must be at least 1 and at most
+/// [`MAX_MODEL_QUBITS`](polypus_qml::MAX_MODEL_QUBITS), which `compile` would
+/// refuse anyway, but only once a layer is added; shared by `Encoder` and
+/// `Ansatz`.
 fn check_num_qubits(class: &str, num_qubits: usize) -> PyResult<()> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err(format!(
             "{class} needs at least one qubit, got num_qubits=0"
+        )));
+    }
+    let max = polypus_qml::MAX_MODEL_QUBITS;
+    if num_qubits > max {
+        return Err(PyValueError::new_err(format!(
+            "{class} takes at most {max} qubits, got num_qubits={num_qubits}"
         )));
     }
     Ok(())
@@ -826,7 +841,10 @@ impl Ansatz {
     /// Append a QCNN convolution: one `block` (`"basic"`, 4 parameters, or
     /// `"cartan"`, 3) shared by every pair of active qubits that `pairing`
     /// selects (`"even_pairs"`/`"odd_pairs"`/`"alternating"`, default
-    /// `"alternating"`).
+    /// `"alternating"`). The pairing must select at least one pair of the
+    /// qubits active where the layer sits: `"odd_pairs"` needs at least three,
+    /// the others at least two; otherwise this raises `ValueError` and leaves
+    /// the `Ansatz` as it was.
     #[pyo3(signature = (block, pairing="alternating"))]
     fn conv<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -997,10 +1015,12 @@ impl PyReadout {
 /// `qml.train` (then without `y_train`) or the `x` slot of `qml.predict`.
 ///
 /// `Dataset(x, y=None)` validates the rows (non-empty, at least one feature,
-/// equal length, finite) and, if given, one finite label per row. Without `y` the dataset is
-/// *unlabeled* (plan F4): it trains only with `loss="expectation"`, and the mark
-/// survives a split. Labels are `float`s; class indices for
-/// `"categorical_cross_entropy"` are whole numbers.
+/// equal length, finite) and, if given, one finite label per row. A complex
+/// value in `x` or `y` (Python's or NumPy's, whatever its imaginary part) is a
+/// `TypeError` naming its position, never a value cut to its real part.
+/// Without `y` the dataset is *unlabeled* (plan F4): it trains only with
+/// `loss="expectation"`, and the mark survives a split. Labels are `float`s;
+/// class indices for `"categorical_cross_entropy"` are whole numbers.
 #[pyclass(module = "polypus.qml", name = "Dataset")]
 pub struct PyDataset {
     pub(crate) inner: polypus_qml::Dataset,
@@ -1012,9 +1032,10 @@ impl PyDataset {
     #[new]
     #[pyo3(signature = (x, y=None))]
     fn new(x: Bound<'_, PyAny>, y: Option<Bound<'_, PyAny>>) -> PyResult<Self> {
-        let rows: Vec<Vec<f64>> = x.extract()?;
+        let reals = RealReader::new(x.py())?;
+        let rows = reals.rows(&x, "x", |e| e)?;
         let (labels, labeled) = match y {
-            Some(y) => (y.extract::<Vec<f64>>()?, true),
+            Some(y) => (reals.values(&y, "y", |e| e)?, true),
             // Unlabeled: zeros satisfy the pure crate, which always carries
             // labels; `labeled` keeps them from ever reaching a supervised loss.
             None => (vec![0.0; rows.len()], false),
@@ -1254,7 +1275,8 @@ impl Model {
     /// `params` it is `self.bind(params).circuit(x)`, every angle fixed, and
     /// `params` is checked as `bind` checks it. `x` is checked as one row of
     /// `fit` is: a feature count the encoders cannot carry, or a value that is
-    /// not finite, is a `ValueError`.
+    /// not finite, is a `ValueError`; a complex value (Python's or NumPy's,
+    /// whatever its imaginary part) is a `TypeError` naming its position.
     #[pyo3(signature = (x, params=None))]
     fn circuit(&self, x: &Bound<'_, PyAny>, params: Option<Vec<f64>>) -> PyResult<Circuit> {
         match params {
@@ -1303,9 +1325,11 @@ impl Model {
     ///
     /// Every check runs before a backend exists and raises
     /// `polypus.ConfigurationError` (a `ValueError`), except a value of the
-    /// wrong type (a `final_shots` that is not an integer, a `callback` that is
-    /// neither callable nor `None`), a `TypeError`. The fitness is the
-    /// negated mean loss over the samples, which the optimizers maximise.
+    /// wrong type (a value of `x` or `y` that is not a real number, a complex
+    /// one included whatever its imaginary part; a `final_shots` that is not an
+    /// integer; a `callback` that is neither callable nor `None`), a
+    /// `TypeError`. The fitness is the negated mean loss over the samples,
+    /// which the optimizers maximise.
     #[pyo3(signature = (
         x, y=None, *, method, loss=None, shots=1024, infrastructure="local", n_qpus=1,
         nodes=1, cores_per_qpu=2, walltime=None, options=None, sim_method="automatic",
@@ -1506,7 +1530,8 @@ fn check_exact_final_shots(exact: bool, final_shots: Option<u32>) -> PyResult<()
 
 /// The training set and whether it has labels: a [`Dataset`](PyDataset) as it
 /// is (then `y` is an error), or rows plus an optional `y`, read with the same
-/// label checks as `qml.train`'s `y_train`.
+/// label checks as `qml.train`'s `y_train`. A complex value in the rows is a
+/// `TypeError` naming its row and column (see [`RealReader`]).
 fn native_dataset(
     x: &Bound<'_, PyAny>,
     y: Option<&Bound<'_, PyAny>>,
@@ -1521,10 +1546,10 @@ fn native_dataset(
         let dataset = dataset.try_borrow()?;
         return Ok((dataset.inner.clone(), dataset.labeled));
     }
-    let rows: Vec<Vec<f64>> = x.extract()?;
+    let rows = RealReader::new(x.py())?.rows(x, "x", |e| e)?;
     let labels = y
         .map(|y| {
-            extract_labels(y).map(|labels| {
+            extract_labels(y, "y").map(|labels| {
                 labels
                     .into_iter()
                     .map(|label| match label {
@@ -2077,13 +2102,16 @@ impl TrainedModel {
 /// The circuit `spec` runs for the one sample `x`, as `run_rows` builds it for
 /// a row: compiled for `x`'s feature count and with the template's free angles
 /// or, with `params` (already checked against the model), bound to them. `x`
-/// goes through the checks a row does, through the same `Dataset`.
+/// goes through the checks a row does, through the same `Dataset`. A complex
+/// value in `x` is the `TypeError` naming its position that a row raises, not
+/// the generic "one sample" one, which covers what is not a flat sequence of
+/// real numbers.
 fn sample_circuit(
     spec: &QuantumModel,
     x: &Bound<'_, PyAny>,
     params: Option<&[f64]>,
 ) -> PyResult<Circuit> {
-    let x: Vec<f64> = x.extract().map_err(|e: PyErr| {
+    let x = RealReader::new(x.py())?.values(x, "x", |e: PyErr| {
         if e.is_instance_of::<PyTypeError>(x.py()) {
             let err = PyTypeError::new_err("x must be one sample, a flat sequence of floats");
             err.set_cause(x.py(), Some(e));
@@ -3261,7 +3289,9 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 ///   whole call, with the GIL released; Ctrl+C stops it between blocks.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`).
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
+/// rows of real numbers: a `TypeError` (a complex value, Python's or NumPy's,
+/// whatever its imaginary part, names its position).
 #[pyfunction(name = "expval", signature = (
     model, x, params, *, shots=1024, infrastructure="local", n_qpus=1, nodes=1,
     cores_per_qpu=2, walltime=None, options=None, sim_method="automatic", noise_model=None,
@@ -3340,7 +3370,9 @@ pub fn expval<'py>(
 ///   circuit.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`).
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
+/// rows of real numbers: a `TypeError` (a complex value, Python's or NumPy's,
+/// whatever its imaginary part, names its position).
 #[pyfunction(name = "jacobian", signature = (
     model, x, params, *, wrt="params", shots=1024, infrastructure="local", n_qpus=1, nodes=1,
     cores_per_qpu=2, walltime=None, options=None, sim_method="automatic", noise_model=None,
@@ -3443,13 +3475,15 @@ fn shape_repr(shape: &[usize]) -> String {
 /// - **Structure first**, through `numpy.asarray(cotangent)`: rows as lists or
 ///   tuples, or a NumPy array. Ragged rows (NumPy's `ValueError`) or a shape
 ///   other than `(rows, observables)` is a `polypus.ConfigurationError` naming
-///   the expected shape; a complex dtype too, rather than losing the
+///   the expected shape. A complex dtype is checked before the shape, and is
+///   the `TypeError` `x` raises for a complex value rather than losing the
 ///   imaginary part in the conversion. Any other exception of NumPy's (a
 ///   `MemoryError`, say) propagates as it is.
 /// - **Then the values**: a real or boolean dtype is converted to `float64`
-///   in one go; any other (strings, objects such as `None`) is read value by
-///   value as `x` is, so a value that is not a real number is the `TypeError`
-///   `x` raises for it. Non-finite values are taken as they are.
+///   in one go; any other (strings, objects such as `None` or a complex
+///   number) is read value by value as `x` is, through [`RealReader`], so a
+///   value that is not a real number is the `TypeError` `x` raises for it.
+///   Non-finite values are taken as they are.
 fn cotangent_values(
     cotangent: &Bound<'_, PyAny>,
     rows: usize,
@@ -3469,11 +3503,13 @@ fn cotangent_values(
             e
         }
     })?;
-    let kind: String = as_is.getattr("dtype")?.getattr("kind")?.extract()?;
+    let dtype = as_is.getattr("dtype")?;
+    let kind: String = dtype.getattr("kind")?.extract()?;
     if kind == "c" {
-        return Err(configuration_error(format!(
-            "cotangent must be a (rows, observables) = {expected} array of real values, got \
-             complex ones"
+        return Err(PyTypeError::new_err(format!(
+            "cotangent must hold real numbers, as x does, got a complex array ({}); the \
+             imaginary part is never dropped, even when it is zero",
+            dtype.str()?
         )));
     }
     let shape: Vec<usize> = as_is.getattr("shape")?.extract()?;
@@ -3490,21 +3526,19 @@ fn cotangent_values(
         return Ok(array.as_array().iter().copied().collect());
     }
     // Strings, objects, dates: value by value, with `x`'s `TypeError` for the
-    // first that is not a real number.
-    as_is
-        .call_method0("ravel")?
-        .call_method0("tolist")?
-        .extract::<Vec<f64>>()
-        .map_err(|e| {
-            if e.is_instance_of::<PyTypeError>(py) {
-                PyTypeError::new_err(format!(
-                    "cotangent must hold real numbers, as x does: {}",
-                    e.value(py)
-                ))
-            } else {
-                e
-            }
-        })
+    // first that is not a real number. `tolist` keeps an object array's own
+    // values, so a NumPy complex scalar reaches the reader as it is.
+    let values = RealReader::new(py)?.rows(&as_is.call_method0("tolist")?, "cotangent", |e| {
+        if e.is_instance_of::<PyTypeError>(py) {
+            PyTypeError::new_err(format!(
+                "cotangent must hold real numbers, as x does: {}",
+                e.value(py)
+            ))
+        } else {
+            e
+        }
+    })?;
+    Ok(values.into_iter().flatten().collect())
 }
 
 /// `polypus.qml.vjp(model, x, params, cotangent, *, wrt="params", …)`: the
@@ -3518,8 +3552,8 @@ fn cotangent_values(
 ///   encoder is [`jacobian`]'s `polypus.ConfigurationError`); **`"both"`** the
 ///   tuple `(by_params, by_inputs)`, each identical to its separate call. Any
 ///   other `wrt` is a `polypus.ConfigurationError`.
-/// - **`cotangent`** is rows of real values or a 2-D NumPy array (complex is
-///   refused), of shape exactly `(rows, observables)` (otherwise a
+/// - **`cotangent`** is rows of real values or a 2-D NumPy array (a complex
+///   value is `x`'s `TypeError`), of shape exactly `(rows, observables)` (otherwise a
 ///   `polypus.ConfigurationError`), its values read as `x`'s are (a string or
 ///   `None` is the same `TypeError`) and taken as they are: a `NaN` or an
 ///   infinity propagates to the product as it does through the contraction of
@@ -3537,8 +3571,9 @@ fn cotangent_values(
 ///   [`jacobian`]'s, with its rules.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except a cotangent value
-/// that is not a real number: the `TypeError` `x` raises for one.
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
+/// rows of real numbers ([`expval`]'s `TypeError`) and a cotangent value that
+/// is not a real number: the `TypeError` `x` raises for one.
 #[pyfunction(name = "vjp", signature = (
     model, x, params, cotangent, *, wrt="params", shots=1024, infrastructure="local", n_qpus=1,
     nodes=1, cores_per_qpu=2, walltime=None, options=None, sim_method="automatic",
@@ -3631,14 +3666,15 @@ fn kernel_encoder<'py>(encoder: &Bound<'py, PyAny>) -> PyResult<Bound<'py, Encod
 }
 
 /// The rows of `x` (rows or a `Dataset`, whose labels are not used) for
-/// `qml.kernel_matrix`, checked as `qml.expval` checks its rows (empty,
-/// zero-width, ragged, non-finite), each a `polypus.ConfigurationError`
-/// naming `name`.
+/// `qml.kernel_matrix`, checked as `qml.expval` checks its rows: a complex
+/// value is a `TypeError` naming `name` and its position (see
+/// [`RealReader`]); then empty, zero-width, ragged or non-finite rows, each a
+/// `polypus.ConfigurationError` naming `name`.
 fn kernel_rows(x: &Bound<'_, PyAny>, name: &str) -> PyResult<polypus_qml::Dataset> {
     if let Ok(dataset) = x.cast::<PyDataset>() {
         return Ok(dataset.try_borrow()?.inner.clone());
     }
-    let rows: Vec<Vec<f64>> = x.extract()?;
+    let rows = RealReader::new(x.py())?.rows(x, name, |e| e)?;
     polypus_qml::Dataset::from_rows(&rows, &vec![0.0; rows.len()])
         .map_err(|e| configuration_error(format!("{name}: {e}")))
 }
@@ -3678,7 +3714,9 @@ fn kernel_states(
 ///   not be positive semi-definite.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`).
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x1` or `x2` that
+/// is not rows of real numbers: a `TypeError` (a complex value, Python's or
+/// NumPy's, whatever its imaginary part, names its position).
 #[pyfunction(name = "kernel_matrix", signature = (
     encoder, x1, x2=None, *, shots=1024, infrastructure="local", n_qpus=1, nodes=1,
     cores_per_qpu=2, walltime=None, options=None, sim_method="automatic", noise_model=None,
@@ -3801,6 +3839,7 @@ pub(crate) fn register(qml: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polypus_qml::SizeLimit;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -4047,9 +4086,10 @@ mod tests {
     }
 
     #[test]
-    fn check_layers_refuses_a_parameter_count_that_does_not_fit() {
+    fn check_layers_refuses_a_model_past_the_size_limits() {
         Python::initialize();
-        let too_many = |layer: usize| ValidationError::TooManyParams { layer }.to_string();
+        let too_large =
+            |layer: usize, reason| ValidationError::ModelTooLarge { layer, reason }.to_string();
         let message = |layers: &[Layer]| {
             Python::attach(|py| match check_layers(2, layers) {
                 Ok(count) => panic!("expected an error, got {count} parameter(s)"),
@@ -4059,26 +4099,54 @@ mod tests {
                 }
             })
         };
-        // A huge `reps` on its own.
+        // A count that does not fit in a usize.
         let huge = Layer::HardwareEfficient(HardwareEfficientAnsatz::new(usize::MAX));
-        assert_eq!(message(&[huge]), too_many(0));
+        assert_eq!(message(&[huge]), too_large(0, SizeLimit::Overflow));
         let huge = Layer::SimplifiedTwoDesign(SimplifiedTwoDesignAnsatz::new(usize::MAX));
-        assert_eq!(message(&[huge]), too_many(0));
-        // 2 × (2^63 − 1) parameters fit; a convolution or a pooling after them
-        // does not.
-        let full = Layer::HardwareEfficient(HardwareEfficientAnsatz {
-            rotations: vec![RotationAxis::Rx],
-            final_rotation_layer: false,
-            ..HardwareEfficientAnsatz::new(usize::MAX / 2)
-        });
+        assert_eq!(message(&[huge]), too_large(0, SizeLimit::Overflow));
+        // One that fits but passes the budget: 5·2^40 + 4 gates.
+        let budget = |gates| SizeLimit::Budget {
+            gates,
+            max_gates: 4_000_000,
+        };
+        let big = Layer::HardwareEfficient(HardwareEfficientAnsatz::new(1 << 40));
         assert_eq!(
-            check_layers(2, std::slice::from_ref(&full)).unwrap(),
-            usize::MAX - 1
+            message(std::slice::from_ref(&big)),
+            too_large(0, budget(5_497_558_138_884))
         );
-        let conv = Layer::Conv(ConvLayer::new(ConvBlock::Basic));
-        assert_eq!(message(&[full.clone(), conv]), too_many(1));
-        let pool = Layer::Pool(PoolLayer::new(PoolBlock::Basic));
-        assert_eq!(message(&[full, pool]), too_many(1));
+        // Entanglers alone, after the 5 gates of a `real_amplitudes(1)`.
+        let entanglers_only = Layer::HardwareEfficient(HardwareEfficientAnsatz {
+            rotations: vec![],
+            ..HardwareEfficientAnsatz::new(1 << 40)
+        });
+        let small = Layer::HardwareEfficient(HardwareEfficientAnsatz::real_amplitudes(1));
+        assert_eq!(
+            message(&[small, entanglers_only]),
+            too_large(1, budget(1_099_511_627_781))
+        );
+    }
+
+    #[test]
+    fn check_num_qubits_refuses_zero_and_more_than_the_limit() {
+        Python::initialize();
+        Python::attach(|py| {
+            let message = |num_qubits| {
+                let err = check_num_qubits("Ansatz", num_qubits).unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py), "{err}");
+                err.value(py).to_string()
+            };
+            assert_eq!(
+                message(0),
+                "Ansatz needs at least one qubit, got num_qubits=0"
+            );
+            assert_eq!(
+                message(1_000_001),
+                "Ansatz takes at most 1000000 qubits, got num_qubits=1000001"
+            );
+            assert!(message(usize::MAX).contains(&usize::MAX.to_string()));
+            assert!(check_num_qubits("Ansatz", 1).is_ok());
+            assert!(check_num_qubits("Ansatz", 1_000_000).is_ok());
+        });
     }
 
     #[test]
