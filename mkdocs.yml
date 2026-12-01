@@ -141,4 +141,5 @@ nav:
           - adr/0007-native-qml.md
           - adr/0008-vector-jacobian-product.md
           - adr/0009-pauli-sum-oracle.md
+          - adr/0010-planner-watches-interrupts-mid-wave.md
   - Changelog: changelog.md

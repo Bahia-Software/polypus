@@ -198,40 +198,78 @@ pub trait QuantumBackend: Send + Sync {
     /// Release any held resources (SLURM jobs, cloud sessions, QPU reservations, …).
     fn close(&self) {}
 
-    /// **Asynchronously abort an in-flight [`run_circuits`](Self::run_circuits)
-    /// call**, invoked from *another thread* while a call is blocked.
+    /// **Asynchronously abort the in-flight [`run_circuits`](Self::run_circuits)
+    /// and [`run_shots_distributed`](Self::run_shots_distributed) calls**, invoked
+    /// from *another thread* while a call runs or is blocked.
     ///
-    /// The cooperative [`CancelToken`] only takes effect *between* waves (a wave is
-    /// atomic). Once a `run_circuits` call has started, nothing stops it until it
-    /// returns — which is fine for the built-in backends, whose calls are either a
-    /// fast CPU loop (native) or a blocking Python/network call that returns on its
-    /// own. A backend that blocks for a long time on an external resource — the
-    /// subprocess bridge (a worker parked in `recv()`), a cloud session — overrides
-    /// this to signal that resource (e.g. send a signal to the child process) so
-    /// the blocked call unblocks and returns [`BackendError::Unresponsive`] or a
-    /// provider error. Polling a token from inside such a backend cannot work: the
-    /// thread is blocked and never reaches a poll point; hence this out-of-band
-    /// hook.
+    /// Once a call has started, nothing inside it can poll a [`CancelToken`]: the
+    /// thread is computing or blocked and never reaches a poll point; hence this
+    /// out-of-band hook. An override makes the calls in flight return soon,
+    /// typically with [`BackendError::Aborted`]: for example by stopping a
+    /// simulation at its next checkpoint, abandoning a network request, or
+    /// signalling a worker process. A call that starts after `cancel` returns
+    /// is not affected. It acts on every call in flight on this instance,
+    /// whichever run made it.
+    ///
+    /// Two callers exist, each enabled by its own opt-in:
+    /// - the **planner**, when it watches a wave
+    ///   ([`interrupts_mid_wave`](Self::interrupts_mid_wave)), on an interrupt
+    ///   (Ctrl+C at the Polypus edge) or a cooperative cancel of the run's token;
+    /// - the watcher thread of `polypus-orchestration`'s
+    ///   `Scheduler::run_cancellable`
+    ///   ([`wants_cancel_watcher`](Self::wants_cancel_watcher)), on a cooperative
+    ///   cancel only.
     ///
     /// The default is a no-op — correct for every backend whose calls are
-    /// self-terminating. The planner-side watcher thread that calls this when a
-    /// [`CancelToken`] flips mid-wave lives in `polypus-orchestration`'s
-    /// `Scheduler::run_cancellable`, and is spawned only for backends that opt in via
-    /// [`wants_cancel_watcher`](Self::wants_cancel_watcher).
+    /// self-terminating and short.
     fn cancel(&self) {}
 
-    /// Whether a run driving this backend should spawn the mid-wave cancellation
+    /// Whether a run driving this backend should spawn the scheduler's
     /// **watcher thread** that calls [`cancel`](Self::cancel) when the run's
-    /// [`CancelToken`] flips.
+    /// [`CancelToken`] is cancelled.
     ///
-    /// The default is `false`: every built-in backend's `run_circuits` is
-    /// self-terminating (a fast CPU loop, or a blocking Python/network call that
-    /// returns on its own), so a watcher would be a thread spawned per run for a
-    /// no-op `cancel` — pure overhead and no behaviour change. A backend that can
-    /// block for a long time on an external resource and *needs* an out-of-band
-    /// abort — the subprocess bridge, a cloud session — overrides this to `true`,
-    /// and only then does `Scheduler::run_cancellable` spawn the watcher for it.
+    /// The default is `false`. The watcher is a thread for the whole run that
+    /// checks the token every 50 ms and is joined when the run ends, so the run
+    /// can take up to 50 ms longer; it never polls the token's [`Interrupt`]
+    /// guard, so it never sees a Ctrl+C. A backend that blocks for a long
+    /// time on an external resource and is interrupted by other means — the
+    /// subprocess bridge, whose worker gets the terminal's Ctrl+C through its
+    /// process group — overrides this to `true`, and only then does
+    /// `Scheduler::run_cancellable` spawn the watcher for it. A backend that
+    /// wants Ctrl+C to stop a wave in flight opts into
+    /// [`interrupts_mid_wave`](Self::interrupts_mid_wave) instead.
     fn wants_cancel_watcher(&self) -> bool {
+        false
+    }
+
+    /// Whether a [`Planner`] should **watch the wave of `tasks` from the calling
+    /// thread** and call [`cancel`](Self::cancel) if the run is interrupted or
+    /// cancelled while that wave is in flight. Asked once per wave, on the
+    /// calling thread, with the tasks of that wave only.
+    ///
+    /// When `true` and the run's [`CancelToken`] carries an
+    /// [`Interrupt`] guard that can see an interrupt from the calling thread, the
+    /// planner makes the wave's call on a scoped thread and polls the token
+    /// from the calling thread every 25 ms — the thread where the Polypus edge's
+    /// Ctrl+C check works. On an interrupt it calls `cancel` once, waits for the
+    /// call to return and ends the run with the interrupt's error; on a
+    /// cooperative cancel, with [`InfrastructureError::Cancelled`]. The thread is
+    /// created for the wave and joined before the planner moves on, and the
+    /// worker wakes the calling thread as it ends, so a short wave does not wait
+    /// for a poll.
+    ///
+    /// Watching has a fixed cost per wave (a thread created and joined, measured
+    /// at about 21 µs; ADR 0010), so a backend whose waves can be very short
+    /// answers `true` only for the waves long enough to be worth it, for
+    /// instance from an estimate of the work they do.
+    ///
+    /// The default is `false`: the wave runs on the calling thread and an
+    /// interrupt is seen when it ends. Override it only together with a `cancel`
+    /// that stops a call in flight, and only if `run_circuits` and
+    /// `run_shots_distributed` may run on a thread other than the caller's
+    /// (a backend whose calls must run Python on the caller's thread must not).
+    fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
+        let _ = tasks;
         false
     }
 
@@ -276,7 +314,7 @@ pub trait QuantumBackend: Send + Sync {
         Ok(self.capabilities())
     }
 
-    /// The sensible default planner for this backend: the atomic-wave
+    /// The sensible default planner for this backend: the wave-by-wave
     /// [`SequentialPlanner`], used by every backend. The `polypus` edge opts into
     /// the [`ShotDistributingPlanner`] for single-circuit shot distribution.
     fn default_planner(&self) -> Arc<dyn Planner> {
@@ -540,6 +578,7 @@ mod default_method_tests {
     fn the_optional_hooks_default_to_off() {
         let backend = MinimalBackend::default();
         assert!(!backend.wants_cancel_watcher());
+        assert!(!backend.interrupts_mid_wave(&[]));
         assert_eq!(backend.replica_count(), None);
         assert_eq!(backend.walltime(), None);
         let caps = backend.capabilities();
