@@ -87,10 +87,13 @@ fn assert_skipped(report: &polypus_backend_conformance::Report, name: &str) {
     );
 }
 
-/// The pure-Rust native statevector backend is **fully conformant**. It has no
-/// `Unresponsive`/`Aborted`/clean-provider-error path (a synchronous CPU simulation
-/// cannot enter them), so those three classification checks legitimately skip — and
-/// nothing fails.
+/// The pure-Rust native statevector backend is **fully conformant**. Its
+/// classification checks skip — and nothing fails: a synchronous CPU simulation has
+/// no `Unresponsive` or clean-provider-error path, and its `Aborted` path (a
+/// `cancel()` from the planner, which watches its waves) is reached through
+/// `interrupts_mid_wave`, not through the `wants_cancel_watcher` the battery's
+/// `interrupted_call_is_aborted` requires, so no `Fault::Aborted` factory is
+/// supplied (issue #438).
 #[test]
 fn native_backend_conforms() {
     let report = Conformance::new("native", || {
