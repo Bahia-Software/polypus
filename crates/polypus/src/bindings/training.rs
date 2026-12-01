@@ -306,7 +306,7 @@ pub fn train<'py>(
         seed: Some(effective_seed),
     };
     let tracer = py.detach(|| call_trace::open(trace, header));
-    // Pair the backend with its default planner (the atomic-wave SequentialPlanner)
+    // Pair the backend with its default planner (the wave-by-wave SequentialPlanner)
     // and validate the pairing up front.
     let scheduler = prepare::scheduler(&config, None)
         .map_err(crate::exceptions::infrastructure_error_to_pyerr)
@@ -327,10 +327,12 @@ pub fn train<'py>(
     };
     // Release the GIL for the whole optimization: parameter binding and native
     // simulation are GIL-free, so holding it would stall every other Python
-    // thread and (with the Planner's between-wave check_signals) keep Ctrl+C from
-    // taking effect until the run ends. See docs/ENGINEERING.md §3. The run token
+    // thread and (with the Planner's check_signals) keep Ctrl+C from taking
+    // effect until the run ends. See docs/ENGINEERING.md §3. The run token
     // carries the `check_signals`-backed interrupt guard the pyo3-free planner
-    // calls between waves, so Ctrl+C still aborts at the next wave boundary.
+    // calls between waves and, from the main thread, every 25 ms during a
+    // QMIO wave or a native one long enough to be watched, so Ctrl+C stops
+    // even a long wave.
     let token = interruptible_token();
     let result = py.detach(|| scheduler.run_cancellable(flow, &token));
     scheduler.close();
