@@ -4,7 +4,9 @@
 //! `final_shots`; its `final_shots` re-evaluation drawing new noise; the
 //! basis rotation of `Y`, which H2 alone cannot pin; and the exact
 //! parameter-shift gradient of #536 (ADR 0009, decision 8) with shots and
-//! through Adam.
+//! through Adam; and the shot allocation of #534 (decision 9), whose energy
+//! estimate has a lower variance than the uniform one at the same total
+//! shots.
 //!
 //! Statistics follow the epic (#528): σ² = Σ_g Var_g / shots, with `Var_g`
 //! the variance of group `g`'s per-shot value, read from the counts of the
@@ -14,12 +16,16 @@ use std::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, Mutex};
 
 use polypus_circuit::{GateInstruction, GateParam, ParameterizedCircuit};
-use polypus_evaluation::{EvaluationOracle, OracleErrorSlot, PauliSumOracleFactory};
+use polypus_evaluation::{
+    EvaluationOracle, OracleErrorSlot, PauliSumOracleFactory, ShotAllocation,
+};
 use polypus_infrastructure::{
     BoundCircuit, CancelToken, CircuitTask, Counts, InfrastructureError, NativeStatevectorBackend,
     OptLevel, Planner, PlannerRequirements, QuantumBackend, RunParams, SequentialPlanner,
 };
-use polypus_observable::{CostObservable, Grouping, MeasurementGroup, Pauli, PauliMask};
+use polypus_observable::{
+    BasisRotation, CostObservable, Grouping, MeasurementGroup, Pauli, PauliMask,
+};
 use polypus_optimizers::{AdamRule, DeStrategy};
 use polypus_orchestration::{
     AdamConfig, DeConfig, Method, OracleFactory, Resources, Scheduler, TrainFlow,
@@ -27,6 +33,7 @@ use polypus_orchestration::{
 use polypus_physics::chemistry::{H2Encoding, H2Molecule};
 use polypus_physics::hamiltonians::{PauliAxis, PauliSum, PhysicsHamiltonian};
 use polypus_sim::Statevector;
+use rayon::prelude::*;
 
 /// Shots per group in every evaluation below.
 const SHOTS: u32 = 10_000;
@@ -535,5 +542,176 @@ fn adam_trains_h2_with_the_parameter_shift_gradient() {
         (exact_energy(best) - fci).abs() < 1e-3,
         "Adam did not converge: θ = {best}, exact energy {}, FCI {fci}",
         exact_energy(best)
+    );
+}
+
+/// The exact variance of each group's per-shot value on the ansatz at `θ`:
+/// the bound ansatz, then the group's rotations, without shots.
+fn exact_group_variances(grouping: &Grouping, theta: f64) -> Vec<f64> {
+    let circuit = ansatz().assign_parameters(&[theta]).expect("one parameter");
+    grouping
+        .groups()
+        .iter()
+        .map(|group| {
+            let mut state = Statevector::new(4).expect("4 qubits");
+            for gate in circuit.gates() {
+                state.apply(gate).expect("a simulable gate");
+            }
+            for (qubit, rotation) in group.rotations() {
+                if rotation == BasisRotation::SdgThenH {
+                    state.apply(&GateInstruction::Sdg(qubit)).expect("S†");
+                }
+                state.apply(&GateInstruction::H(qubit)).expect("H");
+            }
+            let observable = group.observable();
+            let (mut mean, mut square) = (0.0, 0.0);
+            for (basis_state, amplitude) in state.amplitudes().iter().enumerate() {
+                let p = amplitude.norm_sqr();
+                let value = observable.value(basis_state as u64);
+                mean += p * value;
+                square += p * value * value;
+            }
+            square - mean * mean
+        })
+        .collect()
+}
+
+/// The variance ratio decision 9 predicts from exact variances, before
+/// rounding: Neyman's shares `∝ σ_g` with the floor of `shots / 10`, over
+/// uniform shots.
+fn predicted_ratio(variances: &[f64], shots: f64) -> f64 {
+    let groups = variances.len();
+    let sigmas: Vec<f64> = variances.iter().map(|v| v.sqrt()).collect();
+    let floor = (shots / 10.0).ceil();
+    let total = shots * groups as f64;
+    let mut floored = vec![false; groups];
+    let shares = loop {
+        let at_floor = floored.iter().filter(|&&f| f).count() as f64;
+        let weight: f64 = (0..groups)
+            .filter(|&g| !floored[g])
+            .map(|g| sigmas[g])
+            .sum();
+        let shares: Vec<f64> = (0..groups)
+            .map(|g| {
+                if floored[g] {
+                    floor
+                } else {
+                    (total - floor * at_floor) * sigmas[g] / weight
+                }
+            })
+            .collect();
+        let below: Vec<usize> = (0..groups)
+            .filter(|&g| !floored[g] && shares[g] < floor)
+            .collect();
+        if below.is_empty() {
+            break shares;
+        }
+        for g in below {
+            floored[g] = true;
+        }
+    };
+    let allocated: f64 = variances.iter().zip(&shares).map(|(v, n)| v / n).sum();
+    let uniform: f64 = variances.iter().map(|v| v / shots).sum();
+    allocated / uniform
+}
+
+/// The compared value of one seed: a fresh oracle on a fresh native backend
+/// with `shots` per group (on average, with `Variance`), evaluated once to
+/// warm up (uniform with either allocation) and once more.
+fn compared_energy(allocation: ShotAllocation, theta: f64, shots: u32, seed: u64) -> f64 {
+    let config = Arc::new(RunParams {
+        id: format!("pauli-sum-h2-allocation-{seed}"),
+        shots,
+        seed: Some(seed),
+        opt_level: OptLevel::default(),
+    });
+    let resources = Resources::new(
+        Arc::new(NativeStatevectorBackend::new(seed)),
+        Some(Arc::new(SequentialPlanner)),
+        config,
+    )
+    .expect("the planner suits the backend");
+    let errors = OracleErrorSlot::new();
+    let oracle = PauliSumOracleFactory::new(ansatz(), &to_masks(&h2()))
+        .expect("a valid cost")
+        .with_shot_allocation(allocation)
+        .expect("its squared reducers")
+        .build(&resources, &CancelToken::default(), &errors)
+        .evaluation;
+    oracle.evaluate_batch(&[vec![theta]]);
+    let value = oracle.evaluate_batch(&[vec![theta]])[0];
+    assert!(!errors.failed());
+    -value
+}
+
+/// The sample variance of the compared energies of `seeds`.
+fn sample_variance(
+    allocation: ShotAllocation,
+    theta: f64,
+    seeds: std::ops::Range<u64>,
+) -> (f64, f64) {
+    let energies: Vec<f64> = seeds
+        .into_par_iter()
+        .map(|seed| compared_energy(allocation, theta, 1000, seed))
+        .collect();
+    let n = energies.len() as f64;
+    let mean = energies.iter().sum::<f64>() / n;
+    let variance = energies.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    (variance, n)
+}
+
+/// #534's criterion (ADR 0009, decision 9 and Validation): at the same total
+/// shots, `F = s²_Variance / s²_Uniform` of the compared energies has the
+/// upper end of its 95 % confidence interval at most 1, `ln F` taken as
+/// normal with variance `2/(n_V − 1) + 2/(n_U − 1)`, and `ln F` is within
+/// 3.3 standard errors of the ratio predicted from the exact variances (a
+/// check that fails about one time in 1000). Seeds fixed beforehand,
+/// distinct between the allocations.
+fn assert_variance_is_lower(
+    theta: f64,
+    uniform: std::ops::Range<u64>,
+    variance: std::ops::Range<u64>,
+    predicted: f64,
+) {
+    let grouping = PauliSumOracleFactory::new(ansatz(), &to_masks(&h2()))
+        .expect("a valid cost")
+        .grouping()
+        .clone();
+    let rho = predicted_ratio(&exact_group_variances(&grouping, theta), 1000.0);
+    assert!((rho - predicted).abs() < 0.005, "predicted ratio {rho}");
+    let (s2_uniform, n_uniform) = sample_variance(ShotAllocation::Uniform, theta, uniform);
+    let (s2_variance, n_variance) = sample_variance(ShotAllocation::Variance, theta, variance);
+    let ln_f = (s2_variance / s2_uniform).ln();
+    let se = (2.0 / (n_variance - 1.0) + 2.0 / (n_uniform - 1.0)).sqrt();
+    assert!(
+        ln_f + 1.96 * se <= 0.0,
+        "F = {}, 95 % interval up to {}",
+        ln_f.exp(),
+        (ln_f + 1.96 * se).exp()
+    );
+    assert!(
+        (ln_f - rho.ln()).abs() <= 3.3 * se,
+        "F = {}, predicted {rho}",
+        ln_f.exp()
+    );
+}
+
+/// At the analytic optimum (the ground state), 500 seeds per allocation:
+/// predicted ratio 0.64.
+#[test]
+fn the_variance_allocation_lowers_the_variance_at_the_ground_state() {
+    assert_variance_is_lower(optimal_theta(), 0..500, 10_000..10_500, 0.64);
+}
+
+/// At the Hartree–Fock state (`θ = π`), where the `Z` group has no variance
+/// and gets its floor, 2000 seeds per allocation: predicted ratio 0.82
+/// (1000 / 1225).
+#[test]
+fn the_variance_allocation_lowers_the_variance_at_the_hartree_fock_state() {
+    assert_variance_is_lower(
+        std::f64::consts::PI,
+        20_000..22_000,
+        30_000..32_000,
+        1000.0 / 1225.0,
     );
 }
