@@ -808,6 +808,7 @@ dependencies = [
 name = "polypus-evaluation"
 version = "0.9.0"
 dependencies = [
+ "log",
  "polypus-circuit",
  "polypus-infrastructure",
  "polypus-observable",
