@@ -547,7 +547,7 @@ The acceptance criteria of #531, and the decisions above, map to tests:
   have the upper end of its 95 % confidence interval at most 1, and
   `|ln F − ln ρ| ≤ 3.3 · √(2/(n_V − 1) + 2/(n_U − 1))` for the ratio `ρ`
   predicted from the exact variances (0.64), a check that fails about one
-  time in 1000. At the Hartree–Fock state (`θ = 0`), `ρ` = 0.82 with the
+  time in 1000. At the Hartree–Fock state (`θ = π`), `ρ` = 0.82 with the
   floor, the same with 2000 seeds per mode (see the deviation from #534 for
   why more than the issue's 200).
 - **Allocation (#534), deterministic:** the rounding sums to `T` and breaks
