@@ -1426,8 +1426,8 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     with shots, `value_and_gradient`, `gradient_batch` and `gradient` are
     one batch of `2·dims + 1`, `2·dims` and 2 candidates, `scores_theta` is
     `true` and the value is the evaluation oracle's; a template that fails
-    `check_single_frequency` gets no gradient, with its reason and a
-    warning; a failure is recorded with finite zeros) and in
+    `check_single_frequency` gets no gradient, with its reason, logged at
+    `INFO`; a failure is recorded with finite zeros) and in
     `crates/polypus-evaluation/tests/pauli_sum_h2.rs` (H2's gradient within
     3σ of the analytic derivative, and Adam in a training run stepping on
     `θ ± π/2`, one batch per iteration, to within 1 mHa of FCI).
