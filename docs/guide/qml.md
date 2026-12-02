@@ -19,7 +19,7 @@ Both run on the same backends and infrastructures and take the same optimizers. 
 
 ## Qiskit circuits: `qml.train`
 
-`polypus.qml.train()` trains a data-encoding circuit: a Qiskit `feature_map` encodes each row of `x_train` (one sample per row, `len(feature_map.parameters)` values each), an `ansatz` holds the trainable weights, and the optimizer maximises the mean per-sample score over the training set. It takes the same optimizers and parameters as `train()` except `fusion` and `trace`, so a `qml.train` run writes no call trace. `polypus.External` works too: each candidate the library asks for runs one circuit per training sample, and `max_evaluations` counts candidates, not circuits.
+`polypus.qml.train()` trains a data-encoding circuit: a Qiskit `feature_map` encodes each row of `x_train` (one sample per row, `len(feature_map.parameters)` real, finite values each), an `ansatz` holds the trainable weights, and the optimizer maximises the mean per-sample score over the training set. The rows are checked before anything runs: a row of the wrong width is rejected naming the row, and a complex value (even one with no imaginary part: a `TypeError`) or a `NaN`/`inf` (a `ValueError`) is rejected naming its position, as `x_train[1][0]`. It takes the same optimizers and parameters as `train()` except `fusion` and `trace`, so a `qml.train` run writes no call trace. `polypus.External` works too: each candidate the library asks for runs one circuit per training sample, and `max_evaluations` counts candidates, not circuits.
 
 Pass `y_train` (one label per row) to train a supervised model: each sample is then scored against **its own label**. Here a binary classifier reads out the parity of the measured bits:
 
@@ -84,7 +84,7 @@ Integer labels (Python or NumPy ints and bools) reach your function as `int`; if
 
 ### Prediction
 
-To evaluate a trained model, `polypus.qml.predict()` builds the circuits training ran and executes every sample in one scheduled run: one backend batch and, on CUNQA, one allocation. Its `RunResult.counts` holds one dict per row, in row order; map them to classes with the objective's read-out:
+To evaluate a trained model, `polypus.qml.predict()` builds the circuits training ran and executes every sample in one scheduled run: one backend batch and, on CUNQA, one allocation. Its rows are checked as those of `x_train` are, naming `x`. Its `RunResult.counts` holds one dict per row, in row order; map them to classes with the objective's read-out:
 
 ```python
 run = polypus.qml.predict(
