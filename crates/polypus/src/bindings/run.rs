@@ -232,12 +232,12 @@ pub fn run_quantum_circuit<'py>(
     // Release the GIL for the whole run, mirroring `train`: circuit execution is
     // GIL-free on the native backend (and internally reacquires the GIL where
     // Aer/CUNQA need it), so holding it here would stall every other Python thread
-    // and (with the Planner's between-wave check_signals) keep Ctrl+C from taking
-    // effect until the run finishes. See docs/ENGINEERING.md §3. `n_qpus > 1`
-    // selects the shot-distributing planner (which apportions this one circuit's
-    // shots across replicas, conserving the total per C-3, and returns one counts
-    // map per replica); otherwise the backend's default atomic-wave planner runs
-    // the circuit as-is, as its single replica.
+    // and (with the Planner's check_signals) keep Ctrl+C from taking effect until
+    // the run finishes. See docs/ENGINEERING.md §3. `n_qpus > 1` selects the
+    // shot-distributing planner (which apportions this one circuit's shots across
+    // replicas, conserving the total per C-3, and returns one counts map per
+    // replica); otherwise the backend's default wave-by-wave planner runs the
+    // circuit as-is, as its single replica.
     let counts_result = qc
         .py()
         .detach(move || -> Result<Vec<Counts>, InfrastructureError> {
@@ -247,9 +247,11 @@ pub fn run_quantum_circuit<'py>(
                 Some(Arc::new(ShotDistributingPlanner::new(n_qpus)))
             };
             let scheduler = prepare::scheduler(&config, planner)?;
-            // A Ctrl+C during the run aborts it at the next wave boundary: the
-            // token carries the `check_signals`-backed interrupt guard the
-            // pyo3-free planner calls between waves.
+            // A Ctrl+C during the run aborts it: the token carries the
+            // `check_signals`-backed interrupt guard the pyo3-free planner calls
+            // between waves and, from the main thread, every 25 ms during a QMIO
+            // wave or a native one long enough to be watched, stopping it in
+            // flight.
             let out = scheduler.run_cancellable(
                 RunCircuitFlow {
                     circuits: vec![bound_qc],

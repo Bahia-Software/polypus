@@ -88,14 +88,18 @@ use polypus_backend::BackendBuildContext;
 use polypus_circuit::{CircuitError, ConcreteCircuit, ParameterizedCircuit};
 use serde_json::json;
 use serde_pickle::{DeOptions, SerOptions, Value as PickleValue};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use zeromq::{ReqSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 pub use crate::execution_config::QmioProgramFormat;
@@ -341,6 +345,57 @@ pub struct QmioBackend {
     max_reply_bytes: usize,
     /// Idempotency guard for [`close`](Self::close)/[`Drop`].
     closed: AtomicBool,
+    /// Advanced by every [`cancel`](QuantumBackend::cancel). A call reads it as
+    /// it starts and abandons its requests once it has moved on, so a `cancel`
+    /// stops the calls in flight and none that starts after it.
+    cancel_epoch: AtomicU64,
+    /// Wakes the requests in flight when [`cancel`](QuantumBackend::cancel)
+    /// advances `cancel_epoch`, wherever they wait (the socket's mutex, the
+    /// backoff, connect, send, receive). Never held across anything: `cancel`
+    /// takes no lock.
+    cancel_notify: Notify,
+}
+
+/// Why one QMIO request returned no counts.
+enum RequestError {
+    /// The request failed (see [`QmioError`]).
+    Qmio(QmioError),
+    /// [`cancel`](QuantumBackend::cancel) stopped it; the message says whether
+    /// it had been sent. Reported as [`BackendError::Aborted`]: it is not a
+    /// `QmioError`, whose variants are public and fixed.
+    Aborted(String),
+}
+
+impl From<QmioError> for RequestError {
+    fn from(e: QmioError) -> Self {
+        RequestError::Qmio(e)
+    }
+}
+
+/// What came first in [`first_of`].
+enum First<T> {
+    /// The work finished, with this output.
+    Done(T),
+    /// The cancellation did.
+    Cancelled,
+}
+
+/// Run `work` until it finishes or `cancelled` resolves, whichever comes first;
+/// `cancelled` is checked first, so a cancellation already requested wins. On a
+/// cancellation `work` is dropped where it waits. `cancelled` is borrowed, so
+/// one cancellation future can race several pieces of work in turn.
+async fn first_of<F: Future>(
+    work: F,
+    mut cancelled: Pin<&mut impl Future<Output = ()>>,
+) -> First<F::Output> {
+    let mut work = pin!(work);
+    std::future::poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(First::Cancelled);
+        }
+        work.as_mut().poll(cx).map(First::Done)
+    })
+    .await
 }
 
 impl QmioBackend {
@@ -398,6 +453,8 @@ impl QmioBackend {
             // 64 MiB: far above any realistic counts payload, far below "OOM".
             max_reply_bytes: 64 * 1024 * 1024,
             closed: AtomicBool::new(false),
+            cancel_epoch: AtomicU64::new(0),
+            cancel_notify: Notify::new(),
         })
     }
 
@@ -473,13 +530,36 @@ impl QmioBackend {
         }
     }
 
+    /// Resolves once [`cancel`](QuantumBackend::cancel) has been called since a
+    /// call that read `epoch` started. Registers for the wake-up before reading
+    /// the epoch, so a `cancel` between the two is not missed.
+    async fn cancelled_since(&self, epoch: u64) {
+        loop {
+            let mut notified = pin!(self.cancel_notify.notified());
+            notified.as_mut().enable();
+            if self.cancel_epoch.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Send one pickled request and parse the reply into counts, reconnecting
     /// and retrying on transient faults (Lazy Pirate).
+    ///
+    /// A [`cancel`](QuantumBackend::cancel) since the call that read `epoch`
+    /// started abandons the request wherever it waits, without the socket's
+    /// mutex being needed for it: queued for the socket, in the backoff, while
+    /// connecting, sending or receiving. Before the send has started nothing
+    /// left this process; from then on the request may have reached the QPU,
+    /// so the socket is discarded (the next request reconnects) and the
+    /// request is never resent.
     fn run_one(
         &self,
         program: &ProgramPayload,
         config_json: &str,
-    ) -> Result<HashMap<String, u64>, QmioError> {
+        epoch: u64,
+    ) -> Result<HashMap<String, u64>, RequestError> {
         // Full request payload (program text/bitcode + config): a large, per-call
         // diagnostic dump, so it stays behind `debug` rather than flooding the
         // default `info` log.
@@ -487,146 +567,197 @@ impl QmioBackend {
         let request = pickle_request(program, config_json)?;
 
         self.runtime.block_on(async {
+            let mut cancelled = pin!(self.cancelled_since(epoch));
             // The async mutex is acquired *inside* the runtime and held across the
             // request's `.await` points (ENGINEERING.md §9): a `tokio::sync::Mutex`
             // suspends a competing caller cooperatively instead of blocking an OS
             // thread, while still enforcing "one request at a time" over the single
             // REQ socket. Unlike `std::sync::Mutex` it has no poisoning, so there is
             // no poisoned-guard recovery to perform here.
-            let mut guard = self.socket.lock().await;
-            let deadline = Instant::now() + self.global_timeout;
-            let mut last_err: Option<QmioError> = None;
-            for attempt in 0..=self.max_retries {
-                // Global deadline: never start another attempt once the whole-call
-                // budget is spent. Each individual op below is separately bounded,
-                // so this caps total wall time even across reconnect/retry.
-                if Instant::now() >= deadline {
-                    return Err(last_err.unwrap_or_else(|| QmioError::Timeout {
-                        endpoint: self.endpoint.clone(),
-                        attempts: attempt,
-                        millis: self.global_timeout.as_millis(),
-                    }));
-                }
-                // Linear backoff before a retry; the first attempt is immediate.
-                if attempt > 0 {
-                    // A retry means the previous attempt hit a transient fault
-                    // and the REQ socket was discarded (Lazy Pirate). Surface it
-                    // at `warn` — recoverable, but an operator should see the QPU
-                    // link is flapping. Emitted before the `.await`, so the
-                    // logger's lock is never held across a suspension point.
-                    if let Some(err) = &last_err {
-                        log::warn!(
-                            "QMIO request to {} failed (attempt {}/{}), reconnecting and retrying: {err}",
-                            self.endpoint,
-                            attempt,
-                            self.max_retries + 1
-                        );
-                    }
-                    tokio::time::sleep(self.retry_backoff * attempt as u32).await;
-                }
-                // (Re)connect if we have no live socket, bounded by the timeout so
-                // an unreachable or hung endpoint cannot block the whole call.
-                if guard.is_none() {
-                    match tokio::time::timeout(self.recv_timeout, connect(&self.endpoint)).await {
-                        Ok(Ok(s)) => *guard = Some(s),
-                        Ok(Err(e)) => {
-                            last_err = Some(e);
-                            continue;
-                        }
-                        Err(_elapsed) => {
-                            last_err = Some(QmioError::Connect {
-                                endpoint: self.endpoint.clone(),
-                                source: format!(
-                                    "connect timed out after {} ms",
-                                    self.recv_timeout.as_millis()
-                                ),
-                            });
-                            continue;
-                        }
-                    }
-                }
-                let socket = match guard.as_mut() {
-                    Some(socket) => socket,
-                    None => {
-                        // Cannot happen (we just connected), but never panic:
-                        // record it and let the loop reconnect and retry.
-                        last_err = Some(QmioError::Internal(
-                            "socket unexpectedly absent after connect".to_string(),
-                        ));
-                        continue;
-                    }
-                };
-
-                // Send, bounded by the timeout. A REQ socket that fails or times
-                // out while sending is unusable and must be discarded.
-                match tokio::time::timeout(
-                    self.recv_timeout,
-                    socket.send(ZmqMessage::from(request.clone())),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
+            let mut guard = match first_of(self.socket.lock(), cancelled.as_mut()).await {
+                First::Done(guard) => guard,
+                First::Cancelled => return Err(self.cancelled_request(false)),
+            };
+            let sent = Cell::new(false);
+            match first_of(
+                self.exchange(&mut guard, &request, &sent),
+                cancelled.as_mut(),
+            )
+            .await
+            {
+                First::Done(result) => result.map_err(RequestError::Qmio),
+                First::Cancelled => {
+                    // Once the send has started the REQ socket waits for a reply
+                    // it will never read: discard it, as after a failed receive.
+                    if sent.get() {
                         drop_socket(&mut guard).await;
-                        last_err = Some(QmioError::Send(e.to_string()));
+                    }
+                    Err(self.cancelled_request(sent.get()))
+                }
+            }
+        })
+    }
+
+    /// The error of a request [`cancel`](QuantumBackend::cancel) stopped,
+    /// before or after its send started.
+    fn cancelled_request(&self, sent: bool) -> RequestError {
+        RequestError::Aborted(if sent {
+            format!(
+                "the QMIO request to {} was cancelled after it was sent: it may have been \
+                 delivered; the QPU may have executed it; not resent",
+                self.endpoint
+            )
+        } else {
+            format!(
+                "the QMIO request to {} was cancelled before it was sent: not sent",
+                self.endpoint
+            )
+        })
+    }
+
+    /// The request's attempts over the socket in `guard`: connect when there is
+    /// none, send, receive, with the retries and the deadline. `sent` is set as
+    /// the send starts.
+    async fn exchange(
+        &self,
+        guard: &mut Option<ReqSocket>,
+        request: &[u8],
+        sent: &Cell<bool>,
+    ) -> Result<HashMap<String, u64>, QmioError> {
+        let deadline = Instant::now() + self.global_timeout;
+        let mut last_err: Option<QmioError> = None;
+        for attempt in 0..=self.max_retries {
+            // Global deadline: never start another attempt once the whole-call
+            // budget is spent. Each individual op below is separately bounded,
+            // so this caps total wall time even across reconnect/retry.
+            if Instant::now() >= deadline {
+                return Err(last_err.unwrap_or_else(|| QmioError::Timeout {
+                    endpoint: self.endpoint.clone(),
+                    attempts: attempt,
+                    millis: self.global_timeout.as_millis(),
+                }));
+            }
+            // Linear backoff before a retry; the first attempt is immediate.
+            if attempt > 0 {
+                // A retry means the previous attempt hit a transient fault
+                // and the REQ socket was discarded (Lazy Pirate). Surface it
+                // at `warn` — recoverable, but an operator should see the QPU
+                // link is flapping. Emitted before the `.await`, so the
+                // logger's lock is never held across a suspension point.
+                if let Some(err) = &last_err {
+                    log::warn!(
+                        "QMIO request to {} failed (attempt {}/{}), reconnecting and retrying: {err}",
+                        self.endpoint,
+                        attempt,
+                        self.max_retries + 1
+                    );
+                }
+                tokio::time::sleep(self.retry_backoff * attempt as u32).await;
+            }
+            // (Re)connect if we have no live socket, bounded by the timeout so
+            // an unreachable or hung endpoint cannot block the whole call.
+            if guard.is_none() {
+                match tokio::time::timeout(self.recv_timeout, connect(&self.endpoint)).await {
+                    Ok(Ok(s)) => *guard = Some(s),
+                    Ok(Err(e)) => {
+                        last_err = Some(e);
                         continue;
                     }
                     Err(_elapsed) => {
-                        drop_socket(&mut guard).await;
-                        last_err = Some(QmioError::Timeout {
+                        last_err = Some(QmioError::Connect {
                             endpoint: self.endpoint.clone(),
-                            attempts: attempt + 1,
-                            millis: self.recv_timeout.as_millis(),
+                            source: format!(
+                                "connect timed out after {} ms",
+                                self.recv_timeout.as_millis()
+                            ),
                         });
                         continue;
-                    }
-                }
-
-                // The request has been accepted for sending (`zeromq` queues it
-                // locally; it may already have reached the server). Receive, bounded by the
-                // timeout — but from here a failure means the QPU may already have
-                // executed the request, so the result is UNKNOWN: we discard the
-                // stuck socket but must NOT resend (a blind retry risks a double
-                // execution). This is the send-failed vs result-unknown boundary.
-                let socket = match guard.as_mut() {
-                    Some(socket) => socket,
-                    None => {
-                        last_err = Some(QmioError::Internal(
-                            "socket unexpectedly absent after send".to_string(),
-                        ));
-                        continue;
-                    }
-                };
-                match tokio::time::timeout(self.recv_timeout, socket.recv()).await {
-                    Ok(Ok(reply)) => {
-                        // Raw wire reply (unparsed ZMQ frames): the noisiest,
-                        // lowest-level dump, kept at `trace`.
-                        log::trace!("QMIO reply: {reply:?}");
-                        let bytes = reply_payload(reply, self.max_reply_bytes)?;
-                        return parse_counts(&bytes);
-                    }
-                    Ok(Err(e)) => {
-                        drop_socket(&mut guard).await;
-                        return Err(QmioError::ResultUnknown {
-                            endpoint: self.endpoint.clone(),
-                            detail: format!("receive failed: {e}"),
-                        });
-                    }
-                    Err(_elapsed) => {
-                        drop_socket(&mut guard).await;
-                        return Err(QmioError::ResultUnknown {
-                            endpoint: self.endpoint.clone(),
-                            detail: format!("no reply within {} ms", self.recv_timeout.as_millis()),
-                        });
                     }
                 }
             }
-            Err(last_err.unwrap_or_else(|| QmioError::Timeout {
-                endpoint: self.endpoint.clone(),
-                attempts: self.max_retries + 1,
-                millis: self.global_timeout.as_millis(),
-            }))
-        })
+            let socket = match guard.as_mut() {
+                Some(socket) => socket,
+                None => {
+                    // Cannot happen (we just connected), but never panic:
+                    // record it and let the loop reconnect and retry.
+                    last_err = Some(QmioError::Internal(
+                        "socket unexpectedly absent after connect".to_string(),
+                    ));
+                    continue;
+                }
+            };
+
+            // Send, bounded by the timeout. A REQ socket that fails or times
+            // out while sending is unusable and must be discarded. From here a
+            // cancellation counts the request as sent.
+            sent.set(true);
+            match tokio::time::timeout(
+                self.recv_timeout,
+                socket.send(ZmqMessage::from(request.to_vec())),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    drop_socket(guard).await;
+                    last_err = Some(QmioError::Send(e.to_string()));
+                    continue;
+                }
+                Err(_elapsed) => {
+                    drop_socket(guard).await;
+                    last_err = Some(QmioError::Timeout {
+                        endpoint: self.endpoint.clone(),
+                        attempts: attempt + 1,
+                        millis: self.recv_timeout.as_millis(),
+                    });
+                    continue;
+                }
+            }
+
+            // The request has been accepted for sending (`zeromq` queues it
+            // locally; it may already have reached the server). Receive, bounded by the
+            // timeout — but from here a failure means the QPU may already have
+            // executed the request, so the result is UNKNOWN: we discard the
+            // stuck socket but must NOT resend (a blind retry risks a double
+            // execution). This is the send-failed vs result-unknown boundary.
+            let socket = match guard.as_mut() {
+                Some(socket) => socket,
+                None => {
+                    last_err = Some(QmioError::Internal(
+                        "socket unexpectedly absent after send".to_string(),
+                    ));
+                    continue;
+                }
+            };
+            match tokio::time::timeout(self.recv_timeout, socket.recv()).await {
+                Ok(Ok(reply)) => {
+                    // Raw wire reply (unparsed ZMQ frames): the noisiest,
+                    // lowest-level dump, kept at `trace`.
+                    log::trace!("QMIO reply: {reply:?}");
+                    let bytes = reply_payload(reply, self.max_reply_bytes)?;
+                    return parse_counts(&bytes);
+                }
+                Ok(Err(e)) => {
+                    drop_socket(guard).await;
+                    return Err(QmioError::ResultUnknown {
+                        endpoint: self.endpoint.clone(),
+                        detail: format!("receive failed: {e}"),
+                    });
+                }
+                Err(_elapsed) => {
+                    drop_socket(guard).await;
+                    return Err(QmioError::ResultUnknown {
+                        endpoint: self.endpoint.clone(),
+                        detail: format!("no reply within {} ms", self.recv_timeout.as_millis()),
+                    });
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| QmioError::Timeout {
+            endpoint: self.endpoint.clone(),
+            attempts: self.max_retries + 1,
+            millis: self.global_timeout.as_millis(),
+        }))
     }
 }
 
@@ -636,18 +767,50 @@ impl QuantumBackend for QmioBackend {
         qcs: &[BoundCircuit],
         config: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
-        self.run_all(qcs, config).map_err(|e| {
-            log::error!("QMIO backend error talking to {}: {e}", self.endpoint);
-            match e {
-                // A circuit representation QMIO cannot serialize is the contract's
-                // structural rejection, not a provider failure.
-                QmioError::UnsupportedCircuit => BackendError::UnsupportedCircuit(e.to_string()),
-                // Any other provider-specific QMIO error crosses the pyo3-free
-                // backend contract type-erased in `External`; the FFI edge downcasts
-                // it back to raise the typed `polypus.QmioError`.
-                other => BackendError::External(Box::new(other)),
+        // Read the cancellation epoch first, so a `cancel` from here on stops
+        // this call.
+        let epoch = self.cancel_epoch.load(Ordering::SeqCst);
+        self.run_all(qcs, config, epoch).map_err(|e| match e {
+            // A cancellation is the cooperative end of an interrupted call, which
+            // the FFI edge raises as `KeyboardInterrupt` — not a QMIO failure.
+            RequestError::Aborted(message) => {
+                log::warn!("{message}");
+                BackendError::Aborted(message)
+            }
+            RequestError::Qmio(e) => {
+                log::error!("QMIO backend error talking to {}: {e}", self.endpoint);
+                match e {
+                    // A circuit representation QMIO cannot serialize is the contract's
+                    // structural rejection, not a provider failure.
+                    QmioError::UnsupportedCircuit => {
+                        BackendError::UnsupportedCircuit(e.to_string())
+                    }
+                    // Any other provider-specific QMIO error crosses the pyo3-free
+                    // backend contract type-erased in `External`; the FFI edge downcasts
+                    // it back to raise the typed `polypus.QmioError`.
+                    other => BackendError::External(Box::new(other)),
+                }
             }
         })
+    }
+
+    /// Abandon the requests in flight, wherever they wait, without taking the
+    /// socket's mutex; each call returns [`BackendError::Aborted`] promptly. One
+    /// whose send had not started was not sent. One whose send had started may
+    /// have reached the QPU and been executed: its socket is discarded (the
+    /// next request reconnects) and it is never resent. A call that starts
+    /// after this returns is not affected.
+    fn cancel(&self) {
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+    }
+
+    /// The planner watches this backend's waves, so a Ctrl+C abandons a
+    /// request that would otherwise wait for its reply up to the receive
+    /// timeout (`QMIO_RECV_TIMEOUT_MS`, 300 s by default). The request runs on
+    /// this backend's own Tokio runtime, from any thread.
+    fn interrupts_mid_wave(&self, _tasks: &[crate::CircuitTask<'_>]) -> bool {
+        true
     }
 
     fn capabilities(&self) -> super::BackendCapabilities {
@@ -693,7 +856,8 @@ impl QmioBackend {
         &self,
         qcs: &[BoundCircuit],
         config: &RunParams,
-    ) -> Result<Vec<HashMap<String, u64>>, QmioError> {
+        epoch: u64,
+    ) -> Result<Vec<HashMap<String, u64>>, RequestError> {
         // The config JSON is identical for every circuit in the batch.
         let config_value = build_config_json(
             config.shots,
@@ -708,7 +872,7 @@ impl QmioBackend {
         qcs.iter()
             .map(|qc| {
                 let program = self.serialize_program(qc)?;
-                self.run_one(&program, &config_json)
+                self.run_one(&program, &config_json, epoch)
             })
             .collect()
     }
@@ -1998,6 +2162,317 @@ mod tests {
         // The request was delivered to the server exactly once.
         delivered_rx.recv().unwrap();
         server.join().unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // `cancel()` abandons a request in flight (issue #438)
+    // ------------------------------------------------------------------
+
+    fn cancel_params() -> RunParams {
+        RunParams {
+            id: "qmio-cancel".to_string(),
+            shots: 1024,
+            seed: None,
+            opt_level: crate::OptLevel::default(),
+        }
+    }
+
+    /// A REP server that counts the requests it receives and reports the first
+    /// one on `delivered`. It answers the first only late, if at all: once
+    /// `answer_first_late` fires (within 10 s), with the stale counts
+    /// `{"00": 7, "11": 1017}`, addressed to the connection that sent it. It
+    /// waits up to `second_within` for a second request, listening on through
+    /// any peer error meanwhile, answers it with
+    /// `{"00": 1000, "11": 24}`, then keeps listening for 300 ms for a third (a
+    /// resend would be one) before it returns. Join it to read the count.
+    fn spawn_ignore_first_answer_second(
+        delivered: std::sync::mpsc::Sender<()>,
+        answer_first_late: Option<tokio::sync::oneshot::Receiver<()>>,
+        second_within: Duration,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&received);
+        let (endpoint, server) = spawn_rep_server(move |mut rep| async move {
+            let _ = rep.recv().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            delivered.send(()).unwrap();
+            // The late reply goes to the first request's connection. If the
+            // client discarded that socket, the connection is gone and the
+            // reply is lost (an error here, ignored); if it kept the socket,
+            // the reply sits there unread.
+            if let Some(late) = answer_first_late {
+                if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(10), late).await {
+                    let stale = serde_pickle::to_vec(
+                        &json!({"results": {"c": {"00": 7, "11": 1017}}}),
+                        SerOptions::new(),
+                    )
+                    .unwrap();
+                    let _ = rep.send(ZmqMessage::from(stale)).await;
+                }
+            }
+            // REP replies to the last request it received, so it can skip the
+            // first (whose client is gone) and answer the second.
+            // A peer error (the reset of a connection the client dropped with
+            // a reply still unread) is not this exchange's end: keep listening.
+            let second = tokio::time::timeout(second_within, async {
+                loop {
+                    match rep.recv().await {
+                        Ok(message) => break message,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            })
+            .await;
+            if second.is_ok() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let reply = serde_pickle::to_vec(
+                    &json!({"results": {"c": {"00": 1000, "11": 24}}}),
+                    SerOptions::new(),
+                )
+                .unwrap();
+                rep.send(ZmqMessage::from(reply)).await.unwrap();
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_millis(300), rep.recv()).await
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        (endpoint, server, received)
+    }
+
+    fn aborted_message(err: &BackendError) -> &str {
+        match err {
+            BackendError::Aborted(message) => message,
+            other => panic!("expected BackendError::Aborted, got {other:?}"),
+        }
+    }
+
+    /// Criterion 8, during the receive: `cancel()` from another thread, once
+    /// the server holds the request, returns `Aborted` well before the 30 s
+    /// receive timeout, saying the request may have been executed and is not
+    /// resent; the server saw it once; and the next call gets its own counts,
+    /// not the cancelled request's. Before #438 `cancel()` did nothing and the
+    /// call ended after 30 s with `ResultUnknown`.
+    ///
+    /// The server answers the cancelled request late, after the cancel, as a
+    /// QPU that executed it would, and keeps listening if that reply's
+    /// connection is gone. The next call must get the answer to its own
+    /// request (`"00": 1000`), not that stale one (`"00": 7`), and at once. A
+    /// socket kept after the cancel would still hold the outstanding request:
+    /// with `zeromq` 0.7 its next send is refused (`ReturnToSender`), so the
+    /// next call's first attempt would fail and it would wait out the retry
+    /// backoff (set to 30 s here) before reconnecting. The discard makes that
+    /// first attempt use a fresh connection.
+    #[test]
+    fn cancel_during_the_receive_aborts_without_resending() {
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        let (answer_first, answer_first_late) = tokio::sync::oneshot::channel();
+        let (endpoint, server, received) = spawn_ignore_first_answer_second(
+            delivered_tx,
+            Some(answer_first_late),
+            // Past the 30 s retry backoff below, so that a next call that had
+            // to back off still finds the server listening.
+            Duration::from_secs(60),
+        );
+        let mut backend = QmioBackend::new(
+            endpoint,
+            QmioProgramFormat::OpenQasm,
+            0,
+            None,
+            "binary_count".to_string(),
+        )
+        .unwrap()
+        .with_test_timeouts(30_000, 3, 120_000);
+        backend.retry_backoff = Duration::from_secs(30);
+        assert!(backend.interrupts_mid_wave(&[]));
+
+        let started = Instant::now();
+        let err = std::thread::scope(|scope| {
+            let canceller = &backend;
+            scope.spawn(move || {
+                delivered_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the server receives the request");
+                canceller.cancel();
+            });
+            backend
+                .run_circuits(&[BoundCircuit::Native(bell())], &cancel_params())
+                .unwrap_err()
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "{err:?}");
+        let message = aborted_message(&err);
+        assert!(
+            message.contains("delivered; the QPU may have executed it; not resent"),
+            "{message}"
+        );
+
+        // The server now answers the cancelled request; the next call must get
+        // the answer to its own.
+        answer_first
+            .send(())
+            .expect("the server waits to answer the first request");
+        let next = Instant::now();
+        let counts = backend
+            .run_circuits(&[BoundCircuit::Native(bell())], &cancel_params())
+            .expect("the next request reconnects");
+        assert!(
+            next.elapsed() < Duration::from_secs(2),
+            "the next call took {:?}: its first attempt failed on a kept socket \
+             and it waited out the 30 s retry backoff",
+            next.elapsed()
+        );
+        assert_eq!(
+            counts[0].get("00"),
+            Some(&1000),
+            "the next call read another request's reply: {:?}",
+            counts[0]
+        );
+        server.join().unwrap();
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            2,
+            "the cancelled request and the next one, and no resend"
+        );
+    }
+
+    /// Criterion 8, before the send: a cancel while the request waits to
+    /// connect (nothing listens, so `zeromq` keeps retrying until the 30 s
+    /// timeout), or in the backoff between two attempts (a malformed endpoint
+    /// fails at once, then the next attempt waits 30 s), returns `Aborted`
+    /// "not sent" at once. Before #438 both waited out their 30 s.
+    #[test]
+    fn cancel_before_the_send_aborts_with_not_sent() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let connecting = QmioBackend::new(
+            format!("tcp://127.0.0.1:{port}"),
+            QmioProgramFormat::OpenQasm,
+            0,
+            None,
+            "binary_count".to_string(),
+        )
+        .unwrap()
+        .with_test_timeouts(30_000, 3, 120_000);
+        let mut backing_off = QmioBackend::new(
+            "qmio.example:5556".to_string(),
+            QmioProgramFormat::OpenQasm,
+            0,
+            None,
+            "binary_count".to_string(),
+        )
+        .unwrap()
+        .with_test_timeouts(30_000, 3, 120_000);
+        backing_off.retry_backoff = Duration::from_secs(30);
+
+        for (backend, phase) in [(&connecting, "connect"), (&backing_off, "backoff")] {
+            let started = Instant::now();
+            let err = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    backend.cancel();
+                });
+                backend
+                    .run_circuits(&[BoundCircuit::Native(bell())], &cancel_params())
+                    .unwrap_err()
+            });
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{phase}: {err:?}"
+            );
+            let message = aborted_message(&err);
+            assert!(
+                message.ends_with("before it was sent: not sent"),
+                "{phase}: {message}"
+            );
+        }
+    }
+
+    /// Criterion 9: through the planner, a Ctrl+C (an interrupt guard that fires
+    /// once the server holds the request) ends the run with the guard's own
+    /// error well before the 30 s receive timeout, and the request reached the
+    /// server once. Before #438 the planner polled the guard only after the
+    /// wave, so the run waited the 30 s.
+    #[test]
+    fn an_interrupt_through_the_planner_abandons_the_request() {
+        use crate::{CancelToken, CircuitTask, Interrupt, Planner, SequentialPlanner};
+
+        #[derive(Debug)]
+        struct CtrlC;
+        impl fmt::Display for CtrlC {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("simulated Ctrl+C")
+            }
+        }
+        impl std::error::Error for CtrlC {}
+
+        /// Fires once, after the server has received the request.
+        struct AfterDelivery {
+            delivered: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            fired: AtomicBool,
+        }
+        impl Interrupt for AfterDelivery {
+            fn poll(&self) -> Result<(), BackendError> {
+                let delivered = self
+                    .delivered
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .try_recv()
+                    .is_ok();
+                if (delivered || self.fired.load(Ordering::SeqCst))
+                    && !self.fired.swap(true, Ordering::SeqCst)
+                {
+                    return Err(BackendError::External(Box::new(CtrlC)));
+                }
+                Ok(())
+            }
+        }
+
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        // No second request is expected: the server holds the connection open
+        // for 5 s, past the 2 s bound, so only `cancel()` can end the receive
+        // that early, and a resend in that time would be counted.
+        let (endpoint, server, received) =
+            spawn_ignore_first_answer_second(delivered_tx, None, Duration::from_secs(5));
+        let backend = QmioBackend::new(
+            endpoint,
+            QmioProgramFormat::OpenQasm,
+            0,
+            None,
+            "binary_count".to_string(),
+        )
+        .unwrap()
+        .with_test_timeouts(30_000, 3, 120_000);
+        let token = CancelToken::with_interrupt(Arc::new(AfterDelivery {
+            delivered: std::sync::Mutex::new(delivered_rx),
+            fired: AtomicBool::new(false),
+        }));
+        let circuit = BoundCircuit::Native(bell());
+        let tasks = [CircuitTask {
+            circuit: &circuit,
+            shots: 1024,
+        }];
+
+        let started = Instant::now();
+        let err = SequentialPlanner
+            .execute(&backend, &tasks, &cancel_params(), &token)
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{err:?}");
+        assert!(
+            matches!(&err, crate::InfrastructureError::Backend(BackendError::External(boxed))
+                if boxed.downcast_ref::<CtrlC>().is_some()),
+            "the run must end with the guard's own error, got {err:?}"
+        );
+        drop(backend);
+        server.join().unwrap();
+        assert_eq!(received.load(Ordering::SeqCst), 1, "never resent");
     }
 
     /// An endpoint nothing listens on: `zeromq` keeps retrying the TCP connect
