@@ -6,13 +6,15 @@ use std::time::Instant;
 
 use pyo3::prelude::*;
 
-use super::extract::extract_bound_circuit;
+use super::backend_config::checked_seed;
+use super::extract::{extract_bound_circuit, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::options::OptionsArg;
 use super::prepare::{self, Entry, TargetArgs};
 use super::results::{counts_to_pydict, counts_to_pylist, RunResult};
 use super::seeds::{seed_or_entropy, unique_id};
 use super::{call_trace, python_log, python_version};
+use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::{
     merge_counts, Counts, InfrastructureError, Planner, ShotDistributingPlanner,
@@ -49,6 +51,12 @@ use crate::orchestration::RunCircuitFlow;
 /// the `local` and `qmio` infrastructures ignore them. For `cunqa` both must be
 /// `>= 1` — a zero has no sane meaning once it reaches SLURM and is rejected.
 /// They default to `nodes=1, cores_per_qpu=2`.
+///
+/// `shots`, `n_qpus`, `nodes`, `cores_per_qpu` and `seed` are integers
+/// (contract C-11): a negative one, or one above 4294967295 (2⁶⁴ − 1 for
+/// `seed`), raises `polypus.ConfigurationError` naming it, before anything
+/// runs, and a `bool` (`True` is not one shot) or another type `TypeError`. A
+/// NumPy integer is the integer it holds.
 ///
 /// `walltime` is the SLURM walltime of the CUNQA QPUs (sent to `qraise` as `t`),
 /// again meaningful only for `infrastructure="cunqa"`. It must be `"HH:MM:SS"`:
@@ -111,18 +119,18 @@ use crate::orchestration::RunCircuitFlow;
 /// `ConfigurationError`. Without `target`, `infrastructure` is required.
 // `nodes`/`cores_per_qpu` are `None` at runtime so an explicit value next to
 // `target=` is seen; `text_signature` keeps showing their defaults.
-#[pyfunction(signature=(qc, shots, infrastructure=None, n_qpus=1, nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, *, trace=None, target=None), text_signature = "(qc, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, *, trace=None, target=None)")]
+#[pyfunction(signature=(qc, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, *, trace=None, target=None), text_signature = "(qc, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, *, trace=None, target=None)")]
 pub fn run_quantum_circuit<'py>(
     qc: Bound<'py, PyAny>,
-    shots: u32,
+    shots: UnsignedArg<u32>,
     infrastructure: Option<String>,
-    n_qpus: u32,
-    nodes: Option<u32>,
-    cores_per_qpu: Option<u32>,
+    n_qpus: UnsignedArg<u32>,
+    nodes: Option<UnsignedArg<u32>>,
+    cores_per_qpu: Option<UnsignedArg<u32>>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     fusion: Option<bool>,
     options: Option<OptionsArg>,
     walltime: Option<String>,
@@ -153,12 +161,15 @@ pub fn run_quantum_circuit<'py>(
         "run_quantum_circuit called with qc: {qc:?}, shots: {shots}, \
          infrastructure: {infrastructure}, n_qpus: {n_qpus}, backend: {backend}, seed: {seed:?}"
     );
-    let id_prefix = prepare::check_arguments(Entry::Run, &selection, shots, n_qpus, None)?;
+    let checked = prepare::check_arguments(Entry::Run, &selection, &shots, &n_qpus, None)?;
+    let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     let bound_qc = extract_bound_circuit(&qc)?;
     // The native backend and the QMIO path read circuits in Rust (GIL-free) and
     // cannot read a Qiskit QuantumCircuit, whose gates are only accessible via
     // Python.
     prepare::reject_foreign_circuit(Entry::Run, &selection, bound_qc.is_foreign())?;
+    // An explicit seed within a `u64` (C-11), checked before `qmio` refuses one.
+    let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Resolve the shot-sampling seed. Every simulated backend (native, Aer,
     // CUNQA's simulated QPUs) is seeded by Polypus; `qmio` is real hardware, so
     // an explicit seed there would be silently ineffective — reject it rather
@@ -188,7 +199,13 @@ pub fn run_quantum_circuit<'py>(
     // Aer/CUNQA/QMIO. Gated on the resolved `BackendConfig`, not the raw
     // `backend` string, so it tracks the real dispatch rather than re-deriving
     // it from the kwargs.
-    let backend_config = prepare::backend_config(qc.py(), selection, options, effective_seed)?;
+    let backend_config = prepare::backend_config(
+        qc.py(),
+        selection,
+        checked.allocation,
+        options,
+        effective_seed,
+    )?;
     let config = prepare::execution_config(
         id.clone(),
         shots,
@@ -313,15 +330,15 @@ mod tests {
         let qc = PyString::new(py, qasm).into_any();
         let result = run_quantum_circuit(
             qc,
-            500,
+            UnsignedArg::of(500),
             Some("local".to_string()),
-            1,
-            Some(1),
-            Some(2),
+            UnsignedArg::of(1),
+            Some(UnsignedArg::of(1)),
+            Some(UnsignedArg::of(2)),
             "automatic",
             None,
             "polypus",
-            seed,
+            seed.map(UnsignedArg::of),
             None,
             None,
             None,
@@ -385,15 +402,15 @@ mod tests {
             let qc = PyString::new(py, &uniform3_qasm()).into_any();
             let result = run_quantum_circuit(
                 qc,
-                100,
+                UnsignedArg::of(100),
                 Some("local".to_string()),
-                1,
-                Some(1),
-                Some(2),
+                UnsignedArg::of(1),
+                Some(UnsignedArg::of(1)),
+                Some(UnsignedArg::of(2)),
                 "automatic",
                 None,
                 "polypus",
-                Some(7),
+                Some(UnsignedArg::of(7)),
                 None,
                 None,
                 None,
@@ -438,15 +455,15 @@ mod tests {
                 let qc = PyString::new(py, &qasm).into_any();
                 let result = run_quantum_circuit(
                     qc,
-                    100,
+                    UnsignedArg::of(100),
                     Some("local".to_string()),
-                    1,
-                    Some(1),
-                    Some(2),
+                    UnsignedArg::of(1),
+                    Some(UnsignedArg::of(1)),
+                    Some(UnsignedArg::of(2)),
                     "automatic",
                     None,
                     "polypus",
-                    Some(7),
+                    Some(UnsignedArg::of(7)),
                     None,
                     None,
                     None,
@@ -482,15 +499,15 @@ mod tests {
             let qc = pyo3::types::PyString::new(py, &qasm).into_any();
             let result = run_quantum_circuit(
                 qc,
-                100,
+                UnsignedArg::of(100),
                 Some("qmio".to_string()),
-                1,
-                Some(1),
-                Some(2),
+                UnsignedArg::of(1),
+                Some(UnsignedArg::of(1)),
+                Some(UnsignedArg::of(2)),
                 "automatic",
                 None,
                 "aer",
-                Some(3),
+                Some(UnsignedArg::of(3)),
                 None,
                 None,
                 None,
