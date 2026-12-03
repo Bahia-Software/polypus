@@ -307,7 +307,8 @@ impl Worker {
     ) -> Result<Worker, BridgeError> {
         // Logged here, on the caller's thread, not on the spawner thread: the caller
         // waits for the spawner below, possibly holding the GIL (the bindings build
-        // backends before releasing it), and a log sink may block on the GIL (the
+        // every backend an `infrastructure` selects detached since #657, but a Rust
+        // embedder may build one attached), and a log sink may block on the GIL (the
         // Python bridge), so a record from the spawner could deadlock the two
         // (docs/ENGINEERING.md §9).
         #[cfg(not(target_os = "linux"))]
