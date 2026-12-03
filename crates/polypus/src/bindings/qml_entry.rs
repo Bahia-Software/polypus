@@ -381,8 +381,6 @@ pub fn qml_train<'py>(
         shots,
         effective_seed,
     );
-    let scheduler = prepare::scheduler(&config, None)
-        .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
     let flow = TrainFlow {
         factory: QmlOracleFactory {
             source: QmlSource::Qiskit {
@@ -403,10 +401,17 @@ pub fn qml_train<'py>(
     // Release the GIL for the optimization (see `train` and docs/ENGINEERING.md
     // §3): the Qiskit binding + Aer calls re-acquire it, and the run token's
     // `check_signals`-backed interrupt guard — which the pyo3-free planner calls
-    // between waves — keeps Ctrl+C prompt.
+    // between waves — keeps Ctrl+C prompt. As in `train`, the backend is
+    // created, run, closed and dropped inside that `detach` (#657).
     let token = interruptible_token();
-    let result = py.detach(|| scheduler.run_cancellable(flow, &token));
-    scheduler.close();
+    let result = py
+        .detach(|| -> Result<_, InfrastructureError> {
+            let scheduler = prepare::scheduler(&config, None)?;
+            let out = scheduler.run_cancellable(flow, &token);
+            scheduler.close();
+            Ok(out)
+        })
+        .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
     finish_optimization(py, result, effective_seed, effective_id, start)
 }
 
