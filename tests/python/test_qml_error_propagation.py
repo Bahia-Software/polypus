@@ -175,11 +175,18 @@ def _assert_kept_as(info, cls):
     assert not isinstance(info.value, polypus.PolypusError)
 
 
+def _empty_ansatz():
+    from qiskit import QuantumCircuit
+
+    return QuantumCircuit(2)
+
+
 _QISKIT_FAILURES = {
     # compose_qml_template: the ansatz is wider than the feature map.
-    "compose": (_wide_ansatz, [[0.0, 0.0]]),
-    # bind_feature_rows: Qiskit rejects a complex feature value.
-    "feature_row": (lambda: _picky_ansatz(), [[1j, 0.0]]),
+    "compose": (_feature_map, _wide_ansatz, [[0.0, 0.0]]),
+    # bind_feature_rows: a feature-map gate refuses a real feature value (a
+    # complex one is refused before Qiskit sees it, #638).
+    "feature_row": (lambda: _picky_ansatz(name="x"), _empty_ansatz, [[0.5]]),
 }
 
 
@@ -187,9 +194,9 @@ _QISKIT_FAILURES = {
 def test_qml_train_qiskit_preparation_error_is_evaluation_error(case):
     import polypus
 
-    ansatz, rows = _QISKIT_FAILURES[case]
+    feature_map, ansatz, rows = _QISKIT_FAILURES[case]
     with pytest.raises(polypus.EvaluationError) as info:
-        _qml_train(_feature_map(), ansatz(), rows)
+        _qml_train(feature_map(), ansatz(), rows)
     _assert_wraps_circuit_error(info)
 
 
@@ -197,11 +204,29 @@ def test_qml_train_qiskit_preparation_error_is_evaluation_error(case):
 def test_qml_predict_qiskit_preparation_error_is_evaluation_error(case):
     import polypus
 
-    ansatz, rows = _QISKIT_FAILURES[case]
+    feature_map, ansatz, rows = _QISKIT_FAILURES[case]
     ansatz = ansatz()
     with pytest.raises(polypus.EvaluationError) as info:
-        _qml_predict(_feature_map(), ansatz, rows, [0.1] * len(ansatz.parameters))
+        _qml_predict(feature_map(), ansatz, rows, [0.1] * len(ansatz.parameters))
     _assert_wraps_circuit_error(info)
+
+
+@pytest.mark.parametrize("entry", ["train", "predict"])
+def test_every_row_is_checked_before_any_is_bound(entry):
+    """Contract C-8 (#638): the feature map refuses every bound value, so binding
+    the valid row 0 before checking row 1 would raise ``EvaluationError``; the
+    complex value of row 1 is refused first."""
+    import polypus
+
+    feature_map = _picky_ansatz(name="x")
+    rows = [[0.5], [1j]]
+    name = "x_train" if entry == "train" else "x"
+    with pytest.raises(TypeError, match=rf"^{name}\[1\]\[0\] is 1j, a complex") as info:
+        if entry == "train":
+            _qml_train(feature_map, _empty_ansatz(), rows)
+        else:
+            _qml_predict(feature_map, _empty_ansatz(), rows, [])
+    assert not isinstance(info.value, polypus.PolypusError)
 
 
 def test_qml_predict_weight_binding_error_is_evaluation_error():
