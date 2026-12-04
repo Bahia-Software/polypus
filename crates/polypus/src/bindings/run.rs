@@ -473,9 +473,13 @@ mod tests {
 
     /// A seed passed with `infrastructure="qmio"` is rejected, never silently
     /// dropped — that infrastructure is real hardware and Polypus cannot seed
-    /// it, unlike the native, Aer, and CUNQA simulated backends.
+    /// it, unlike the native, Aer, and CUNQA simulated backends. It is refused
+    /// before a backend is built: with `--features qmio` the count shows it,
+    /// and without that feature, where no QMIO backend can be built, the
+    /// message does.
     #[test]
     fn seed_rejected_for_qmio_hardware() {
+        prepare::take_backend_builds();
         pyo3::Python::initialize();
         Python::attach(|py| {
             let qasm = uniform3_qasm();
@@ -497,9 +501,16 @@ mod tests {
                 None,
                 None,
             );
-            assert!(
-                result.is_err(),
-                "an explicit seed must be rejected for infrastructure=qmio"
+            let err =
+                result.expect_err("an explicit seed must be rejected for infrastructure=qmio");
+            crate::exceptions::tests::assert_configuration_error(
+                &err,
+                "seed is not supported for the 'qmio' infrastructure (real quantum hardware)",
+            );
+            assert_eq!(
+                prepare::take_backend_builds(),
+                0,
+                "a refused call built a backend"
             );
         });
     }
