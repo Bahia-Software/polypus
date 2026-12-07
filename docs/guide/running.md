@@ -138,8 +138,6 @@ Which levels each `polypus` logger lets through is read from Python when `log_to
 
 A record emitted while the interpreter cannot be reached, because it is shutting down (a run still going on a daemon thread) or in a garbage-collection pass, cannot go to Python. An `ERROR` or `WARNING` record is then written to stderr as one line, `polypus: <LEVEL> <logger name>: <message>`; anything less severe is dropped.
 
-With a build that has the `qmio` feature (not the published wheel), closing a QMIO backend can hang while `log_to_python()` is installed: the close waits for threads of the QMIO client that may be waiting to log. Use `init_logger` with QMIO.
-
 ## Errors
 
 All Polypus exceptions derive from `polypus.PolypusError`.

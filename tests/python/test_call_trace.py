@@ -280,9 +280,9 @@ def test_trace_status_follows_the_outcome(tmp_path, case, status):
 def test_an_error_before_the_first_batch_closes_the_trace_with_error(
     seam_calls, tmp_path, function
 ):
-    # The run stops where creating the backend raises CUNQA's QPUs: before the
-    # run in `train`, and inside it in `run_quantum_circuit`, whose trace
-    # learns of the failure from the run's own error.
+    # The run stops where creating the backend raises CUNQA's QPUs, before any
+    # batch: both functions create their backend inside the run (#657), and the
+    # trace closes with the status of the error Python gets.
     path = tmp_path / "early.jsonl"
     with pytest.raises(_Stop):
         _on_cunqa(function, trace=path)

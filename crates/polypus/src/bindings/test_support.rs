@@ -4,6 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyModule};
 
 use super::de::DE;
+use super::extract::UnsignedArg;
 use super::qml_entry::qml_train;
 use super::training::train;
 
@@ -67,24 +68,24 @@ pub(super) fn train_with<'py>(
     infrastructure: &str,
     method: Bound<'py, PyAny>,
     expectation_function: Bound<'py, PyAny>,
-    final_shots: Option<Bound<'py, PyAny>>,
+    final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     train(
         py.None().into_bound(py),
         method,
-        16,
-        1,
-        1,
+        UnsignedArg::of(16),
+        UnsignedArg::of(1),
+        UnsignedArg::of(1),
         expectation_function,
         Some(infrastructure.to_string()),
-        Some(1),
-        Some(1),
+        Some(UnsignedArg::of(1)),
+        Some(UnsignedArg::of(1)),
         Some("edge".to_string()),
         "automatic",
         None,
         "aer",
-        Some(3),
+        Some(UnsignedArg::of(3)),
         None,
         None,
         None,
@@ -139,7 +140,7 @@ pub(super) fn qml_train_with<'py>(
     infrastructure: &str,
     method: Bound<'py, PyAny>,
     expectation_function: Bound<'py, PyAny>,
-    final_shots: Option<Bound<'py, PyAny>>,
+    final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let (feature_map, ansatz) = fake_qml_circuits(py);
@@ -149,18 +150,18 @@ pub(super) fn qml_train_with<'py>(
         ansatz,
         rows,
         method,
-        16,
-        1,
-        1,
+        UnsignedArg::of(16),
+        UnsignedArg::of(1),
+        UnsignedArg::of(1),
         expectation_function,
         Some(infrastructure.to_string()),
-        Some(1),
-        Some(1),
+        Some(UnsignedArg::of(1)),
+        Some(UnsignedArg::of(1)),
         Some("edge".to_string()),
         "automatic",
         None,
         "aer",
-        Some(3),
+        Some(UnsignedArg::of(3)),
         None,
         None,
         None,
