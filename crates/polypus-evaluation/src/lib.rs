@@ -32,7 +32,9 @@ pub mod variance_oracle;
 pub mod vqc_oracle;
 
 pub use error::EvaluationError;
-pub use pauli_sum_oracle::{PauliSumOracle, PauliSumOracleError, PauliSumOracleFactory};
+pub use pauli_sum_oracle::{
+    PauliSumOracle, PauliSumOracleError, PauliSumOracleFactory, ShotAllocation,
+};
 pub use py_callback_observable::PyCallbackObservable;
 pub use qml_oracle::{
     candidate_window_size, window_size, FullDataset, MinibatchConfig, QmlObjective, QmlOracle,
