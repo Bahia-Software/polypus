@@ -324,8 +324,9 @@ Four things interact, by design:
    your call returned; on a cooperative cancel, with `Cancelled`. The thread is
    joined before the planner moves on, a panic in your call reaches the caller as
    itself, and the worker wakes the calling thread as it ends, so a short wave
-   does not wait for a poll. Watching costs a thread per wave (about 21 µs on
-   the reference machine), so answer `false` for waves too short to matter. Only
+   does not wait for a poll. Watching costs a thread created and joined per
+   wave (ADR 0010 has the measurement), so answer `false` for waves too short
+   to matter. Only
    opt in if your calls may run on a thread other than the caller's (a backend
    that must run Python on the caller's thread, as the Aer and CUNQA backends
    do, must not). The default is `false`. QMIO asks for every wave (it abandons

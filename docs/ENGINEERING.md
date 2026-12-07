@@ -169,8 +169,8 @@ boundary stays out-of-process and explicit; see
     until its reply or timeout), so it never reaches a poll. For a wave the
     backend asks to be watched
     (`QuantumBackend::interrupts_mid_wave`, asked per wave with its tasks: every
-    QMIO wave, and a native one whose estimated work makes the ~21 µs a watched
-    wave costs negligible; never Aer or CUNQA, whose Python must stay on the
+    QMIO wave, and a native one whose estimated work makes the cost of watching
+    it negligible; never Aer or CUNQA, whose Python must stay on the
     calling thread to process signals), the
     planner makes the wave's call on a scoped thread (`std::thread::scope`,
     joined before it moves on; a panic is resumed on the caller) and polls the

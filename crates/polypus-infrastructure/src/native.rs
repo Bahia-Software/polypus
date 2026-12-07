@@ -1667,15 +1667,17 @@ fn simulation_failed(e: &SimError) -> BackendError {
 }
 
 /// The work, in amplitude updates, below which a wave is not watched, per
-/// thread it keeps busy ([`QuantumBackend::interrupts_mid_wave`]): ~2.3 ms of
-/// simulation at the ~0.9·10⁹ updates/s one thread sustains from 12 qubits up
-/// (measured on the reference machine, release build), so the ~21 µs a watched
-/// wave costs (a thread created and joined; ADR 0010) stays near 1 % of it.
+/// thread it keeps busy ([`QuantumBackend::interrupts_mid_wave`]): enough
+/// single-thread simulation that the fixed cost of a watched wave (a thread
+/// created and joined) stays near 1 % of it, at the throughput one thread
+/// sustains from 12 qubits up. ADR 0010 records the measurements it was
+/// calibrated from.
 const WATCH_WORK_PER_THREAD: u64 = 1 << 21;
 
 /// A gate's fixed cost, in amplitude updates, added to its `2ⁿ` in the work
-/// estimate: at a few qubits a gate costs ~170 ns whatever its width (measured
-/// on the reference machine, release build), what ~150 updates take.
+/// estimate: at a few qubits a gate costs about the same whatever its width,
+/// and that floor is worth about this many updates (calibrated with the
+/// measurements in ADR 0010).
 const GATE_OVERHEAD_UNITS: u64 = 128;
 
 /// The error of a sampled call [`cancel`](QuantumBackend::cancel) stopped.

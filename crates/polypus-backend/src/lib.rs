@@ -258,8 +258,8 @@ pub trait QuantumBackend: Send + Sync {
     /// worker wakes the calling thread as it ends, so a short wave does not wait
     /// for a poll.
     ///
-    /// Watching has a fixed cost per wave (a thread created and joined, measured
-    /// at about 21 µs; ADR 0010), so a backend whose waves can be very short
+    /// Watching has a fixed cost per wave (a thread created and joined; ADR 0010
+    /// has the measurement), so a backend whose waves can be very short
     /// answers `true` only for the waves long enough to be worth it, for
     /// instance from an estimate of the work they do.
     ///
@@ -268,6 +268,10 @@ pub trait QuantumBackend: Send + Sync {
     /// that stops a call in flight, and only if `run_circuits` and
     /// `run_shots_distributed` may run on a thread other than the caller's
     /// (a backend whose calls must run Python on the caller's thread must not).
+    /// That thread is a new one with the default stack size, and it does not
+    /// inherit the caller's thread-local context: a call made inside a
+    /// `rayon::ThreadPool::install` scope, for instance, sends the rayon work of
+    /// a watched wave to rayon's global pool instead of that pool.
     fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
         let _ = tasks;
         false

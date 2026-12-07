@@ -900,6 +900,14 @@ async fn connect(endpoint: &str) -> Result<ReqSocket, QmioError> {
 
 /// Discard a faulted REQ socket (gracefully, inside the runtime). The next
 /// request will transparently reconnect.
+///
+/// The `close` needs no timeout of its own, and so a cancelled request still
+/// returns promptly: in `zeromq` 0.7 it only unbinds the socket's binds, and
+/// this socket only connects, so it awaits nothing; the connection itself is
+/// torn down synchronously when the socket drops. The test
+/// `cancel_during_the_receive_aborts_without_resending` discards a socket
+/// whose peer keeps the connection open and requires the call back within
+/// 2 s, so a `zeromq` whose `close` waited on the peer would fail it.
 async fn drop_socket(guard: &mut Option<ReqSocket>) {
     if let Some(socket) = guard.take() {
         // Don't discard the close errors silently (ENGINEERING.md §9): this is a
