@@ -144,6 +144,11 @@ known-third-party = ["polypus_python"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
+# A test still running after 10 minutes dumps every thread's stack to stderr
+# (the test goes on). No test takes that long, so this only fires on a hang,
+# such as a deadlock in CI's logging-bridge leg, whose job timeout would
+# otherwise cancel it with no trace of where it stopped.
+faulthandler_timeout = 600
 markers = [
     "integration: tests that execute real quantum circuits (require AerSimulator)",
     "vqc: tests that train variational quantum circuits (slow)",

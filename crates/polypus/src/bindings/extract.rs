@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyModule};
 
 use super::circuit::Circuit;
 use super::observable::{CachedCost, Ising, Qubo, SampleCost};
@@ -163,11 +165,164 @@ pub(super) fn extract_supervised_objective(
     ))
 }
 
-/// Normalise `y_train` into one [`Label`] per sample (contract C-8). If every
+/// Reads real numbers from Python as PyO3's `f64` extraction does (through
+/// `float()`), except that a complex number is refused first, by its type,
+/// whatever its imaginary part: Python's `complex`, anything with a NumPy
+/// `dtype` of kind `c` (the scalars `complex64`, `complex128` and
+/// `clongdouble`, and a 0-d array), or else one of `numbers.Complex` that is
+/// not `numbers.Real`; and a 0-d NumPy object array holding any of these.
+/// NumPy's complex scalars (and a `clongdouble` 0-d array, or an object one
+/// holding a NumPy complex scalar) answer `float()` by dropping their
+/// imaginary part with a `ComplexWarning`, so without this a complex value in
+/// a NumPy array was taken cut while the same value in a list was a
+/// `TypeError` (#602). The refusal is a `TypeError` naming the value's
+/// position; a `bool`, Python's or NumPy's, is not complex and reads as 0
+/// or 1. Shared by every native QML reader of `x`, `y` and the cotangent, and
+/// by [`extract_labels`].
+pub(super) struct RealReader<'py> {
+    complex: Bound<'py, PyAny>,
+    real: Bound<'py, PyAny>,
+}
+
+impl<'py> RealReader<'py> {
+    pub(super) fn new(py: Python<'py>) -> PyResult<Self> {
+        let numbers = py.import("numbers")?;
+        Ok(Self {
+            complex: numbers.getattr("Complex")?,
+            real: numbers.getattr("Real")?,
+        })
+    }
+
+    /// The `TypeError` naming `at` (as `x[0][1]`) when `value` is a complex
+    /// number, before anything calls its `float()`.
+    fn refuse_complex(
+        &self,
+        value: &Bound<'py, PyAny>,
+        at: impl FnOnce() -> String,
+    ) -> PyResult<()> {
+        use pyo3::exceptions::PyTypeError;
+
+        if !self.is_complex(value, true)? {
+            return Ok(());
+        }
+        // For the message only, so an unprintable value is not itself an error.
+        let shown = value
+            .repr()
+            .map_or_else(|_| "a value".to_string(), |repr| repr.to_string());
+        Err(PyTypeError::new_err(format!(
+            "{} is {shown}, a complex number; it must be a real number (the imaginary part \
+             is never dropped, even when it is zero)",
+            at()
+        )))
+    }
+
+    /// Whether `value` is a complex number, by its type. With `look_inside`, a
+    /// 0-d NumPy object array is decided by the value it holds, since its
+    /// `float()` is that value's: a NumPy complex scalar held in one would be
+    /// cut. One level only: `numpy.array` unwraps a 0-d array it is given, so
+    /// only an array filled by hand holds another, and one can hold itself.
+    fn is_complex(&self, value: &Bound<'py, PyAny>, look_inside: bool) -> PyResult<bool> {
+        use pyo3::types::{PyComplex, PyFloat, PyInt};
+
+        // The common cases skip the ABCs: a float (`numpy.float64` is one), an
+        // int or a bool; Python's `complex` (`numpy.complex128` is one).
+        if value.is_instance_of::<PyFloat>() || value.is_instance_of::<PyInt>() {
+            return Ok(false);
+        }
+        if value.is_instance_of::<PyComplex>() {
+            return Ok(true);
+        }
+        match numpy_dtype_kind(value).as_deref() {
+            Some("O") if look_inside && numpy_ndim(value) == Some(0) => {
+                match value.call_method0("item") {
+                    Ok(held) => self.is_complex(&held, false),
+                    // Left to its `float()`, which reports it as before.
+                    Err(_) => Ok(false),
+                }
+            }
+            // A NumPy scalar or array: its dtype decides. A 0-d array is not
+            // registered with `numbers.Complex`, so the ABCs would miss it.
+            Some(kind) => Ok(kind == "c"),
+            None => Ok(value.is_instance(&self.complex)? && !value.is_instance(&self.real)?),
+        }
+    }
+
+    /// The flat sequence `values`, its `i`-th value named `name[i]`: the
+    /// sequence read as PyO3 reads a `Vec<f64>` (a `str` or a non-sequence is
+    /// its `TypeError`), then each value refused if complex, else read as an
+    /// `f64`. `pyo3_err` maps PyO3's own errors (the sequence's and
+    /// `float()`'s), never the refusal of a complex value. One value object at
+    /// a time is converted, the sequence's items held only for this sequence.
+    /// A NumPy array of a real or boolean dtype (kind `f`, `i`, `u` or `b`)
+    /// holds no complex value, so its values skip the check: a `float32` or
+    /// `int64` value would otherwise pay two ABC `isinstance` calls.
+    pub(super) fn values(
+        &self,
+        values: &Bound<'py, PyAny>,
+        name: &str,
+        pyo3_err: impl Fn(PyErr) -> PyErr,
+    ) -> PyResult<Vec<f64>> {
+        let items: Vec<Bound<'py, PyAny>> = values.extract().map_err(&pyo3_err)?;
+        let all_real = numpy_dtype_kind(values)
+            .is_some_and(|kind| matches!(kind.as_str(), "f" | "i" | "u" | "b"));
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                if !all_real {
+                    self.refuse_complex(item, || format!("{name}[{i}]"))?;
+                }
+                item.extract::<f64>().map_err(&pyo3_err)
+            })
+            .collect()
+    }
+
+    /// The rows of `x`, the value in row `r`, column `c` named `name[r][c]`:
+    /// `x` and each row read as PyO3 reads a `Vec<Vec<f64>>`, each row through
+    /// [`values`](Self::values) in turn, so a row's value objects never outlive
+    /// it. `pyo3_err` is as for `values`.
+    pub(super) fn rows(
+        &self,
+        x: &Bound<'py, PyAny>,
+        name: &str,
+        pyo3_err: impl Fn(PyErr) -> PyErr,
+    ) -> PyResult<Vec<Vec<f64>>> {
+        let rows: Vec<Bound<'py, PyAny>> = x.extract().map_err(&pyo3_err)?;
+        rows.iter()
+            .enumerate()
+            .map(|(r, row)| self.values(row, &format!("{name}[{r}]"), &pyo3_err))
+            .collect()
+    }
+}
+
+/// The `dtype.kind` of a NumPy scalar or array (`"f"`, `"c"`, `"b"`, ...), or
+/// `None` for anything without one, read by attribute so NumPy is never
+/// imported.
+fn numpy_dtype_kind(value: &Bound<'_, PyAny>) -> Option<String> {
+    value
+        .getattr("dtype")
+        .and_then(|dtype| dtype.getattr("kind"))
+        .and_then(|kind| kind.extract::<String>())
+        .ok()
+}
+
+/// The `ndim` of a NumPy scalar or array, or `None` for anything without
+/// one.
+fn numpy_ndim(value: &Bound<'_, PyAny>) -> Option<usize> {
+    value
+        .getattr("ndim")
+        .and_then(|ndim| ndim.extract::<usize>())
+        .ok()
+}
+
+/// Normalise the labels `labels`, the argument `name` (`y_train`, or `y` for
+/// `Model.fit`), into one [`Label`] per sample (contract C-8). If every
 /// element is an integer (Python or NumPy ints and bools) they are `Class` labels,
-/// otherwise all are `Real`. A non-number or a nested row is a `TypeError`, and
-/// `NaN`/`inf` a `ValueError`, naming the index. The caller checks the count.
-pub(super) fn extract_labels(y_train: &Bound<'_, PyAny>) -> PyResult<Vec<Label>> {
+/// otherwise all are `Real`. A non-number, a complex number (Python's or NumPy's,
+/// whatever its imaginary part, refused by [`RealReader`] before its `float()`
+/// drops that part) or a nested row is a `TypeError`, and `NaN`/`inf` a
+/// `ValueError`, naming `name` and the index. The caller checks the count.
+pub(super) fn extract_labels(labels: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Label>> {
     use pyo3::exceptions::PyTypeError;
     use pyo3::types::PyString;
 
@@ -179,14 +334,15 @@ pub(super) fn extract_labels(y_train: &Bound<'_, PyAny>) -> PyResult<Vec<Label>>
     let type_name = |item: &Bound<'_, PyAny>| {
         item.get_type()
             .name()
-            .map_or_else(|_| "an unknown type".to_string(), |name| name.to_string())
+            .map_or_else(|_| "an unknown type".to_string(), |found| found.to_string())
     };
+    let reals = RealReader::new(labels.py())?;
     let mut raw = Vec::new();
-    for (idx, item) in y_train.try_iter()?.enumerate() {
+    for (idx, item) in labels.try_iter()?.enumerate() {
         let item = item?;
         if item.is_instance_of::<PyString>() {
             return Err(PyTypeError::new_err(format!(
-                "y_train[{idx}] is a str; labels must be numbers (int class labels or float \
+                "{name}[{idx}] is a str; labels must be numbers (int class labels or float \
                  targets) — encode class names as integers first"
             )));
         }
@@ -194,12 +350,15 @@ pub(super) fn extract_labels(y_train: &Bound<'_, PyAny>) -> PyResult<Vec<Label>>
         // float, which would silently accept a column vector.
         if let Ok(len) = item.len() {
             return Err(PyTypeError::new_err(format!(
-                "y_train[{idx}] is a sequence ({} of length {len}), not a single label; pass \
-                 one number per x_train row (class indices rather than one-hot rows; \
+                "{name}[{idx}] is a sequence ({} of length {len}), not a single label; pass \
+                 one number per sample (class indices rather than one-hot rows; \
                  y.ravel() for a column vector)",
                 type_name(&item)
             )));
         }
+        // Before any numeric read: `float()` would drop the imaginary part of a
+        // NumPy complex label.
+        reals.refuse_complex(&item, || format!("{name}[{idx}]"))?;
         // Through `__index__`: accepts Python and NumPy integers, never truncates
         // a float.
         if let Ok(value) = item.extract::<i64>() {
@@ -208,11 +367,7 @@ pub(super) fn extract_labels(y_train: &Bound<'_, PyAny>) -> PyResult<Vec<Label>>
         }
         // A NumPy bool has no `__index__`, but a boolean mask is a natural binary
         // `y`. Detected through `dtype.kind`, so NumPy is never imported.
-        let is_numpy_bool = item
-            .getattr("dtype")
-            .and_then(|dtype| dtype.getattr("kind"))
-            .and_then(|kind| kind.extract::<String>())
-            .is_ok_and(|kind| kind == "b");
+        let is_numpy_bool = numpy_dtype_kind(&item).is_some_and(|kind| kind == "b");
         if is_numpy_bool {
             raw.push(Raw::Int(i64::from(item.is_truthy()?)));
             continue;
@@ -221,12 +376,12 @@ pub(super) fn extract_labels(y_train: &Bound<'_, PyAny>) -> PyResult<Vec<Label>>
             Ok(value) if value.is_finite() => raw.push(Raw::Float(value)),
             Ok(value) => {
                 return Err(crate::exceptions::configuration_error(format!(
-                    "y_train[{idx}] is {value}; labels must be finite numbers"
+                    "{name}[{idx}] is {value}; labels must be finite numbers"
                 )));
             }
             Err(_) => {
                 return Err(PyTypeError::new_err(format!(
-                    "y_train[{idx}] has type {}; labels must be numbers (int class labels or \
+                    "{name}[{idx}] has type {}; labels must be numbers (int class labels or \
                      float targets)",
                     type_name(&item)
                 )));
@@ -244,11 +399,201 @@ pub(super) fn extract_labels(y_train: &Bound<'_, PyAny>) -> PyResult<Vec<Label>>
         .collect())
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Unsigned integers: the one reader of every count and execution integer of
+// the binding (contract C-11), and the one test for NumPy's `bool_`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// An integer (or an `__index__` one) that does not fit in the unsigned type
+/// it is read as (a `usize` count, a `u32` such as `shots`, a `u64` seed), as
+/// [`extract_unsigned`] finds it: the integer (what `__index__` returns, for
+/// an object that is not an `int`) as Python prints it, and its sign, which
+/// picks the message.
+pub(super) struct OutOfRangeCount {
+    pub(super) shown: String,
+    negative: bool,
+}
+
+impl OutOfRangeCount {
+    /// Why a count cannot be this value, the text of the `ValueError` of a
+    /// count argument ([`CountArg`](super::qml::CountArg)).
+    pub(super) fn message(&self) -> String {
+        let shown = &self.shown;
+        if self.negative {
+            format!("expected a non-negative integer, got {shown}")
+        } else {
+            format!("expected an integer of at most {}, got {shown}", usize::MAX)
+        }
+    }
+
+    /// Why the setting `name` cannot be this value: below zero,
+    /// `"{name} must be {lowest}, got …"`, in the words of the setting's own
+    /// lower bound; above `max`, the largest value its type holds,
+    /// `"{name} must be at most {max}, got …"`.
+    fn refusal(&self, name: &str, lowest: &str, max: impl std::fmt::Display) -> String {
+        let shown = &self.shown;
+        if self.negative {
+            format!("{name} must be {lowest}, got {shown}")
+        } else {
+            format!("{name} must be at most {max}, got {shown}")
+        }
+    }
+}
+
+/// `ob` as the unsigned integer type `T` (`usize`, `u32` or `u64`): the value
+/// when it fits, an [`OutOfRangeCount`] for an integer outside `T`, which each
+/// caller refuses in its own words instead of PyO3's `OverflowError`, and
+/// PyO3's own error for anything else (a `TypeError` for another type).
+///
+/// A `bool` is not an integer here, although Python makes it an `int`: it is a
+/// `TypeError`. So is a NumPy `bool_`, which is not a Python `bool` and which
+/// NumPy 2.0 still reads through `__index__` as `1`/`0`, with a
+/// `DeprecationWarning`. An object with `__index__` (a NumPy integer, say) is
+/// the integer it returns: an out-of-range one is described by that integer,
+/// never compared or printed as the object itself, which may support neither.
+pub(super) fn extract_unsigned<'py, T>(
+    ob: &Bound<'py, PyAny>,
+) -> PyResult<Result<T, OutOfRangeCount>>
+where
+    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    let py = ob.py();
+    if ob.is_instance_of::<PyBool>() || is_numpy_bool(ob) {
+        return Err(PyTypeError::new_err(format!(
+            "expected an integer, got a bool ({})",
+            ob.str()?
+        )));
+    }
+    match ob.extract::<T>() {
+        Ok(count) => Ok(Ok(count)),
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            let index = PyModule::import(py, "operator")?.call_method1("index", (ob,))?;
+            Ok(Err(OutOfRangeCount {
+                shown: index.str()?.to_string(),
+                negative: index.lt(0)?,
+            }))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether `ob` is a NumPy boolean scalar (`numpy.bool_`, named `numpy.bool`
+/// from NumPy 2), recognised by its type without importing NumPy. The one
+/// such test of the binding: [`extract_unsigned`], the training callback's
+/// return value and the rows an `External` optimizer asks for use it.
+pub(super) fn is_numpy_bool(ob: &Bound<'_, PyAny>) -> bool {
+    let kind = ob.get_type();
+    let module = kind.module().map(|m| m.to_string()).unwrap_or_default();
+    let name = kind.name().map(|n| n.to_string()).unwrap_or_default();
+    module == "numpy" && (name == "bool_" || name == "bool")
+}
+
+/// An unsigned integer argument of the binding, read the one way it reads
+/// them (contract C-11, **Execution integers**): `shots`, `n_qpus`, `nodes`
+/// and `cores_per_qpu` (`T = u32`) and `seed` (`T = u64`) of every entry
+/// point, native (`Model.fit`, `TrainedModel.predict`/`run`, the primitives)
+/// and Qiskit (`run_quantum_circuit`, `train`, `qml.train`, `qml.predict`),
+/// the `dimensions` of `train` and `qml.train`, `polypus.Cunqa`'s `nodes` and
+/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`) and the
+/// `seed` of `Dataset.train_test_split`. The value when it fits in `T`, or the
+/// integer that does not (negative or oversized), kept so that the caller
+/// refuses it at its place in the order of checks, naming the argument,
+/// rather than PyO3's `OverflowError` at the call. A `bool` or any other type
+/// is a `TypeError`.
+pub(crate) struct UnsignedArg<T>(Result<T, OutOfRangeCount>);
+
+impl<'a, 'py, T> FromPyObject<'a, 'py> for UnsignedArg<T>
+where
+    T: for<'b> FromPyObject<'b, 'py, Error = PyErr>,
+{
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        Ok(UnsignedArg(extract_unsigned(&ob)?))
+    }
+}
+
+impl<T: Copy> UnsignedArg<T> {
+    /// `value`, which fits: a signature's default. PyO3 shows a default that
+    /// is not a literal as `...`, so each signature with one restates itself
+    /// in a `text_signature`.
+    pub(super) fn of(value: T) -> Self {
+        UnsignedArg(Ok(value))
+    }
+
+    /// The integer, or why the setting `name` cannot be it
+    /// ([`OutOfRangeCount::refusal`], with `max` the largest value of `T`).
+    pub(super) fn in_range(
+        &self,
+        name: &str,
+        lowest: &str,
+        max: impl std::fmt::Display,
+    ) -> Result<T, String> {
+        match &self.0 {
+            Ok(value) => Ok(*value),
+            Err(out_of_range) => Err(out_of_range.refusal(name, lowest, max)),
+        }
+    }
+}
+
+/// What a setting read with [`UnsignedArg::at_least_one`] must be.
+const AT_LEAST_ONE_INTEGER: &str = "an integer >= 1";
+
+impl<T: Copy + PartialEq + From<u8> + std::fmt::Display> UnsignedArg<T> {
+    /// The integer when it is at least 1, or why the setting `name` cannot be
+    /// it: `"{name} must be an integer >= 1, got …"` for `0` and for a
+    /// negative one, `"{name} must be at most {max}, got …"` above `max`, the
+    /// largest value of `T`. `final_shots` and `External.max_evaluations`
+    /// read their value this way.
+    pub(super) fn at_least_one(
+        &self,
+        name: &str,
+        max: impl std::fmt::Display,
+    ) -> Result<T, String> {
+        let value = self.in_range(name, AT_LEAST_ONE_INTEGER, max)?;
+        if value == T::from(0) {
+            return Err(format!(
+                "{name} must be {AT_LEAST_ONE_INTEGER}, got {value}"
+            ));
+        }
+        Ok(value)
+    }
+}
+
+/// The integer as Python prints it, in range or not: what a log line written
+/// before the argument is checked shows.
+impl<T: std::fmt::Display> std::fmt::Display for UnsignedArg<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Ok(value) => value.fmt(f),
+            Err(out_of_range) => f.write_str(&out_of_range.shown),
+        }
+    }
+}
+
+/// As [`Display`](std::fmt::Display), so that an `Option<UnsignedArg<T>>`
+/// logs as an `Option<T>` does (`Some(5)`).
+impl<T: std::fmt::Display> std::fmt::Debug for UnsignedArg<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// A Python expression for an object whose only integer protocol is
+/// `__index__`, returning `value`: no `__lt__`, and a `str` that is not
+/// the integer. Shared by the tests of every reader built on
+/// [`extract_unsigned`].
+#[cfg(test)]
+pub(super) fn index_only(value: &str) -> String {
+    format!("type('IndexOnly', (), {{'__index__': lambda self: {value}}})()")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bindings::test_support::uniform3_qasm;
-    use pyo3::types::PyString;
+    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::types::{PyDict, PyString};
 
     #[test]
     fn extract_bound_circuit_reads_a_qasm_string() {
@@ -359,7 +704,7 @@ mod tests {
         let y_train = py
             .eval(expr, None, None)
             .expect("the test expression evaluates");
-        extract_labels(&y_train)
+        extract_labels(&y_train, "y_train")
     }
 
     /// The `(class, message)` of a rejected `y_train`.
@@ -425,6 +770,143 @@ mod tests {
             let (class, msg) = label_error(py, c"[None]");
             assert_eq!(class, "TypeError");
             assert!(msg.contains("y_train[0] has type NoneType"), "{msg}");
+        });
+    }
+
+    #[test]
+    fn extract_labels_rejects_complex_numbers_naming_the_index() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            // Python's `complex` (`numpy.complex128` is a subclass), even with
+            // no imaginary part: the type decides, not the value.
+            let (class, msg) = label_error(py, c"[0, 1+0j]");
+            assert_eq!(class, "TypeError");
+            assert!(
+                msg.contains("y_train[1] is (1+0j), a complex number"),
+                "{msg}"
+            );
+
+            // NumPy's `complex64` is no subclass of `complex`, only registered
+            // with `numbers.Complex`, and its `float()` drops the imaginary
+            // part (#602). NumPy is not installed where the Rust tests run, so
+            // a registered stand-in plays it; the NumPy types themselves are
+            // tested from Python.
+            let scope = PyDict::new(py);
+            py.run(
+                c"import numbers\n\
+                  class Complex64:\n\
+                  \x20   def __float__(self):\n\
+                  \x20       return 1.0\n\
+                  \x20   def __repr__(self):\n\
+                  \x20       return 'Complex64(1+0j)'\n\
+                  numbers.Complex.register(Complex64)\n\
+                  y = [1.5, Complex64()]\n",
+                Some(&scope),
+                None,
+            )
+            .expect("the stand-in is defined");
+            let y = scope
+                .get_item("y")
+                .expect("the scope is a dict")
+                .expect("y is defined");
+            let err = extract_labels(&y, "y_train").expect_err("a complex label is refused");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+            assert!(
+                err.to_string()
+                    .contains("y_train[1] is Complex64(1+0j), a complex number"),
+                "{err}"
+            );
+
+            // A NumPy 0-d array (`numpy.array(1j)`) is not registered with
+            // `numbers.Complex`, and a `clongdouble` one's `float()` drops the
+            // imaginary part: its dtype's kind decides. A stand-in with only a
+            // `dtype` plays it; the message names the argument it is given
+            // (`y` for `Model.fit`). The same stand-in with a real dtype is a
+            // label.
+            py.run(
+                c"from types import SimpleNamespace\n\
+                  class ZeroDim:\n\
+                  \x20   def __init__(self, kind):\n\
+                  \x20       self.dtype = SimpleNamespace(kind=kind)\n\
+                  \x20   def __float__(self):\n\
+                  \x20       return 1.0\n\
+                  \x20   def __repr__(self):\n\
+                  \x20       return f'ZeroDim({self.dtype.kind!r})'\n\
+                  y = [1.5, ZeroDim('c')]\n\
+                  y_real = [1.5, ZeroDim('f')]\n",
+                Some(&scope),
+                None,
+            )
+            .expect("the stand-in is defined");
+            let item = |name: &str| {
+                scope
+                    .get_item(name)
+                    .expect("the scope is a dict")
+                    .expect("the labels are defined")
+            };
+            let err = extract_labels(&item("y"), "y").expect_err("a complex dtype is refused");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+            assert!(
+                err.to_string()
+                    .contains("y[1] is ZeroDim('c'), a complex number"),
+                "{err}"
+            );
+            assert_eq!(
+                extract_labels(&item("y_real"), "y").expect("a real dtype is a label"),
+                [1.5, 1.0].map(Label::Real)
+            );
+
+            // A 0-d object array (`numpy.array(numpy.complex128(1j),
+            // dtype=object)`) has kind `O`, and its `float()` is the held
+            // value's, which drops a NumPy complex scalar's imaginary part: the
+            // held value decides. A stand-in with a `dtype`, `ndim` and `item()`
+            // plays it. One holding itself must still be read, not loop.
+            py.run(
+                c"class Held:\n\
+                  \x20   dtype = SimpleNamespace(kind='O')\n\
+                  \x20   ndim = 0\n\
+                  \x20   def __init__(self, held):\n\
+                  \x20       self.held = held\n\
+                  \x20   def item(self):\n\
+                  \x20       return self.held\n\
+                  \x20   def __float__(self):\n\
+                  \x20       return 1.0\n\
+                  \x20   def __repr__(self):\n\
+                  \x20       return 'Held(...)'\n\
+                  y_held = [1.5, Held(ZeroDim('c'))]\n\
+                  y_held_real = [1.5, Held(2.5)]\n\
+                  itself = Held(None)\n\
+                  itself.held = itself\n\
+                  y_itself = [1.5, itself]\n",
+                Some(&scope),
+                None,
+            )
+            .expect("the stand-in is defined");
+            let err = extract_labels(&item("y_held"), "y").expect_err("a held complex is refused");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+            assert!(
+                err.to_string()
+                    .contains("y[1] is Held(...), a complex number"),
+                "{err}"
+            );
+            assert_eq!(
+                extract_labels(&item("y_held_real"), "y").expect("a held real is a label"),
+                [1.5, 1.0].map(Label::Real)
+            );
+            assert_eq!(
+                extract_labels(&item("y_itself"), "y").expect("one level is looked into"),
+                [1.5, 1.0].map(Label::Real)
+            );
+
+            // A bool stays a class label, and a float stays a float.
+            assert_eq!(
+                labels_of(py, c"[True, False, 2]").expect("bools are labels"),
+                [1, 0, 2].map(Label::Class)
+            );
+            assert_eq!(
+                labels_of(py, c"[0.5, 1]").expect("reals are labels"),
+                [0.5, 1.0].map(Label::Real)
+            );
         });
     }
 
@@ -532,6 +1014,107 @@ mod tests {
                 .expect("a SampleCost needs labels");
             assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
             assert!(err.to_string().contains("y_train"), "{err}");
+        });
+    }
+
+    #[test]
+    fn pyo3_overflows_on_an_integer_outside_u32_or_u64() {
+        // What `extract_unsigned` relies on to tell "out of range" from
+        // "not an integer": PyO3's own `u32`/`u64` conversion raises
+        // `OverflowError`, never another exception, for both signs.
+        Python::initialize();
+        Python::attach(|py| {
+            let eval = |source: &str| {
+                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
+                    .unwrap()
+            };
+            let index_huge = index_only("2**70");
+            for source in ["-1", "2**32", "-2**70", index_huge.as_str()] {
+                let err = eval(source).extract::<u32>().unwrap_err();
+                assert!(err.is_instance_of::<PyOverflowError>(py), "{source}: {err}");
+            }
+            for source in ["-1", "2**64", "-2**70", index_huge.as_str()] {
+                let err = eval(source).extract::<u64>().unwrap_err();
+                assert!(err.is_instance_of::<PyOverflowError>(py), "{source}: {err}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_execution_integer_out_of_range_is_kept_for_the_entry_point_to_refuse() {
+        Python::initialize();
+        Python::attach(|py| {
+            let eval = |source: &str| {
+                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
+                    .unwrap()
+            };
+            let as_u32 = |source: &str| eval(source).extract::<UnsignedArg<u32>>();
+            let as_u64 = |source: &str| eval(source).extract::<UnsignedArg<u64>>();
+            let shots = |arg: UnsignedArg<u32>| arg.in_range("shots", ">= 1", u32::MAX);
+            let seed =
+                |arg: UnsignedArg<u64>| arg.in_range("seed", "an integer >= 0 or None", u64::MAX);
+
+            // In range: the value, the whole of each type included, and an
+            // object with only `__index__` as the integer it returns.
+            let index_three = index_only("3");
+            for (source, value) in [
+                ("0", 0),
+                ("16", 16),
+                ("2**32 - 1", u32::MAX),
+                (index_three.as_str(), 3),
+            ] {
+                assert_eq!(shots(as_u32(source).unwrap()), Ok(value), "{source}");
+            }
+            for (source, value) in [("0", 0), ("2**64 - 1", u64::MAX), (index_three.as_str(), 3)] {
+                assert_eq!(seed(as_u64(source).unwrap()), Ok(value), "{source}");
+            }
+
+            // Outside it: kept, never PyO3's `OverflowError`, and described by
+            // the integer (never the object) with the setting's own words.
+            let index_minus_one = index_only("-1");
+            for (source, message) in [
+                ("-1", "shots must be >= 1, got -1"),
+                (index_minus_one.as_str(), "shots must be >= 1, got -1"),
+                ("2**32", "shots must be at most 4294967295, got 4294967296"),
+                (
+                    "2**70",
+                    "shots must be at most 4294967295, got 1180591620717411303424",
+                ),
+            ] {
+                assert_eq!(
+                    shots(as_u32(source).unwrap()),
+                    Err(message.to_string()),
+                    "{source}"
+                );
+            }
+            for (source, message) in [
+                ("-1", "seed must be an integer >= 0 or None, got -1"),
+                (
+                    "2**64",
+                    "seed must be at most 18446744073709551615, got 18446744073709551616",
+                ),
+            ] {
+                assert_eq!(
+                    seed(as_u64(source).unwrap()),
+                    Err(message.to_string()),
+                    "{source}"
+                );
+            }
+
+            // Another type is a `TypeError`, a `bool` included, for both.
+            for source in ["True", "False", "4.0", "'4'", "None", "4j"] {
+                let err = as_u32(source).err().unwrap();
+                assert!(err.is_instance_of::<PyTypeError>(py), "{source}: {err}");
+                let err = as_u64(source).err().unwrap();
+                assert!(err.is_instance_of::<PyTypeError>(py), "{source}: {err}");
+            }
+            // An `__index__` that raises propagates its own exception.
+            let raising = "type('Raising', (), {'__index__': \
+                           lambda self: (_ for _ in ()).throw(RuntimeError('boom'))})()";
+            let err = as_u32(raising).err().unwrap();
+            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            let err = as_u64(raising).err().unwrap();
+            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
         });
     }
 }

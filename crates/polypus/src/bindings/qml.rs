@@ -21,11 +21,10 @@ use std::time::{Duration, Instant};
 use numpy::ndarray::{Array2, Array3, ShapeError};
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArrayDyn};
 use pyo3::exceptions::{
-    PyFileNotFoundError, PyOSError, PyOverflowError, PyPermissionError, PyRuntimeError,
-    PyTypeError, PyValueError,
+    PyFileNotFoundError, PyOSError, PyPermissionError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyModule, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PyModule, PyTuple, PyType};
 
 use polypus_circuit::{CircuitError, ConcreteCircuit, ParameterizedCircuit};
 use polypus_qml::{
@@ -37,11 +36,11 @@ use polypus_qml::{
 };
 
 use super::backend_config::{
-    config_from_strings, validate_cunqa_allocation, validate_id, validate_shots_and_qpus,
+    checked_allocation, checked_seed, checked_shots_and_qpus, config_from_strings, validate_id,
 };
 use super::callback::validate_callback;
 use super::circuit::Circuit;
-use super::extract::extract_labels;
+use super::extract::{extract_labels, extract_unsigned, OutOfRangeCount, RealReader, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
@@ -78,58 +77,10 @@ fn validation_to_config_err(e: ValidationError) -> PyErr {
     configuration_error(e.to_string())
 }
 
-/// An integer (or an `__index__` one) that does not fit in a `usize`, as
-/// [`extract_count`] finds it: the integer (what `__index__` returns, for an
-/// object that is not an `int`) as Python prints it, and its sign, which picks
-/// the message.
-struct OutOfRangeCount {
-    shown: String,
-    negative: bool,
-}
-
-impl OutOfRangeCount {
-    /// Why a count cannot be this value, the text of [`CountArg`]'s
-    /// `ValueError`.
-    fn message(&self) -> String {
-        let shown = &self.shown;
-        if self.negative {
-            format!("expected a non-negative integer, got {shown}")
-        } else {
-            format!("expected an integer of at most {}, got {shown}", usize::MAX)
-        }
-    }
-}
-
 /// `ob` as a `usize`, the conversion every count-like argument of the native
-/// API shares (contract C-11): the count when it fits, an [`OutOfRangeCount`]
-/// for an integer outside `usize`, which each caller refuses in its own words
-/// instead of PyO3's `OverflowError`, and PyO3's own error for anything else
-/// (a `TypeError` for another type).
-///
-/// A `bool` is not a count, although Python makes it an `int`: it is a
-/// `TypeError`, as `final_shots` treats one. An object with `__index__` (a
-/// NumPy integer, say) is the integer it returns: an out-of-range one is
-/// described by that integer, never compared or printed as the object itself,
-/// which may support neither.
+/// API shares (contract C-11): [`extract_unsigned`] for a `usize`.
 fn extract_count(ob: &Bound<'_, PyAny>) -> PyResult<Result<usize, OutOfRangeCount>> {
-    let py = ob.py();
-    if ob.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "expected an integer, got a bool ({})",
-            ob.str()?
-        )));
-    }
-    match ob.extract::<usize>() {
-        Ok(count) => Ok(Ok(count)),
-        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
-            let index = PyModule::import(py, "operator")?.call_method1("index", (ob,))?;
-            Ok(Err(OutOfRangeCount {
-                shown: index.str()?.to_string(),
-                negative: index.lt(0)?,
-            }))
-        }
-        Err(err) => Err(err),
-    }
+    extract_unsigned(ob)
 }
 
 /// A count argument, such as `reps` or `num_qubits`: a Python `int` that fits
@@ -841,7 +792,10 @@ impl Ansatz {
     /// Append a QCNN convolution: one `block` (`"basic"`, 4 parameters, or
     /// `"cartan"`, 3) shared by every pair of active qubits that `pairing`
     /// selects (`"even_pairs"`/`"odd_pairs"`/`"alternating"`, default
-    /// `"alternating"`).
+    /// `"alternating"`). The pairing must select at least one pair of the
+    /// qubits active where the layer sits: `"odd_pairs"` needs at least three,
+    /// the others at least two; otherwise this raises `ValueError` and leaves
+    /// the `Ansatz` as it was.
     #[pyo3(signature = (block, pairing="alternating"))]
     fn conv<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -1012,10 +966,12 @@ impl PyReadout {
 /// `qml.train` (then without `y_train`) or the `x` slot of `qml.predict`.
 ///
 /// `Dataset(x, y=None)` validates the rows (non-empty, at least one feature,
-/// equal length, finite) and, if given, one finite label per row. Without `y` the dataset is
-/// *unlabeled* (plan F4): it trains only with `loss="expectation"`, and the mark
-/// survives a split. Labels are `float`s; class indices for
-/// `"categorical_cross_entropy"` are whole numbers.
+/// equal length, finite) and, if given, one finite label per row. A complex
+/// value in `x` or `y` (Python's or NumPy's, whatever its imaginary part) is a
+/// `TypeError` naming its position, never a value cut to its real part.
+/// Without `y` the dataset is *unlabeled* (plan F4): it trains only with
+/// `loss="expectation"`, and the mark survives a split. Labels are `float`s;
+/// class indices for `"categorical_cross_entropy"` are whole numbers.
 #[pyclass(module = "polypus.qml", name = "Dataset")]
 pub struct PyDataset {
     pub(crate) inner: polypus_qml::Dataset,
@@ -1027,9 +983,10 @@ impl PyDataset {
     #[new]
     #[pyo3(signature = (x, y=None))]
     fn new(x: Bound<'_, PyAny>, y: Option<Bound<'_, PyAny>>) -> PyResult<Self> {
-        let rows: Vec<Vec<f64>> = x.extract()?;
+        let reals = RealReader::new(x.py())?;
+        let rows = reals.rows(&x, "x", |e| e)?;
         let (labels, labeled) = match y {
-            Some(y) => (y.extract::<Vec<f64>>()?, true),
+            Some(y) => (reals.values(&y, "y", |e| e)?, true),
             // Unlabeled: zeros satisfy the pure crate, which always carries
             // labels; `labeled` keeps them from ever reaching a supervised loss.
             None => (vec![0.0; rows.len()], false),
@@ -1065,9 +1022,17 @@ impl PyDataset {
     /// `floor(num_samples * test_fraction)` of them go to the test set.
     /// `test_fraction` lies in the open interval `(0, 1)`. An explicit `seed`
     /// reproduces the split; `None` draws one from OS entropy (contract C-7).
-    /// Both halves keep this dataset's labeled or unlabeled mark.
+    /// An explicit `seed` is an integer from `0` to `2**64 - 1` (a
+    /// `ValueError` otherwise; a `bool` is a `TypeError`). Both halves keep
+    /// this dataset's labeled or unlabeled mark.
     #[pyo3(signature = (test_fraction, seed=None))]
-    fn train_test_split(&self, test_fraction: f64, seed: Option<u64>) -> PyResult<(Self, Self)> {
+    fn train_test_split(
+        &self,
+        test_fraction: f64,
+        seed: Option<UnsignedArg<u64>>,
+    ) -> PyResult<(Self, Self)> {
+        // A builder: a plain `ValueError`, as `test_fraction`'s (C-11).
+        let seed = checked_seed(seed.as_ref(), PyValueError::new_err)?;
         let seed = seed_or_entropy(seed, random_seed)?;
         let (train, test) = self
             .inner
@@ -1269,7 +1234,8 @@ impl Model {
     /// `params` it is `self.bind(params).circuit(x)`, every angle fixed, and
     /// `params` is checked as `bind` checks it. `x` is checked as one row of
     /// `fit` is: a feature count the encoders cannot carry, or a value that is
-    /// not finite, is a `ValueError`.
+    /// not finite, is a `ValueError`; a complex value (Python's or NumPy's,
+    /// whatever its imaginary part) is a `TypeError` naming its position.
     #[pyo3(signature = (x, params=None))]
     fn circuit(&self, x: &Bound<'_, PyAny>, params: Option<Vec<f64>>) -> PyResult<Circuit> {
         match params {
@@ -1314,49 +1280,66 @@ impl Model {
     ///   (CUNQA's QPUs run Aer); an explicit `backend` wins. `seed` drives the
     ///   optimizer, the shots and the minibatches (C-7); on Aer and CUNQA it
     ///   must be below `2**63` (`polypus.ConfigurationError` otherwise, #393).
-    ///   `id` is a prefix to which a UUID is appended (C-9).
+    ///   `id` is a prefix to which a UUID is appended (C-9). `shots`, `n_qpus`,
+    ///   `nodes` and `cores_per_qpu` are integers from `0` to `4294967295`, and
+    ///   `seed` one from `0` to `2**64 - 1`, on top of their own rules (C-11).
     ///
     /// Every check runs before a backend exists and raises
     /// `polypus.ConfigurationError` (a `ValueError`), except a value of the
-    /// wrong type (a `final_shots` that is not an integer, a `callback` that is
-    /// neither callable nor `None`), a `TypeError`. The fitness is the
-    /// negated mean loss over the samples, which the optimizers maximise.
-    #[pyo3(signature = (
-        x, y=None, *, method, loss=None, shots=1024, infrastructure="local", n_qpus=1,
-        nodes=1, cores_per_qpu=2, walltime=None, options=None, sim_method="automatic",
-        noise_model=None, backend=None, seed=None, id="qml", exact=false, batch_size=None,
-        initial_point=None, final_shots=None, callback=None,
-    ))]
+    /// wrong type (a value of `x` or `y` that is not a real number, a complex
+    /// one included whatever its imaginary part; a `bool` or another
+    /// non-integer as `shots`, `n_qpus`, `nodes`, `cores_per_qpu`, `seed` or
+    /// `final_shots`; a `callback` that is neither callable nor `None`), a
+    /// `TypeError`. The fitness is the negated mean loss over the samples,
+    /// which the optimizers maximise.
+    #[pyo3(
+        signature = (
+            x, y=None, *, method, loss=None, shots=UnsignedArg::of(1024),
+            infrastructure="local", n_qpus=UnsignedArg::of(1), nodes=UnsignedArg::of(1),
+            cores_per_qpu=UnsignedArg::of(2), walltime=None, options=None,
+            sim_method="automatic", noise_model=None, backend=None, seed=None, id="qml",
+            exact=false, batch_size=None, initial_point=None, final_shots=None, callback=None,
+        ),
+        text_signature = "($self, x, y=None, *, method, loss=None, shots=1024, \
+            infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, walltime=None, \
+            options=None, sim_method=\"automatic\", noise_model=None, backend=None, seed=None, \
+            id=\"qml\", exact=False, batch_size=None, initial_point=None, final_shots=None, \
+            callback=None)"
+    )]
     fn fit<'py>(
         &self,
         x: &Bound<'py, PyAny>,
         y: Option<&Bound<'py, PyAny>>,
         method: &Bound<'py, PyAny>,
         loss: Option<&str>,
-        shots: u32,
+        shots: UnsignedArg<u32>,
         infrastructure: &str,
-        n_qpus: u32,
-        nodes: u32,
-        cores_per_qpu: u32,
+        n_qpus: UnsignedArg<u32>,
+        nodes: UnsignedArg<u32>,
+        cores_per_qpu: UnsignedArg<u32>,
         walltime: Option<String>,
         options: Option<OptionsArg>,
         sim_method: &str,
         noise_model: Option<Bound<'py, PyAny>>,
         backend: Option<&str>,
-        seed: Option<u64>,
+        seed: Option<UnsignedArg<u64>>,
         id: &str,
         exact: bool,
         batch_size: Option<BatchSizeArg>,
         initial_point: Option<Vec<f64>>,
-        final_shots: Option<Bound<'py, PyAny>>,
+        final_shots: Option<UnsignedArg<u32>>,
         callback: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let start = Instant::now();
         let py = x.py();
-        validate_shots_and_qpus(shots, n_qpus)?;
-        validate_cunqa_allocation(infrastructure, nodes, cores_per_qpu, walltime.as_deref())?;
+        // Read Python's log levels before the GIL is released below (`python_log`).
+        super::python_log::refresh_levels(py);
+        let (shots, n_qpus) = checked_shots_and_qpus(&shots, &n_qpus)?;
+        let (nodes, cores_per_qpu) =
+            checked_allocation(infrastructure, &nodes, &cores_per_qpu, walltime.as_deref())?;
         validate_id(id)?;
         let loss = loss.map(parse_loss).transpose()?;
+        let seed = checked_seed(seed.as_ref(), configuration_error)?;
         let effective_seed = resolve_optimizer_seed(seed, method_seed(method), random_seed)?;
         let dimensions = u32::try_from(self.num_params).map_err(|_| {
             configuration_error(format!(
@@ -1446,10 +1429,6 @@ impl Model {
             shots,
             effective_seed,
         );
-        let backend = Infrastructure::create_backend(&config)
-            .map_err(crate::exceptions::backend_error_to_pyerr)?;
-        let scheduler = scheduler_over(backend, config.run_params())
-            .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
         let flow = TrainFlow {
             factory: QmlOracleFactory {
                 source: QmlSource::Native {
@@ -1468,10 +1447,20 @@ impl Model {
             trace: None,
         };
         // GIL released for the run, as in `train`; the interrupt token keeps
-        // Ctrl+C prompt between waves.
+        // Ctrl+C prompt between waves. The backend is created, run, closed and
+        // dropped inside that `detach`, its pairing's error path included
+        // (`scheduler_over` closes it there), as in `train` (#657).
         let token = interruptible_token();
-        let result = py.detach(|| scheduler.run_cancellable(flow, &token));
-        scheduler.close();
+        let result = py
+            .detach(|| -> Result<_, InfrastructureError> {
+                let backend = Infrastructure::create_backend(&config)
+                    .map_err(InfrastructureError::Backend)?;
+                let scheduler = scheduler_over(backend, config.run_params())?;
+                let out = scheduler.run_cancellable(flow, &token);
+                scheduler.close();
+                Ok(out)
+            })
+            .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
         finish_optimization(py, result, effective_seed, effective_id, start)
     }
 }
@@ -1521,7 +1510,8 @@ fn check_exact_final_shots(exact: bool, final_shots: Option<u32>) -> PyResult<()
 
 /// The training set and whether it has labels: a [`Dataset`](PyDataset) as it
 /// is (then `y` is an error), or rows plus an optional `y`, read with the same
-/// label checks as `qml.train`'s `y_train`.
+/// label checks as `qml.train`'s `y_train`. A complex value in the rows is a
+/// `TypeError` naming its row and column (see [`RealReader`]).
 fn native_dataset(
     x: &Bound<'_, PyAny>,
     y: Option<&Bound<'_, PyAny>>,
@@ -1536,10 +1526,10 @@ fn native_dataset(
         let dataset = dataset.try_borrow()?;
         return Ok((dataset.inner.clone(), dataset.labeled));
     }
-    let rows: Vec<Vec<f64>> = x.extract()?;
+    let rows = RealReader::new(x.py())?.rows(x, "x", |e| e)?;
     let labels = y
         .map(|y| {
-            extract_labels(y).map(|labels| {
+            extract_labels(y, "y").map(|labels| {
                 labels
                     .into_iter()
                     .map(|label| match label {
@@ -1620,33 +1610,47 @@ impl ExactResult {
 }
 
 /// The execution arguments `TrainedModel.predict` and `run`, and `qml.expval`,
-/// `qml.jacobian` and `qml.vjp`, share.
+/// `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`, share, as they come
+/// from Python: the integers not yet checked against their types' range
+/// ([`check`](Self::check) and [`into_config`](Self::into_config) do it).
 struct Execution<'a, 'py> {
-    shots: u32,
+    shots: UnsignedArg<u32>,
     infrastructure: &'a str,
-    n_qpus: u32,
-    nodes: u32,
-    cores_per_qpu: u32,
+    n_qpus: UnsignedArg<u32>,
+    nodes: UnsignedArg<u32>,
+    cores_per_qpu: UnsignedArg<u32>,
     walltime: Option<String>,
     options: Option<OptionsArg>,
     sim_method: &'a str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: Option<&'a str>,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     exact: bool,
 }
 
+/// What [`Execution::check`] has checked: the backend it resolved, and the
+/// integers, each within its type and past its own rule.
+struct CheckedExecution<'a> {
+    backend: &'a str,
+    shots: u32,
+    n_qpus: u32,
+    nodes: u32,
+    cores_per_qpu: u32,
+}
+
 impl<'a> Execution<'a, '_> {
-    /// The checks that need no data: `shots` and `n_qpus`, the CUNQA
-    /// allocation, then `exact` against the backend, which it resolves
-    /// (`backend=None` by infrastructure) and returns. Each a
-    /// `polypus.ConfigurationError`.
-    fn check(&self) -> PyResult<&'a str> {
-        validate_shots_and_qpus(self.shots, self.n_qpus)?;
-        validate_cunqa_allocation(
+    /// The checks that need no data: `shots` and `n_qpus`
+    /// ([`checked_shots_and_qpus`]), `nodes`, `cores_per_qpu` and the CUNQA
+    /// allocation ([`checked_allocation`]), then `exact` against the backend,
+    /// which it resolves (`backend=None` by infrastructure). Each a
+    /// `polypus.ConfigurationError`. The `seed` waits for
+    /// [`into_config`](Self::into_config).
+    fn check(&self) -> PyResult<CheckedExecution<'a>> {
+        let (shots, n_qpus) = checked_shots_and_qpus(&self.shots, &self.n_qpus)?;
+        let (nodes, cores_per_qpu) = checked_allocation(
             self.infrastructure,
-            self.nodes,
-            self.cores_per_qpu,
+            &self.nodes,
+            &self.cores_per_qpu,
             self.walltime.as_deref(),
         )?;
         let backend = resolve_backend(self.backend, self.infrastructure);
@@ -1658,33 +1662,45 @@ impl<'a> Execution<'a, '_> {
                  native simulator computes exact probabilities",
             ));
         }
-        Ok(backend)
+        Ok(CheckedExecution {
+            backend,
+            shots,
+            n_qpus,
+            nodes,
+            cores_per_qpu,
+        })
     }
 
-    /// The run's [`ExecutionConfig`] for `backend` (from [`check`](Self::check)),
-    /// with an `id` of `id_prefix` plus a UUID and the seed: `None` on `qmio`,
-    /// where an explicit one is a `polypus.ConfigurationError`, else the
-    /// explicit one or one drawn from OS entropy (C-7).
-    fn into_config(self, backend: &str, id_prefix: &str) -> PyResult<ExecutionConfig> {
+    /// The run's [`ExecutionConfig`] for what [`check`](Self::check) returned,
+    /// with an `id` of `id_prefix` plus a UUID and the seed: an explicit one
+    /// outside a `u64` is a `polypus.ConfigurationError`; then `None` on
+    /// `qmio`, where an explicit one is a `polypus.ConfigurationError`, else
+    /// the explicit one or one drawn from OS entropy (C-7).
+    fn into_config(
+        self,
+        checked: CheckedExecution<'_>,
+        id_prefix: &str,
+    ) -> PyResult<ExecutionConfig> {
+        let explicit_seed = checked_seed(self.seed.as_ref(), configuration_error)?;
         // As in `run_quantum_circuit` (C-7): `qmio` is hardware, so a seed there
         // would be silently ineffective.
         let seed = if self.infrastructure == "qmio" {
-            if self.seed.is_some() {
+            if explicit_seed.is_some() {
                 return Err(configuration_error(
                     "seed is not supported for the 'qmio' infrastructure (real quantum hardware)",
                 ));
             }
             None
         } else {
-            Some(seed_or_entropy(self.seed, random_seed)?)
+            Some(seed_or_entropy(explicit_seed, random_seed)?)
         };
         let backend_config = config_from_strings(
             self.infrastructure,
-            backend,
+            checked.backend,
             self.sim_method,
             self.noise_model.map(|nm| nm.unbind()),
-            self.nodes,
-            self.cores_per_qpu,
+            checked.nodes,
+            checked.cores_per_qpu,
             self.walltime.as_deref(),
             None,
             self.options.map(OptionsArg::into_inner),
@@ -1692,8 +1708,8 @@ impl<'a> Execution<'a, '_> {
         check_seed_for_backend(seed, &backend_config)?;
         Ok(ExecutionConfig {
             id: unique_id(id_prefix)?,
-            shots: self.shots,
-            n_qpus: self.n_qpus,
+            shots: checked.shots,
+            n_qpus: checked.n_qpus,
             infrastructure: self.infrastructure.to_string(),
             backend_config,
             opt_level: OptLevel::default(),
@@ -1811,8 +1827,11 @@ impl TrainedModel {
         read: RowRead,
     ) -> PyResult<RowsRun> {
         let py = x.py();
+        // Read Python's log levels before the GIL is released below (`python_log`).
+        super::python_log::refresh_levels(py);
         let start = Instant::now();
-        let backend = exec.check()?;
+        let checked = exec.check()?;
+        let backend = checked.backend;
         // The labels play no part in inference.
         let (rows, _) = native_dataset(x, None)?;
         let compiled = self
@@ -1827,9 +1846,13 @@ impl TrainedModel {
                     .map_err(qml_to_config_err)
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let (infrastructure, n_qpus, shots, exact) =
-            (exec.infrastructure, exec.n_qpus, exec.shots, exec.exact);
-        let config = exec.into_config(backend, &format!("qml_{n_qpus}_{infrastructure}"))?;
+        let (infrastructure, n_qpus, shots, exact) = (
+            exec.infrastructure,
+            checked.n_qpus,
+            checked.shots,
+            exec.exact,
+        );
+        let config = exec.into_config(checked, &format!("qml_{n_qpus}_{infrastructure}"))?;
         let (id, seed) = (config.id.clone(), config.seed);
         log::info!(
             "qml inference {id} starting: rows={}, infrastructure={infrastructure}, \
@@ -1926,25 +1949,31 @@ impl TrainedModel {
     /// `"threshold"` (±1) and for `"argmax"` (the class index), `float` for
     /// `"raw"` (the expectation itself). With `exact=True` the decisions come
     /// from exact probabilities instead of shots.
-    #[pyo3(signature = (
-        x, *, shots=1024, infrastructure="local", n_qpus=1, nodes=1, cores_per_qpu=2,
-        walltime=None, options=None, sim_method="automatic", noise_model=None, backend=None,
-        seed=None, exact=false,
-    ))]
+    #[pyo3(
+        signature = (
+            x, *, shots=UnsignedArg::of(1024), infrastructure="local", n_qpus=UnsignedArg::of(1),
+            nodes=UnsignedArg::of(1), cores_per_qpu=UnsignedArg::of(2), walltime=None,
+            options=None, sim_method="automatic", noise_model=None, backend=None, seed=None,
+            exact=false,
+        ),
+        text_signature = "($self, x, *, shots=1024, infrastructure=\"local\", n_qpus=1, nodes=1, \
+            cores_per_qpu=2, walltime=None, options=None, sim_method=\"automatic\", \
+            noise_model=None, backend=None, seed=None, exact=False)"
+    )]
     fn predict<'py>(
         &self,
         x: &Bound<'py, PyAny>,
-        shots: u32,
+        shots: UnsignedArg<u32>,
         infrastructure: &str,
-        n_qpus: u32,
-        nodes: u32,
-        cores_per_qpu: u32,
+        n_qpus: UnsignedArg<u32>,
+        nodes: UnsignedArg<u32>,
+        cores_per_qpu: UnsignedArg<u32>,
         walltime: Option<String>,
         options: Option<OptionsArg>,
         sim_method: &str,
         noise_model: Option<Bound<'py, PyAny>>,
         backend: Option<&str>,
-        seed: Option<u64>,
+        seed: Option<UnsignedArg<u64>>,
         exact: bool,
     ) -> PyResult<Bound<'py, PyList>> {
         let run = self.run_rows(
@@ -1997,25 +2026,31 @@ impl TrainedModel {
     /// The raw results for each row of `x`: a `RunResult` whose `counts` holds
     /// one dict per row (`merged_counts` is `None`: the rows are different
     /// circuits), or, with `exact=True`, an `ExactResult` of probabilities.
-    #[pyo3(signature = (
-        x, *, shots=1024, infrastructure="local", n_qpus=1, nodes=1, cores_per_qpu=2,
-        walltime=None, options=None, sim_method="automatic", noise_model=None, backend=None,
-        seed=None, exact=false,
-    ))]
+    #[pyo3(
+        signature = (
+            x, *, shots=UnsignedArg::of(1024), infrastructure="local", n_qpus=UnsignedArg::of(1),
+            nodes=UnsignedArg::of(1), cores_per_qpu=UnsignedArg::of(2), walltime=None,
+            options=None, sim_method="automatic", noise_model=None, backend=None, seed=None,
+            exact=false,
+        ),
+        text_signature = "($self, x, *, shots=1024, infrastructure=\"local\", n_qpus=1, nodes=1, \
+            cores_per_qpu=2, walltime=None, options=None, sim_method=\"automatic\", \
+            noise_model=None, backend=None, seed=None, exact=False)"
+    )]
     fn run<'py>(
         &self,
         x: &Bound<'py, PyAny>,
-        shots: u32,
+        shots: UnsignedArg<u32>,
         infrastructure: &str,
-        n_qpus: u32,
-        nodes: u32,
-        cores_per_qpu: u32,
+        n_qpus: UnsignedArg<u32>,
+        nodes: UnsignedArg<u32>,
+        cores_per_qpu: UnsignedArg<u32>,
         walltime: Option<String>,
         options: Option<OptionsArg>,
         sim_method: &str,
         noise_model: Option<Bound<'py, PyAny>>,
         backend: Option<&str>,
-        seed: Option<u64>,
+        seed: Option<UnsignedArg<u64>>,
         exact: bool,
     ) -> PyResult<Py<PyAny>> {
         let run = self.run_rows(
@@ -2092,13 +2127,16 @@ impl TrainedModel {
 /// The circuit `spec` runs for the one sample `x`, as `run_rows` builds it for
 /// a row: compiled for `x`'s feature count and with the template's free angles
 /// or, with `params` (already checked against the model), bound to them. `x`
-/// goes through the checks a row does, through the same `Dataset`.
+/// goes through the checks a row does, through the same `Dataset`. A complex
+/// value in `x` is the `TypeError` naming its position that a row raises, not
+/// the generic "one sample" one, which covers what is not a flat sequence of
+/// real numbers.
 fn sample_circuit(
     spec: &QuantumModel,
     x: &Bound<'_, PyAny>,
     params: Option<&[f64]>,
 ) -> PyResult<Circuit> {
-    let x: Vec<f64> = x.extract().map_err(|e: PyErr| {
+    let x = RealReader::new(x.py())?.values(x, "x", |e: PyErr| {
         if e.is_instance_of::<PyTypeError>(x.py()) {
             let err = PyTypeError::new_err("x must be one sample, a flat sequence of floats");
             err.set_cause(x.py(), Some(e));
@@ -3188,7 +3226,7 @@ fn primitive_inputs(
     Ok((compiled, rows, bound.params().to_vec()))
 }
 
-/// Run `primitive` on the backend `exec` names (`backend`, from
+/// Run `primitive` on the backend `exec` names (`checked`, from
 /// [`Execution::check`]), with the GIL released for the whole block loop.
 /// Draws the seed and the id (logged, not returned: pass a `seed` to replay).
 fn run_primitive<P: Primitive + Send>(
@@ -3196,12 +3234,19 @@ fn run_primitive<P: Primitive + Send>(
     entry: &str,
     primitive: &mut P,
     exec: Execution<'_, '_>,
-    backend: &str,
+    checked: CheckedExecution<'_>,
 ) -> PyResult<()> {
+    // Read Python's log levels before the GIL is released below (`python_log`).
+    super::python_log::refresh_levels(py);
     let start = Instant::now();
-    let (infrastructure, n_qpus, shots, exact) =
-        (exec.infrastructure, exec.n_qpus, exec.shots, exec.exact);
-    let config = exec.into_config(backend, &format!("qml_{entry}_{n_qpus}_{infrastructure}"))?;
+    let (infrastructure, backend, n_qpus, shots, exact) = (
+        exec.infrastructure,
+        checked.backend,
+        checked.n_qpus,
+        checked.shots,
+        exec.exact,
+    );
+    let config = exec.into_config(checked, &format!("qml_{entry}_{n_qpus}_{infrastructure}"))?;
     let (id, seed) = (config.id.clone(), config.seed);
     let circuits_per_sample = primitive.circuits_per_sample();
     log::info!(
@@ -3271,32 +3316,45 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 ///   `backend="polypus"`), otherwise each one estimated from `shots` shots;
 ///   `backend=None` by infrastructure; `seed` drawn when omitted, refused on
 ///   `qmio`, and below `2**63` on Aer and CUNQA. The seed is logged, not
-///   returned: pass one to replay.
+///   returned: pass one to replay. `shots`, `n_qpus`, `nodes` and
+///   `cores_per_qpu` are integers from `0` to `4294967295`, and `seed` one
+///   from `0` to `2**64 - 1`, on top of their own rules.
 /// - **Runs** one circuit per row, in blocks of rows over one backend for the
 ///   whole call, with the GIL released; Ctrl+C stops it between blocks.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`).
-#[pyfunction(name = "expval", signature = (
-    model, x, params, *, shots=1024, infrastructure="local", n_qpus=1, nodes=1,
-    cores_per_qpu=2, walltime=None, options=None, sim_method="automatic", noise_model=None,
-    backend=None, seed=None, exact=false,
-))]
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
+/// rows of real numbers (a complex value, Python's or NumPy's, whatever its
+/// imaginary part, names its position) and a `bool` or another non-integer as
+/// `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a `TypeError`.
+#[pyfunction(
+    name = "expval",
+    signature = (
+        model, x, params, *, shots=UnsignedArg::of(1024), infrastructure="local",
+        n_qpus=UnsignedArg::of(1), nodes=UnsignedArg::of(1),
+        cores_per_qpu=UnsignedArg::of(2), walltime=None, options=None,
+        sim_method="automatic", noise_model=None, backend=None, seed=None, exact=false,
+    ),
+    text_signature = "(model, x, params, *, shots=1024, \
+        infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, walltime=None, \
+        options=None, sim_method=\"automatic\", noise_model=None, backend=None, \
+        seed=None, exact=False)"
+)]
 pub fn expval<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     params: Vec<f64>,
-    shots: u32,
+    shots: UnsignedArg<u32>,
     infrastructure: &str,
-    n_qpus: u32,
-    nodes: u32,
-    cores_per_qpu: u32,
+    n_qpus: UnsignedArg<u32>,
+    nodes: UnsignedArg<u32>,
+    cores_per_qpu: UnsignedArg<u32>,
     walltime: Option<String>,
     options: Option<OptionsArg>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: Option<&str>,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     exact: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let py = x.py();
@@ -3315,7 +3373,7 @@ pub fn expval<'py>(
         exact,
     };
     let model = primitive_model(model, "expval")?;
-    let backend = exec.check()?;
+    let checked = exec.check()?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let templates = (0..rows.num_samples())
         .map(|i| compiled.template_for(rows.sample(i)))
@@ -3328,7 +3386,7 @@ pub fn expval<'py>(
         params,
         values: Vec::with_capacity(num_samples * num_observables),
     };
-    run_primitive(py, "expval", &mut primitive, exec, backend)?;
+    run_primitive(py, "expval", &mut primitive, exec, checked)?;
     let values = array2(num_samples, num_observables, primitive.values).map_err(shape_to_py_err)?;
     Ok(values.into_pyarray(py))
 }
@@ -3355,28 +3413,39 @@ pub fn expval<'py>(
 ///   circuit.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`).
-#[pyfunction(name = "jacobian", signature = (
-    model, x, params, *, wrt="params", shots=1024, infrastructure="local", n_qpus=1, nodes=1,
-    cores_per_qpu=2, walltime=None, options=None, sim_method="automatic", noise_model=None,
-    backend=None, seed=None, exact=false,
-))]
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
+/// rows of real numbers (a complex value, Python's or NumPy's, whatever its
+/// imaginary part, names its position) and a `bool` or another non-integer as
+/// `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a `TypeError`.
+#[pyfunction(
+    name = "jacobian",
+    signature = (
+        model, x, params, *, wrt="params", shots=UnsignedArg::of(1024), infrastructure="local",
+        n_qpus=UnsignedArg::of(1), nodes=UnsignedArg::of(1),
+        cores_per_qpu=UnsignedArg::of(2), walltime=None, options=None,
+        sim_method="automatic", noise_model=None, backend=None, seed=None, exact=false,
+    ),
+    text_signature = "(model, x, params, *, wrt=\"params\", shots=1024, \
+        infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, walltime=None, \
+        options=None, sim_method=\"automatic\", noise_model=None, backend=None, \
+        seed=None, exact=False)"
+)]
 pub fn jacobian<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     params: Vec<f64>,
     wrt: &str,
-    shots: u32,
+    shots: UnsignedArg<u32>,
     infrastructure: &str,
-    n_qpus: u32,
-    nodes: u32,
-    cores_per_qpu: u32,
+    n_qpus: UnsignedArg<u32>,
+    nodes: UnsignedArg<u32>,
+    cores_per_qpu: UnsignedArg<u32>,
     walltime: Option<String>,
     options: Option<OptionsArg>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: Option<&str>,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     exact: bool,
 ) -> PyResult<Py<PyAny>> {
     let py = x.py();
@@ -3396,7 +3465,7 @@ pub fn jacobian<'py>(
     };
     let model = primitive_model(model, "jacobian")?;
     let wrt = parse_wrt(wrt)?;
-    let backend = exec.check()?;
+    let checked = exec.check()?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let samples: Vec<&[f64]> = (0..rows.num_samples()).map(|i| rows.sample(i)).collect();
     let plan = compiled
@@ -3410,7 +3479,7 @@ pub fn jacobian<'py>(
         by_params: Vec::new(),
         by_inputs: Vec::new(),
     };
-    run_primitive(py, "jacobian", &mut primitive, exec, backend)?;
+    run_primitive(py, "jacobian", &mut primitive, exec, checked)?;
     let array = |columns: usize, values: Vec<f64>| {
         array3(n, k, columns, values)
             .map(|a| a.into_pyarray(py).into_any())
@@ -3458,13 +3527,15 @@ fn shape_repr(shape: &[usize]) -> String {
 /// - **Structure first**, through `numpy.asarray(cotangent)`: rows as lists or
 ///   tuples, or a NumPy array. Ragged rows (NumPy's `ValueError`) or a shape
 ///   other than `(rows, observables)` is a `polypus.ConfigurationError` naming
-///   the expected shape; a complex dtype too, rather than losing the
+///   the expected shape. A complex dtype is checked before the shape, and is
+///   the `TypeError` `x` raises for a complex value rather than losing the
 ///   imaginary part in the conversion. Any other exception of NumPy's (a
 ///   `MemoryError`, say) propagates as it is.
 /// - **Then the values**: a real or boolean dtype is converted to `float64`
-///   in one go; any other (strings, objects such as `None`) is read value by
-///   value as `x` is, so a value that is not a real number is the `TypeError`
-///   `x` raises for it. Non-finite values are taken as they are.
+///   in one go; any other (strings, objects such as `None` or a complex
+///   number) is read value by value as `x` is, through [`RealReader`], so a
+///   value that is not a real number is the `TypeError` `x` raises for it.
+///   Non-finite values are taken as they are.
 fn cotangent_values(
     cotangent: &Bound<'_, PyAny>,
     rows: usize,
@@ -3484,11 +3555,13 @@ fn cotangent_values(
             e
         }
     })?;
-    let kind: String = as_is.getattr("dtype")?.getattr("kind")?.extract()?;
+    let dtype = as_is.getattr("dtype")?;
+    let kind: String = dtype.getattr("kind")?.extract()?;
     if kind == "c" {
-        return Err(configuration_error(format!(
-            "cotangent must be a (rows, observables) = {expected} array of real values, got \
-             complex ones"
+        return Err(PyTypeError::new_err(format!(
+            "cotangent must hold real numbers, as x does, got a complex array ({}); the \
+             imaginary part is never dropped, even when it is zero",
+            dtype.str()?
         )));
     }
     let shape: Vec<usize> = as_is.getattr("shape")?.extract()?;
@@ -3505,21 +3578,19 @@ fn cotangent_values(
         return Ok(array.as_array().iter().copied().collect());
     }
     // Strings, objects, dates: value by value, with `x`'s `TypeError` for the
-    // first that is not a real number.
-    as_is
-        .call_method0("ravel")?
-        .call_method0("tolist")?
-        .extract::<Vec<f64>>()
-        .map_err(|e| {
-            if e.is_instance_of::<PyTypeError>(py) {
-                PyTypeError::new_err(format!(
-                    "cotangent must hold real numbers, as x does: {}",
-                    e.value(py)
-                ))
-            } else {
-                e
-            }
-        })
+    // first that is not a real number. `tolist` keeps an object array's own
+    // values, so a NumPy complex scalar reaches the reader as it is.
+    let values = RealReader::new(py)?.rows(&as_is.call_method0("tolist")?, "cotangent", |e| {
+        if e.is_instance_of::<PyTypeError>(py) {
+            PyTypeError::new_err(format!(
+                "cotangent must hold real numbers, as x does: {}",
+                e.value(py)
+            ))
+        } else {
+            e
+        }
+    })?;
+    Ok(values.into_iter().flatten().collect())
 }
 
 /// `polypus.qml.vjp(model, x, params, cotangent, *, wrt="params", …)`: the
@@ -3533,8 +3604,8 @@ fn cotangent_values(
 ///   encoder is [`jacobian`]'s `polypus.ConfigurationError`); **`"both"`** the
 ///   tuple `(by_params, by_inputs)`, each identical to its separate call. Any
 ///   other `wrt` is a `polypus.ConfigurationError`.
-/// - **`cotangent`** is rows of real values or a 2-D NumPy array (complex is
-///   refused), of shape exactly `(rows, observables)` (otherwise a
+/// - **`cotangent`** is rows of real values or a 2-D NumPy array (a complex
+///   value is `x`'s `TypeError`), of shape exactly `(rows, observables)` (otherwise a
 ///   `polypus.ConfigurationError`), its values read as `x`'s are (a string or
 ///   `None` is the same `TypeError`) and taken as they are: a `NaN` or an
 ///   infinity propagates to the product as it does through the contraction of
@@ -3552,30 +3623,40 @@ fn cotangent_values(
 ///   [`jacobian`]'s, with its rules.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except a cotangent value
-/// that is not a real number: the `TypeError` `x` raises for one.
-#[pyfunction(name = "vjp", signature = (
-    model, x, params, cotangent, *, wrt="params", shots=1024, infrastructure="local", n_qpus=1,
-    nodes=1, cores_per_qpu=2, walltime=None, options=None, sim_method="automatic",
-    noise_model=None, backend=None, seed=None, exact=false,
-))]
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
+/// rows of real numbers ([`expval`]'s `TypeError`), a cotangent value that is
+/// not a real number (the `TypeError` `x` raises for one), and a `bool` or
+/// another non-integer as an execution integer: a `TypeError`.
+#[pyfunction(
+    name = "vjp",
+    signature = (
+        model, x, params, cotangent, *, wrt="params", shots=UnsignedArg::of(1024),
+        infrastructure="local", n_qpus=UnsignedArg::of(1), nodes=UnsignedArg::of(1),
+        cores_per_qpu=UnsignedArg::of(2), walltime=None, options=None,
+        sim_method="automatic", noise_model=None, backend=None, seed=None, exact=false,
+    ),
+    text_signature = "(model, x, params, cotangent, *, wrt=\"params\", shots=1024, \
+        infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, walltime=None, \
+        options=None, sim_method=\"automatic\", noise_model=None, backend=None, \
+        seed=None, exact=False)"
+)]
 pub fn vjp<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     params: Vec<f64>,
     cotangent: &Bound<'py, PyAny>,
     wrt: &str,
-    shots: u32,
+    shots: UnsignedArg<u32>,
     infrastructure: &str,
-    n_qpus: u32,
-    nodes: u32,
-    cores_per_qpu: u32,
+    n_qpus: UnsignedArg<u32>,
+    nodes: UnsignedArg<u32>,
+    cores_per_qpu: UnsignedArg<u32>,
     walltime: Option<String>,
     options: Option<OptionsArg>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: Option<&str>,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     exact: bool,
 ) -> PyResult<Py<PyAny>> {
     let py = x.py();
@@ -3595,7 +3676,7 @@ pub fn vjp<'py>(
     };
     let model = primitive_model(model, "vjp")?;
     let wrt = parse_wrt(wrt)?;
-    let backend = exec.check()?;
+    let checked = exec.check()?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let cotangent = cotangent_values(cotangent, rows.num_samples(), compiled.num_observables())?;
     let samples: Vec<&[f64]> = (0..rows.num_samples()).map(|i| rows.sample(i)).collect();
@@ -3604,7 +3685,7 @@ pub fn vjp<'py>(
         .map_err(qml_to_config_err)?;
     let (n, num_features) = (plan.num_samples(), plan.num_features());
     let mut primitive = VjpRun::new(plan, params, cotangent);
-    run_primitive(py, "vjp", &mut primitive, exec, backend)?;
+    run_primitive(py, "vjp", &mut primitive, exec, checked)?;
     let VjpRun {
         by_params,
         by_inputs,
@@ -3646,14 +3727,15 @@ fn kernel_encoder<'py>(encoder: &Bound<'py, PyAny>) -> PyResult<Bound<'py, Encod
 }
 
 /// The rows of `x` (rows or a `Dataset`, whose labels are not used) for
-/// `qml.kernel_matrix`, checked as `qml.expval` checks its rows (empty,
-/// zero-width, ragged, non-finite), each a `polypus.ConfigurationError`
-/// naming `name`.
+/// `qml.kernel_matrix`, checked as `qml.expval` checks its rows: a complex
+/// value is a `TypeError` naming `name` and its position (see
+/// [`RealReader`]); then empty, zero-width, ragged or non-finite rows, each a
+/// `polypus.ConfigurationError` naming `name`.
 fn kernel_rows(x: &Bound<'_, PyAny>, name: &str) -> PyResult<polypus_qml::Dataset> {
     if let Ok(dataset) = x.cast::<PyDataset>() {
         return Ok(dataset.try_borrow()?.inner.clone());
     }
-    let rows: Vec<Vec<f64>> = x.extract()?;
+    let rows = RealReader::new(x.py())?.rows(x, name, |e| e)?;
     polypus_qml::Dataset::from_rows(&rows, &vec![0.0; rows.len()])
         .map_err(|e| configuration_error(format!("{name}: {e}")))
 }
@@ -3693,27 +3775,38 @@ fn kernel_states(
 ///   not be positive semi-definite.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`).
-#[pyfunction(name = "kernel_matrix", signature = (
-    encoder, x1, x2=None, *, shots=1024, infrastructure="local", n_qpus=1, nodes=1,
-    cores_per_qpu=2, walltime=None, options=None, sim_method="automatic", noise_model=None,
-    backend=None, seed=None, exact=false,
-))]
+/// `polypus.ConfigurationError` (a `ValueError`), except an `x1` or `x2` that
+/// is not rows of real numbers (a complex value, Python's or NumPy's, whatever
+/// its imaginary part, names its position) and a `bool` or another non-integer
+/// as `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a `TypeError`.
+#[pyfunction(
+    name = "kernel_matrix",
+    signature = (
+        encoder, x1, x2=None, *, shots=UnsignedArg::of(1024), infrastructure="local",
+        n_qpus=UnsignedArg::of(1), nodes=UnsignedArg::of(1),
+        cores_per_qpu=UnsignedArg::of(2), walltime=None, options=None,
+        sim_method="automatic", noise_model=None, backend=None, seed=None, exact=false,
+    ),
+    text_signature = "(encoder, x1, x2=None, *, shots=1024, \
+        infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, walltime=None, \
+        options=None, sim_method=\"automatic\", noise_model=None, backend=None, \
+        seed=None, exact=False)"
+)]
 pub fn kernel_matrix<'py>(
     encoder: &Bound<'py, PyAny>,
     x1: &Bound<'py, PyAny>,
     x2: Option<&Bound<'py, PyAny>>,
-    shots: u32,
+    shots: UnsignedArg<u32>,
     infrastructure: &str,
-    n_qpus: u32,
-    nodes: u32,
-    cores_per_qpu: u32,
+    n_qpus: UnsignedArg<u32>,
+    nodes: UnsignedArg<u32>,
+    cores_per_qpu: UnsignedArg<u32>,
     walltime: Option<String>,
     options: Option<OptionsArg>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: Option<&str>,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     exact: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let py = x1.py();
@@ -3732,7 +3825,7 @@ pub fn kernel_matrix<'py>(
         exact,
     };
     let encoder = kernel_encoder(encoder)?;
-    let backend = exec.check()?;
+    let checked = exec.check()?;
     let (feature_map, rows) = {
         // A copy: the encoder can be built on afterwards without changing it.
         let stack = encoder.try_borrow()?.stack.clone();
@@ -3765,7 +3858,7 @@ pub fn kernel_matrix<'py>(
     let kernel = FidelityKernel::from_states(rows, columns).map_err(qml_to_config_err)?;
     let (num_rows, num_columns) = (kernel.num_rows(), kernel.num_columns());
     let mut primitive = KernelRun::new(kernel);
-    run_primitive(py, "kernel_matrix", &mut primitive, exec, backend)?;
+    run_primitive(py, "kernel_matrix", &mut primitive, exec, checked)?;
     let matrix = primitive.into_matrix().map_err(qml_to_py_err)?;
     let matrix = array2(num_rows, num_columns, matrix).map_err(shape_to_py_err)?;
     Ok(matrix.into_pyarray(py))
@@ -3816,6 +3909,7 @@ pub(crate) fn register(qml: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bindings::extract::index_only;
     use polypus_qml::SizeLimit;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4174,13 +4268,6 @@ mod tests {
                 );
             }
         });
-    }
-
-    /// A Python expression for an object whose only integer protocol is
-    /// `__index__`, returning `value`: no `__lt__`, and a `str` that is not
-    /// the integer.
-    fn index_only(value: &str) -> String {
-        format!("type('IndexOnly', (), {{'__index__': lambda self: {value}}})()")
     }
 
     #[test]

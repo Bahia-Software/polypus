@@ -6,6 +6,8 @@ use pyo3::PyResult;
 
 pub mod adam;
 mod backend_config;
+#[cfg(test)]
+mod backend_lifecycle_tests;
 pub mod calibration;
 mod call_trace;
 pub mod callback;
@@ -25,6 +27,7 @@ mod optimizer;
 mod options;
 mod prepare;
 pub mod pso;
+mod python_log;
 pub mod qml;
 mod qml_entry;
 pub mod qng;
@@ -46,7 +49,7 @@ use cmaes::CMAES;
 use compatibility::backend_compatibility;
 use de::DE;
 use external::External;
-use logging::init_logger;
+use logging::{init_logger, log_to_python};
 use observable::{CachedCost, Ising, Qubo, SampleCost};
 use pso::PSO;
 use qml_entry::{qml_predict, qml_train};
@@ -111,6 +114,7 @@ pub fn polypus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_quantum_circuit, m)?)?;
     m.add_function(wrap_pyfunction!(statevector, m)?)?;
     m.add_function(wrap_pyfunction!(init_logger, m)?)?;
+    m.add_function(wrap_pyfunction!(log_to_python, m)?)?;
     m.add_function(wrap_pyfunction!(calibrate_parallel_threshold, m)?)?;
     m.add_function(wrap_pyfunction!(backend_cleanup_failures, m)?)?;
     m.add_function(wrap_pyfunction!(backend_compatibility, m)?)?;

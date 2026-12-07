@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pyo3::types::PyString;
 
+use super::extract::UnsignedArg;
 use super::test_support::{
     de, fake_qml_circuits, qml_train_on, qml_train_with, register_sentinel_backend, train_on,
     train_with,
@@ -116,15 +117,15 @@ fn run_case(
 ) -> PyResult<Py<PyAny>> {
     run_quantum_circuit(
         qc,
-        shots,
+        UnsignedArg::of(shots),
         Some(infrastructure.to_string()),
-        1,
+        UnsignedArg::of(1),
         None,
         None,
         "automatic",
         None,
         backend,
-        seed,
+        seed.map(UnsignedArg::of),
         None,
         None,
         None,
@@ -148,18 +149,18 @@ fn train_case<'py>(
     train(
         qc,
         method,
-        shots,
-        1,
-        1,
+        UnsignedArg::of(shots),
+        UnsignedArg::of(1),
+        UnsignedArg::of(1),
         cost,
         Some(infrastructure.to_string()),
-        Some(1),
-        Some(1),
+        Some(UnsignedArg::of(1)),
+        Some(UnsignedArg::of(1)),
         Some("edge".to_string()),
         "automatic",
         None,
         backend,
-        Some(3),
+        Some(UnsignedArg::of(3)),
         None,
         None,
         None,
@@ -189,18 +190,18 @@ fn qml_train_case<'py>(
         ansatz,
         rows,
         method,
-        shots,
-        1,
-        dimensions,
+        UnsignedArg::of(shots),
+        UnsignedArg::of(1),
+        UnsignedArg::of(dimensions),
         cost,
         Some(infrastructure.to_string()),
-        Some(1),
-        Some(1),
+        Some(UnsignedArg::of(1)),
+        Some(UnsignedArg::of(1)),
         Some("edge".to_string()),
         "automatic",
         None,
         backend,
-        Some(3),
+        Some(UnsignedArg::of(3)),
         None,
         None,
         None,
@@ -226,15 +227,15 @@ fn qml_predict_case(
         ansatz,
         rows,
         params,
-        shots,
+        UnsignedArg::of(shots),
         Some(infrastructure.to_string()),
-        1,
+        UnsignedArg::of(1),
         None,
         None,
         "automatic",
         None,
         backend,
-        Some(3),
+        Some(UnsignedArg::of(3)),
         None,
         None,
     )
@@ -308,7 +309,7 @@ fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
 }
 
 /// `run_quantum_circuit` checks, in this order: `shots`/`n_qpus`, that the
-/// circuit is bound, the native backend, QMIO, and last the QMIO seed.
+/// circuit is bound, QMIO, the native backend, and last the QMIO seed.
 #[test]
 fn run_quantum_circuit_checks_in_a_fixed_order() {
     Python::initialize();
@@ -327,12 +328,12 @@ fn run_quantum_circuit_checks_in_a_fixed_order() {
             "circuit has unbound parameters and cannot be executed directly: t. Bind values \
              first via QuantumCircuit.assign_parameters or use polypus.train",
         );
-        // `backend` names the native device whatever the infrastructure, and
-        // the native check comes first.
+        // On QMIO `backend` is a program format, not a device, and the QMIO
+        // rule comes before the native one (#617).
         assert_rejected(
             py,
             run_case(qiskit_circuit(py), 8, "qmio", "polypus", Some(1)),
-            RUN_NATIVE,
+            RUN_QMIO,
         );
         assert_rejected(
             py,
@@ -396,7 +397,7 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
 }
 
 /// `train` checks, in this order: `shots`/`n_qpus`, the optimizer, the
-/// `callback`, the native backend and QMIO.
+/// `callback`, QMIO and the native backend.
 #[test]
 fn train_checks_in_a_fixed_order() {
     Python::initialize();
@@ -457,7 +458,7 @@ fn train_checks_in_a_fixed_order() {
                 "polypus",
                 None,
             ),
-            TRAIN_NATIVE,
+            TRAIN_QMIO,
         );
     });
 }
@@ -525,7 +526,7 @@ fn qml_entry_points_check_in_a_fixed_order() {
         assert_rejected(
             py,
             qml_train_case(py, de(py, 3), 16, 2, "qmio", "polypus"),
-            QML_TRAIN_NATIVE,
+            QML_QMIO,
         );
 
         assert_rejected(
@@ -542,7 +543,7 @@ fn qml_entry_points_check_in_a_fixed_order() {
         assert_rejected(
             py,
             qml_predict_case(py, vec![0.5, 0.5], 16, "qmio", "polypus"),
-            QML_PREDICT_NATIVE,
+            QML_QMIO,
         );
     });
 }
@@ -562,13 +563,12 @@ fn a_callback_is_checked_after_final_shots_and_before_the_backend() {
         let cost = py.eval(c"lambda bits: 0.0", None, None).unwrap();
         let not_callable = py.eval(c"'checkpoint.json'", None, None).unwrap();
         let callable = py.eval(c"lambda progress: None", None, None).unwrap();
-        let zero = 0_i32.into_pyobject(py).unwrap().into_any();
         type Run = for<'py> fn(
             Python<'py>,
             &str,
             Bound<'py, PyAny>,
             Bound<'py, PyAny>,
-            Option<Bound<'py, PyAny>>,
+            Option<UnsignedArg<u32>>,
             Option<Bound<'py, PyAny>>,
         ) -> PyResult<Py<PyAny>>;
         let entry_points: [(&str, &str, &AtomicUsize, Run); 2] = [
@@ -606,7 +606,7 @@ fn a_callback_is_checked_after_final_shots_and_before_the_backend() {
                 infrastructure,
                 de(py, 4),
                 cost.clone(),
-                Some(zero.clone()),
+                Some(UnsignedArg::of(0)),
                 Some(not_callable.clone()),
             )
             .expect_err("final_shots=0 is rejected");
@@ -711,13 +711,13 @@ fn qml_rejects_qmio_before_reading_the_model() {
             none(),
             none(),
             de(py, 4),
-            16,
-            1,
-            1,
+            UnsignedArg::of(16),
+            UnsignedArg::of(1),
+            UnsignedArg::of(1),
             cost,
             Some("qmio".to_string()),
-            Some(1),
-            Some(1),
+            Some(UnsignedArg::of(1)),
+            Some(UnsignedArg::of(1)),
             Some("edge".to_string()),
             "automatic",
             None,
@@ -737,11 +737,11 @@ fn qml_rejects_qmio_before_reading_the_model() {
             none(),
             none(),
             vec![0.0],
-            16,
+            UnsignedArg::of(16),
             Some("qmio".to_string()),
-            1,
-            Some(1),
-            Some(1),
+            UnsignedArg::of(1),
+            Some(UnsignedArg::of(1)),
+            Some(UnsignedArg::of(1)),
             "automatic",
             None,
             "aer",

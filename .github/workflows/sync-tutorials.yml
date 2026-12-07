@@ -5,6 +5,10 @@
 # gives at that version. Acts as a quality gate: every notebook must execute
 # cleanly against the just-released version before anything is pushed to the
 # mirror — a failure here leaves the mirror on its last known-good state.
+#
+# Publishing the GitHub Release also pushes its tag, which starts release.yml,
+# so this workflow starts before that version is on PyPI: it waits for it
+# first (v0.8.0 failed here, the install ran six minutes before the upload).
 name: Sync tutorials to polypus-tutorials
 
 on:
@@ -18,7 +22,8 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The PyPI wait's own timeout plus the 30 minutes the rest of the job had.
+    timeout-minutes: 195
     steps:
       - name: Checkout polypus (source of truth for tutorials/)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,6 +78,28 @@ jobs:
           matplotlib
           numpy
           EOF
+
+      # release.yml uploads the version only after its gate, builds and smoke
+      # tests, so poll for the wheel this runner will install. The budget is
+      # release.yml's longest path to publish-pypi (its jobs' timeout-minutes)
+      # plus 20 minutes of index/CDN propagation, as _verify-pypi.yml allows;
+      # tests/docs/test_sync_tutorials.py fails if release.yml outgrows it.
+      - name: Wait until PyPI serves the released version
+        timeout-minutes: 165
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PYPI_WAIT_MINUTES: "160"
+        run: |
+          deadline=$(( $(date +%s) + PYPI_WAIT_MINUTES * 60 ))
+          until pip download --no-deps --only-binary=:all: --no-cache-dir \
+              -d "$RUNNER_TEMP/pypi-probe" "polypus-quantum==${VERSION}"; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::polypus-quantum ${VERSION} is not on PyPI after ${PYPI_WAIT_MINUTES} minutes; check the release.yml run for this tag, then re-run this workflow"
+              exit 1
+            fi
+            echo "polypus-quantum ${VERSION} is not on PyPI yet; waiting for release.yml to publish it..."
+            sleep 60
+          done
 
       # The mirror's requirements.txt stays loose for learners; CI executes the
       # notebooks against exact versions of the notebook tooling.

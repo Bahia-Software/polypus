@@ -22,7 +22,7 @@ with PyO3 Python bindings. The Cargo workspace has fourteen crates (the `fuzz/` 
 |---|---|---|
 | `polypus-circuit` | Circuit IR + OpenQASM 2.0 and OpenQASM 3 import/export + QIR export | No |
 | `polypus-sim` | Statevector simulator (GIL-free; optional rayon via the `parallel` feature) | No |
-| `polypus-physics` | Physics: classical Monte Carlo transport + quantum Hamiltonians as multi-qubit Pauli sums (fermion-to-qubit mappings, tapering, exact diagonalization, also within one electron sector) + molecular integrals, H₂ and the FCIDUMP reader (`chemistry`); pure Rust | No |
+| `polypus-physics` | Physics: classical Monte Carlo transport + quantum Hamiltonians as multi-qubit Pauli sums (fermion-to-qubit mappings, Z-type Z₂-symmetry tapering, exact diagonalization, also within one electron sector) + molecular integrals, H₂ and the FCIDUMP reader (`chemistry`); pure Rust | No |
 | `polypus-optimizers` | Variational optimizers (DE, PSO, QNG, CMA-ES, Adam, SPSA, Rotosolve) behind evaluation and gradient oracles, and `AlgorithmExternal`, the bridge that runs an `AskTell` optimizer (Optuna, Nevergrad, pycma through the Python bindings) | No |
 | `polypus-observable` | Cost observables reducing measurement counts to a cost: Qubo / Ising, and Pauli sums (qubit-wise-commuting grouping with basis rotations, and a parity reducer); pure math | No |
 | `polypus-qml` | Quantum machine learning: datasets, layered variational models (encoders, ansatz, convolution, pooling), Pauli readout and losses; produces `polypus-circuit` circuits and turns counts into fitness, never executes them | No |
@@ -108,17 +108,31 @@ boundary stays out-of-process and explicit; see
   themselves need to acquire it: release it first with
   `Python::attach(|py| py.detach(...))`. Ignoring this deadlocks: the waiting
   thread holds the GIL that every worker is blocked trying to acquire. This is
-  why the entry points (`train`, `qml.train`, `run_quantum_circuit`) run
-  `Scheduler::run_cancellable` inside `py.detach`: the Python-backed pieces
-  below it (the Aer and CUNQA backends, Python cost callbacks, a
-  `polypus.External` optimizer's `ask()` and `tell()`, the training
-  `callback` of `train`, `qml.train` and `Model.fit`) attach on their own,
-  on whichever thread evaluates them. Each of those attaches is a *fresh*
-  one (`detach` resets the thread's attachment), so each goes through
-  `attach_or` and turns an unreachable interpreter into the typed
+  why every entry point (`run_quantum_circuit`, `train`, `qml.train`,
+  `qml.predict`, `Model.fit`, `TrainedModel.predict` and `run`, and the QML
+  primitives `qml.expval`, `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`)
+  keeps the whole life of the backend its `infrastructure` selects inside one
+  `py.detach`: the backend is created, run (`Scheduler::run_cancellable`, or
+  the primitives' block runner), closed and dropped there, its error paths
+  included. Only the conversion of the result to Python, the closing of the
+  call trace and the end-of-run records stay outside, with the GIL. Two kinds
+  of wait sit in that life. A backend's construction, `close` or `Drop` may
+  wait for a thread of its own that attaches, or that logs while
+  `polypus.log_to_python()` is installed, since that sink attaches (§9); a
+  backend registered with `register_backend` may do any of these, so creating,
+  closing or dropping it with the GIL held can deadlock (#657). And the
+  Python-backed pieces below `run_cancellable` (the Aer and CUNQA backends,
+  Python cost callbacks, a `polypus.External` optimizer's `ask()` and
+  `tell()`, the training `callback` of `train`, `qml.train` and `Model.fit`)
+  attach on their own, on whichever thread evaluates them. Each of those
+  attaches is a *fresh* one (`detach` resets the thread's attachment), so each
+  goes through `attach_or` and turns an unreachable interpreter into the typed
   `InterpreterUnavailable` error, never a panic or a hang (§9). The one attach
-  that cannot fail this way, `BackendConfig::clone` with a noise model, is never
-  called while detached.
+  that cannot fail this way, `BackendConfig::clone` with a noise model, is
+  never called while detached. With `exact=True`, `TrainedModel.predict` and
+  `run` build and drop their in-process native simulator with the GIL held,
+  and `Model.fit` builds its own with the GIL held: it starts no thread and
+  has nothing to close.
 - **Releasing the GIL does not by itself process signals.** `detach`
   lets other Python threads run, but a pending SIGINT (Ctrl+C) is turned into a
   `KeyboardInterrupt` only when the **main thread** runs Python bytecode or when
@@ -701,6 +715,33 @@ use exhaustive `match`.
 Never block the executor: wrap blocking operations in `spawn_blocking`. Don't
 hold a lock (`Mutex`/`RwLock`) across an `.await`. GIL rules: §3.
 
+**A log record may block, so none is emitted while holding a lock.** A `log`
+sink is not guaranteed to return quickly: `polypus.log_to_python()` installs one
+that attaches to the interpreter, so emitting a record waits for the GIL. If the
+emitting thread holds a lock (`Mutex`, `RwLock`, a file lock) or is inside a
+one-time initialiser (`OnceLock::get_or_init`, `Once::call_once`,
+`get_or_try_init`), and a thread holding the GIL waits for that same lock or
+initialiser, the two deadlock. The same holds for a thread that holds the GIL
+while it waits (a `join`, a channel `recv`, a `block_on`) for another thread
+that logs. So the rule, in every crate: format the record's data under the
+guard if needed, release the guard, then log, as `OracleErrorSlot::record_as`
+does. Out of a one-time initialiser, return what the record needs and let the
+thread that ran it log after `get_or_init` returns (`polypus_sim`'s
+`resolution`, `mem_budget`'s `detected_memory_limit`). The only accepted
+exception is a lock or initialiser that no thread can wait for while holding
+the GIL, and the site must say why; today there are two, both in the gate
+calibration: `AUTOCALIBRATION` in `bindings/calibration.rs` (its `call_once`
+runs inside `py.detach`) and the calibration cache's file lock (only
+`calibrate_and_cache` takes it, which the bindings call detached, and the wait
+gives up after `LOCK_TIMEOUT`). Releasing the guard first is also what keeps a
+slow sink from stalling every other thread that needs the lock. A backend's
+construction, `close` and `Drop` are such waits too, whenever its own threads
+log or attach, which is why the entry points create, run, close and drop every
+backend while detached (§3). CI runs the Python suite once more with the
+bridge installed at `DEBUG` (the `logging bridge` leg of `python-tests`), so a
+record emitted under such a lock, on a path the suite covers, hangs that leg
+until its timeout fails it.
+
 **Performance.** Don't optimize prematurely; justify any
 performance/readability trade-off. Any claimed performance improvement is
 backed by the scripts in `benchmarks/` (`run_benchmarks.py`,
@@ -729,7 +770,8 @@ the §2 `pyo3` bans.
 
 - [ ] Does the affected crate respect its PyO3/Python boundary? (§2)
 - [ ] If it touches `polypus`: is the GIL released before waiting on workers?
-      Is binding/computation still GIL-free? (§3)
+      Does every entry point create, run, close and drop its backend inside
+      `py.detach`? Is binding/computation still GIL-free? (§3)
 - [ ] If it touches the simulator: statevector normalized, gates unitary, and
       parallel == sequential with tests? (§4)
 - [ ] Deterministic given a seed? (§4)

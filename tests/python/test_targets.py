@@ -10,9 +10,11 @@ rejected one against the error the entry points raise.
 """
 
 import inspect
+import re
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytest.importorskip("qiskit_aer")
@@ -499,6 +501,106 @@ class TestConstruction:
             polypus.Native().fusion = True
 
 
+# `Cunqa(...)` and `_target_of("cunqa", ...)`: both check `nodes` and
+# `cores_per_qpu` as the entry points do on CUNQA (C-11, Execution integers).
+CUNQA_BUILDERS = {
+    "Cunqa": polypus.Cunqa,
+    "_target_of": lambda **kwargs: polypus._target_of("cunqa", **kwargs),
+}
+
+
+@pytest.mark.parametrize("builder", list(CUNQA_BUILDERS))
+class TestCunqaIntegers:
+    """`nodes` and `cores_per_qpu` out of range are a `ConfigurationError`
+    naming them, never PyO3's `OverflowError`, and a `bool` is a
+    `TypeError` (#672)."""
+
+    @pytest.mark.parametrize("argument", ["nodes", "cores_per_qpu"])
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [
+            (-1, "must be >= 1 for the 'cunqa' infrastructure, got -1"),
+            (0, "must be >= 1 for the 'cunqa' infrastructure, got 0"),
+            (2**32, "must be at most 4294967295, got 4294967296"),
+        ],
+    )
+    def test_out_of_range_is_a_configuration_error(
+        self, builder, argument, value, message
+    ):
+        with pytest.raises(
+            polypus.ConfigurationError, match=f"^{argument} {re.escape(message)}$"
+        ):
+            CUNQA_BUILDERS[builder](**{argument: value})
+
+    @pytest.mark.parametrize("argument", ["nodes", "cores_per_qpu"])
+    @pytest.mark.parametrize(
+        "value",
+        [True, False, np.True_, np.False_],
+        ids=["True", "False", "np.True_", "np.False_"],
+    )
+    def test_a_bool_is_a_type_error(self, builder, argument, value):
+        with pytest.raises(
+            TypeError, match=re.escape(f"expected an integer, got a bool ({value})")
+        ):
+            CUNQA_BUILDERS[builder](**{argument: value})
+
+    @pytest.mark.parametrize("argument", ["nodes", "cores_per_qpu"])
+    @pytest.mark.parametrize("value", [2.0, "2", None])
+    def test_another_type_is_a_type_error(self, builder, argument, value):
+        # Guards: these were already a `TypeError` before #672.
+        with pytest.raises(TypeError):
+            CUNQA_BUILDERS[builder](**{argument: value})
+
+    def test_nodes_then_cores_then_walltime(self, builder):
+        build = CUNQA_BUILDERS[builder]
+        with pytest.raises(polypus.ConfigurationError, match="^nodes must be"):
+            build(nodes=-1, cores_per_qpu=-1, walltime="soon")
+        # The minimum of `nodes` before the range of `cores_per_qpu`.
+        with pytest.raises(polypus.ConfigurationError, match="^nodes must be >= 1"):
+            build(nodes=0, cores_per_qpu=2**32)
+        with pytest.raises(polypus.ConfigurationError, match="^cores_per_qpu must be"):
+            build(cores_per_qpu=2**32, walltime="soon")
+        # The largest values pass their ranges: `walltime` is next.
+        with pytest.raises(polypus.ConfigurationError, match="walltime"):
+            build(nodes=2**32 - 1, cores_per_qpu=2**32 - 1, walltime="soon")
+
+    def test_numpy_integers_are_the_integers_they_hold(self, builder):
+        target = CUNQA_BUILDERS[builder](nodes=np.int64(3), cores_per_qpu=np.uint32(4))
+        assert (target.nodes, target.cores_per_qpu) == (3, 4)
+        with pytest.raises(
+            polypus.ConfigurationError,
+            match=r"^nodes must be >= 1 for the 'cunqa' infrastructure, got -1$",
+        ):
+            CUNQA_BUILDERS[builder](nodes=np.int64(-1))
+
+
+class TestTargetOfOffCunqa:
+    def test_zero_is_taken_and_out_of_range_refused_with_the_types_bound(self):
+        # `0` is refused on CUNQA only; a value its type cannot hold, anywhere.
+        assert polypus._target_of("local", nodes=0, cores_per_qpu=0) == polypus.Aer()
+        with pytest.raises(
+            polypus.ConfigurationError,
+            match=r"^nodes must be an integer >= 0, got -1$",
+        ):
+            polypus._target_of("local", nodes=-1)
+        with pytest.raises(TypeError, match="got a bool"):
+            polypus._target_of("local", cores_per_qpu=True)
+
+
+@pytest.mark.parametrize(
+    ("function", "defaults"),
+    [
+        (polypus.Cunqa, {"nodes": 1, "cores_per_qpu": 2}),
+        (polypus._target_of, {"nodes": 1, "cores_per_qpu": 2}),
+    ],
+    ids=["Cunqa", "_target_of"],
+)
+def test_the_signature_still_shows_the_defaults(function, defaults):
+    parameters = inspect.signature(function).parameters
+    assert {name: parameters[name].default for name in defaults} == defaults
+    assert all(p.default is not Ellipsis for p in parameters.values())
+
+
 class TestRunQuantumCircuit:
     @pytest.mark.parametrize(
         ("target", "strings"),
@@ -563,8 +665,9 @@ class TestRunQuantumCircuit:
         with pytest.raises(polypus.BackendError, match="'command' option is empty"):
             _run(target=polypus.Registered("subprocess"), options={"command": []})
 
-    def test_a_native_backend_name_rejects_qiskit_on_any_infrastructure(self):
-        """As before targets: the native check reads `backend` alone."""
+    def test_a_native_backend_name_rejects_qiskit_on_cunqa(self):
+        """Outside QMIO a native backend name still gets the native reason:
+        the native check reads `backend` alone (#617)."""
         qc = QuantumCircuit(1)
         qc.measure_all()
         with pytest.raises(

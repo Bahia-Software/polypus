@@ -756,6 +756,21 @@ class TestQmio:
             _run(qc, "qmio")
         assert str(info.value) == report["qmio"][1]
 
+    def test_a_native_backend_name_gets_the_qmio_reason(self):
+        """On QMIO `backend` is a program format, so naming the native
+        simulator there still gets QMIO's reason, not the native one (#617)."""
+        import polypus
+        from qiskit import QuantumCircuit
+
+        qc = QuantumCircuit(1)
+        qc.measure_all()
+        report = _report(qc)
+        with pytest.raises(polypus.ConfigurationError) as info:
+            polypus.run_quantum_circuit(
+                qc, shots=32, infrastructure="qmio", backend="polypus"
+            )
+        assert str(info.value) == report["qmio"][1]
+
     @pytest.mark.parametrize("case", sorted(AER_ONLY))
     def test_a_dynamic_program_is_rejected(self, case):
         circuit, fragment = AER_ONLY[case]
