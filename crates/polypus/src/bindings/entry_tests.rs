@@ -308,7 +308,7 @@ fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
 }
 
 /// `run_quantum_circuit` checks, in this order: `shots`/`n_qpus`, that the
-/// circuit is bound, the native backend, QMIO, and last the QMIO seed.
+/// circuit is bound, QMIO, the native backend, and last the QMIO seed.
 #[test]
 fn run_quantum_circuit_checks_in_a_fixed_order() {
     Python::initialize();
@@ -327,12 +327,12 @@ fn run_quantum_circuit_checks_in_a_fixed_order() {
             "circuit has unbound parameters and cannot be executed directly: t. Bind values \
              first via QuantumCircuit.assign_parameters or use polypus.train",
         );
-        // `backend` names the native device whatever the infrastructure, and
-        // the native check comes first.
+        // On QMIO `backend` is a program format, not a device, and the QMIO
+        // rule comes before the native one (#617).
         assert_rejected(
             py,
             run_case(qiskit_circuit(py), 8, "qmio", "polypus", Some(1)),
-            RUN_NATIVE,
+            RUN_QMIO,
         );
         assert_rejected(
             py,
@@ -396,7 +396,7 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
 }
 
 /// `train` checks, in this order: `shots`/`n_qpus`, the optimizer, the
-/// `callback`, the native backend and QMIO.
+/// `callback`, QMIO and the native backend.
 #[test]
 fn train_checks_in_a_fixed_order() {
     Python::initialize();
@@ -457,7 +457,7 @@ fn train_checks_in_a_fixed_order() {
                 "polypus",
                 None,
             ),
-            TRAIN_NATIVE,
+            TRAIN_QMIO,
         );
     });
 }
@@ -525,7 +525,7 @@ fn qml_entry_points_check_in_a_fixed_order() {
         assert_rejected(
             py,
             qml_train_case(py, de(py, 3), 16, 2, "qmio", "polypus"),
-            QML_TRAIN_NATIVE,
+            QML_QMIO,
         );
 
         assert_rejected(
@@ -542,7 +542,7 @@ fn qml_entry_points_check_in_a_fixed_order() {
         assert_rejected(
             py,
             qml_predict_case(py, vec![0.5, 0.5], 16, "qmio", "polypus"),
-            QML_PREDICT_NATIVE,
+            QML_QMIO,
         );
     });
 }

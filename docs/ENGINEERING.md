@@ -22,7 +22,7 @@ with PyO3 Python bindings. The Cargo workspace has fourteen crates (the `fuzz/` 
 |---|---|---|
 | `polypus-circuit` | Circuit IR + OpenQASM 2.0 and OpenQASM 3 import/export + QIR export | No |
 | `polypus-sim` | Statevector simulator (GIL-free; optional rayon via the `parallel` feature) | No |
-| `polypus-physics` | Physics: classical Monte Carlo transport + quantum Hamiltonians as multi-qubit Pauli sums (fermion-to-qubit mappings, tapering, exact diagonalization, also within one electron sector) + molecular integrals, H₂ and the FCIDUMP reader (`chemistry`); pure Rust | No |
+| `polypus-physics` | Physics: classical Monte Carlo transport + quantum Hamiltonians as multi-qubit Pauli sums (fermion-to-qubit mappings, Z-type Z₂-symmetry tapering, exact diagonalization, also within one electron sector) + molecular integrals, H₂ and the FCIDUMP reader (`chemistry`); pure Rust | No |
 | `polypus-optimizers` | Variational optimizers (DE, PSO, QNG, CMA-ES, Adam, SPSA, Rotosolve) behind evaluation and gradient oracles, and `AlgorithmExternal`, the bridge that runs an `AskTell` optimizer (Optuna, Nevergrad, pycma through the Python bindings) | No |
 | `polypus-observable` | Cost observables reducing measurement counts to a cost: Qubo / Ising, and Pauli sums (qubit-wise-commuting grouping with basis rotations, and a parity reducer); pure math | No |
 | `polypus-qml` | Quantum machine learning: datasets, layered variational models (encoders, ansatz, convolution, pooling), Pauli readout and losses; produces `polypus-circuit` circuits and turns counts into fitness, never executes them | No |
@@ -700,6 +700,34 @@ use exhaustive `match`.
 **Concurrency and async.** The async runtime is **Tokio** (`rt-multi-thread`).
 Never block the executor: wrap blocking operations in `spawn_blocking`. Don't
 hold a lock (`Mutex`/`RwLock`) across an `.await`. GIL rules: §3.
+
+**A log record may block, so none is emitted while holding a lock.** A `log`
+sink is not guaranteed to return quickly: `polypus.log_to_python()` installs one
+that attaches to the interpreter, so emitting a record waits for the GIL. If the
+emitting thread holds a lock (`Mutex`, `RwLock`, a file lock) or is inside a
+one-time initialiser (`OnceLock::get_or_init`, `Once::call_once`,
+`get_or_try_init`), and a thread holding the GIL waits for that same lock or
+initialiser, the two deadlock. The same holds for a thread that holds the GIL
+while it waits (a `join`, a channel `recv`, a `block_on`) for another thread
+that logs. So the rule, in every crate: format the record's data under the
+guard if needed, release the guard, then log, as `OracleErrorSlot::record_as`
+does. Out of a one-time initialiser, return what the record needs and let the
+thread that ran it log after `get_or_init` returns (`polypus_sim`'s
+`resolution`, `mem_budget`'s `detected_memory_limit`). The only accepted
+exception is a lock or initialiser that no thread can wait for while holding
+the GIL, and the site must say why; today there are two, both in the gate
+calibration: `AUTOCALIBRATION` in `bindings/calibration.rs` (its `call_once`
+runs inside `py.detach`) and the calibration cache's file lock (only
+`calibrate_and_cache` takes it, which the bindings call detached, and the wait
+gives up after `LOCK_TIMEOUT`). Releasing the guard first is also what keeps a
+slow sink from stalling every other thread that needs the lock. One known gap
+remains, in the `qmio` feature only: `QmioBackend::close` (a `block_on`) and the
+drop of its Tokio runtime can run with the GIL held while `zeromq`'s tasks log
+from the runtime's worker threads, so with the Python bridge installed that
+close can hang; `docs/guide/running.md` documents it. CI runs the Python
+suite once more with the bridge installed at `DEBUG` (the `logging bridge` leg
+of `python-tests`), so a record emitted under such a lock, on a path the suite
+covers, hangs that leg until its timeout fails it.
 
 **Performance.** Don't optimize prematurely; justify any
 performance/readability trade-off. Any claimed performance improvement is
