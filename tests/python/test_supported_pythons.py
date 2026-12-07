@@ -165,6 +165,21 @@ def test_ci_tests_the_floor_and_the_newest_supported_python(supported):
         ("examples.yml", "examples"),
     ):
         assert _list("python-version", _job(workflow, job)) == [floor, newest], job
+    # The extra legs of the suite run on the newest version too, except the one
+    # pinned to the Qiskit of the C-10 fixtures: the logging-bridge leg is the
+    # latest leg with the bridge installed, and on an older version it would
+    # silently lose the libraries and checks keyed on the newest one.
+    include = re.search(
+        r"^\s+include:\n(.*?)^\s+steps:", _job("ci.yml", "python-tests"), re.M | re.S
+    )
+    assert include, "python-tests has no include"
+    legs = re.split(r"^\s+- ", include.group(1), flags=re.M)[1:]
+    assert legs, include.group(1)
+    for leg in legs:
+        version = re.search(r'^python-version: "(3\.\d+)"$', leg, re.M)
+        assert version, leg
+        if not re.search(r"^\s+qiskit: fixtures$", leg, re.M):
+            assert version.group(1) == newest, leg
     # The steps and variables of the latest leg (libraries, PyTorch, stubtest,
     # the Aer battery and the skips they allow) are keyed on its version.
     compared = re.findall(
