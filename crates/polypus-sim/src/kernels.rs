@@ -264,8 +264,15 @@ const DIAGONAL_TILE: usize = 4096;
 
 /// Multiply one cache tile by a 1-qubit diagonal op. `start` is the tile's global
 /// index, so `start + local` reconstructs each amplitude's basis index for the
-/// bit test — the same per-index phase as [`apply_diagonal_1q`], hence the same
-/// (vectorizable) shape.
+/// bit test — the same per-index phase as [`apply_diagonal_1q`].
+///
+/// The `+` keeps the overflow check the release profile puts on it
+/// (`Cargo.toml`) on purpose. Tiles are aligned, so `start | local` would give
+/// the same index without the check, but measured on the baseline x86-64
+/// target that is slower (#427): with the check gone LLVM vectorizes the loop
+/// with a mask select, and `benchmarks/bench_fusion.py`'s fused `trotter` at
+/// 22 qubits on one thread took 12 % longer. The checked loop stays scalar
+/// with a well-predicted branch.
 #[inline]
 fn block_diagonal_1q(tile: &mut [C64], start: usize, bit: usize, d0: C64, d1: C64) {
     for (local, amp) in tile.iter_mut().enumerate() {
@@ -274,7 +281,7 @@ fn block_diagonal_1q(tile: &mut [C64], start: usize, bit: usize, d0: C64, d1: C6
 }
 
 /// Multiply one cache tile by a 2-qubit diagonal op — the [`apply_diagonal_2q`]
-/// body over a tile.
+/// body over a tile. `start + local`, checked, as in [`block_diagonal_1q`].
 #[inline]
 fn block_diagonal_2q(tile: &mut [C64], start: usize, b0: usize, b1: usize, diag: [C64; 4]) {
     for (local, amp) in tile.iter_mut().enumerate() {
@@ -450,13 +457,18 @@ pub(crate) const REDUCTION_BLOCK: usize = 4096;
 
 /// One block of [`weigh`]: scale each amplitude by its weight and sum
 /// `weight · |amplitude|²` over the block, from its first index. `start` is the
-/// block's global index. The flag is `false` if any weight is not finite.
+/// block's global index, a multiple of [`REDUCTION_BLOCK`] that the block's
+/// local index never reaches, so `start | local` is the basis index, without
+/// the overflow check the release profile puts on `+`. Unlike the tile loop of
+/// [`block_diagonal_1q`], this showed no measurable difference either way
+/// (`benchmarks/bench_adjoint.py`, #427). The flag is `false` if any weight is
+/// not finite.
 #[inline]
 fn weigh_block<W: Fn(usize) -> f64>(chunk: &mut [C64], start: usize, weight: &W) -> (f64, bool) {
     let mut sum = 0.0;
     let mut finite = true;
     for (local, amp) in chunk.iter_mut().enumerate() {
-        let w = weight(start + local);
+        let w = weight(start | local);
         finite &= w.is_finite();
         sum += w * amp.norm_sqr();
         *amp = amp.scale(w);
@@ -568,9 +580,10 @@ fn generator_inner_block(
             continue;
         }
         // Row `r` of `G` (the target bit of `b`): `(Gψ)[b] = g[r][r]·ψ[b] +
-        // g[r][1−r]·ψ[b ⊕ bit]`.
+        // g[r][1−r]·ψ[b ⊕ bit]`. `r` is 0 or 1, so `1 − r` is `r ^ 1`,
+        // without the overflow check of a subtraction.
         let r = usize::from(b & bit != 0);
-        let g_psi = g[r][r] * psi[b] + g[r][1 - r] * psi[b ^ bit];
+        let g_psi = g[r][r] * psi[b] + g[r][r ^ 1] * psi[b ^ bit];
         acc += lambda[b].conj() * g_psi;
     }
     acc
@@ -756,6 +769,32 @@ mod tests {
             ops.push(op);
         }
         assert_eq!(ops.len(), MAX_FUSED_DIAGONAL_RUN);
+        assert_fused_matches_sequential(n, &ops);
+    }
+
+    /// Several tiles, and ops on qubits whose bit comes from the tile's
+    /// `start` rather than from the index inside the tile: the tests above fit
+    /// in one tile (`start = 0`), so only this one sees a basis index rebuilt
+    /// without `start`.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "14 qubits take ~5 minutes under Miri; the fused tile loop runs under Miri in the single-tile fused tests"
+    )]
+    fn fused_matches_sequential_across_tiles() {
+        // Four tiles (14 qubits with today's 4096-amplitude tile), and the two
+        // top qubits above the tile's own bits.
+        let tile_bits = DIAGONAL_TILE.trailing_zeros() as usize;
+        let (qa, qb) = (tile_bits, tile_bits + 1);
+        let n = tile_bits + 2;
+        let ops = [
+            one(qa, gates::rz(0.7)),
+            one(qb, gates::t()),
+            two(qa, qb, gates::cp_diag(1.3)),
+            two(0, qb, gates::rzz_diag(-0.4)),
+            one(1, gates::s()),
+            two(qb, 5, gates::cz_diag()),
+        ];
         assert_fused_matches_sequential(n, &ops);
     }
 
