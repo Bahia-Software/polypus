@@ -1,10 +1,11 @@
 """
 ``final_shots`` in ``polypus.train`` and ``polypus.qml.train`` (contract C-5).
 
-A value that is not an integer ``>= 1`` raises ``ValueError`` before anything
-runs: with ``infrastructure="cunqa"``, before ``connect_to_infrastructure``
-(and so ``qraise``) is reached, which a recorder checks without SLURM or
-CUNQA.
+An integer below 1 or above 4294967295 raises ``ValueError``
+(``polypus.ConfigurationError``) before anything runs, and a value that is not
+an integer (a ``bool`` included) ``TypeError`` as the arguments are read: with
+``infrastructure="cunqa"``, before ``connect_to_infrastructure`` (and so
+``qraise``) is reached, which a recorder checks without SLURM or CUNQA.
 
 With a valid value, once the optimizer has stopped, its best candidates are
 re-evaluated in one more batch with ``final_shots`` shots per circuit:
@@ -244,31 +245,59 @@ def seam_calls(monkeypatch):
 class TestValidation:
     """Rejected at the edge, before any QPU is requested."""
 
-    @pytest.mark.parametrize(
-        ("value", "shown", "error"),
-        [
-            (0, "0", ValueError),
-            (-1, "-1", ValueError),
-            # Not an integer: a TypeError, as for shots.
-            (1.5, "1.5", TypeError),
-            (4096.0, "4096.0", TypeError),
-            (True, "True", TypeError),
-            (False, "False", TypeError),
-            ("4096", "'4096'", TypeError),
-            ([4096], "[4096]", TypeError),
-        ],
-    )
-    def test_a_value_that_is_not_a_positive_integer_raises_before_anything_runs(
-        self, seam_calls, entry, value, shown, error
+    @pytest.mark.parametrize(("value", "shown"), [(0, "0"), (-1, "-1")])
+    def test_an_integer_below_one_raises_before_anything_runs(
+        self, seam_calls, entry, value, shown
     ):
         import polypus
 
         run = ENTRY_POINTS[entry][0]
         with pytest.raises(
-            error,
+            polypus.ConfigurationError,
             match=re.escape(f"final_shots must be an integer >= 1, got {shown}"),
         ):
             run(polypus.DE(), infrastructure="cunqa", final_shots=value)
+        assert seam_calls == []
+
+    @pytest.mark.parametrize("value", [1.5, 4096.0, "4096", [4096], 4096j])
+    def test_a_value_that_is_not_an_integer_raises_type_error(
+        self, seam_calls, entry, value
+    ):
+        # Not an integer: a TypeError, as for shots (C-5, C-11). PyO3's own,
+        # so the test pins the class only.
+        import polypus
+
+        run = ENTRY_POINTS[entry][0]
+        with pytest.raises(TypeError):
+            run(polypus.DE(), infrastructure="cunqa", final_shots=value)
+        assert seam_calls == []
+
+    @pytest.mark.parametrize("value", [True, False, np.True_, np.False_], ids=str)
+    def test_a_bool_raises_the_type_error_of_every_integer_argument(
+        self, seam_calls, entry, value
+    ):
+        import polypus
+
+        run = ENTRY_POINTS[entry][0]
+        with pytest.raises(
+            TypeError,
+            match=re.escape(f"expected an integer, got a bool ({value})"),
+        ):
+            run(polypus.DE(), infrastructure="cunqa", final_shots=value)
+        assert seam_calls == []
+
+    def test_a_bool_is_refused_as_the_arguments_are_read(self, seam_calls, entry):
+        # Before any check of the call: an optimizer that its own checks
+        # refuse (C-5) does not get a say (#672).
+        import polypus
+
+        run = ENTRY_POINTS[entry][0]
+        with pytest.raises(TypeError, match="got a bool"):
+            run(
+                polypus.DE(population_size=3),
+                infrastructure="cunqa",
+                final_shots=True,
+            )
         assert seam_calls == []
 
     def test_shots_and_final_shots_raise_the_same_error_for_a_float(
@@ -277,12 +306,14 @@ class TestValidation:
         import polypus
 
         run = ENTRY_POINTS[entry][0]
-        # Only the class: PyO3's wording for `shots` depends on the Python
-        # version (on 3.10 it does not name the argument).
-        with pytest.raises(TypeError):
+        # One reader for both (C-11): the same class and the same message.
+        # On Python 3.11 and later PyO3 adds a note naming the argument,
+        # which is not part of `str(error)`.
+        with pytest.raises(TypeError) as for_shots:
             run(polypus.DE(), infrastructure="cunqa", shots=4096.0)
-        with pytest.raises(TypeError, match="final_shots must be an integer"):
+        with pytest.raises(TypeError) as for_final_shots:
             run(polypus.DE(), infrastructure="cunqa", final_shots=4096.0)
+        assert str(for_shots.value) == str(for_final_shots.value)
         assert seam_calls == []
 
     def test_a_value_above_a_circuits_shots_raises_before_anything_runs(
@@ -296,6 +327,20 @@ class TestValidation:
             match=re.escape(f"final_shots must be at most 4294967295, got {2**32}"),
         ):
             run(polypus.DE(), infrastructure="cunqa", final_shots=2**32)
+        assert seam_calls == []
+
+    def test_an_oversized_numpy_integer_is_shown_as_the_integer(
+        self, seam_calls, entry
+    ):
+        # Not as its `repr` (`np.int64(4294967296)`) (#672).
+        import polypus
+
+        run = ENTRY_POINTS[entry][0]
+        with pytest.raises(
+            polypus.ConfigurationError,
+            match=r"^final_shots must be at most 4294967295, got 4294967296$",
+        ):
+            run(polypus.DE(), infrastructure="cunqa", final_shots=np.int64(2**32))
         assert seam_calls == []
 
     @pytest.mark.parametrize("raised", [LookupError, KeyboardInterrupt])

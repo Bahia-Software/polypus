@@ -62,6 +62,12 @@ pub struct NativeStatevectorBackend {
     /// The same for a fidelity matrix that fell back to one compute-uncompute
     /// circuit per entry ([`fidelity_matrix`](Self::fidelity_matrix)).
     fidelity_fallback_logged: AtomicBool,
+    /// Advanced by every [`cancel`](QuantumBackend::cancel). A sampled call
+    /// ([`run_circuits`](QuantumBackend::run_circuits),
+    /// [`run_shots_distributed`](QuantumBackend::run_shots_distributed))
+    /// reads it as it starts and stops its simulations once it has moved on,
+    /// so a `cancel` stops the calls in flight and none that starts after it.
+    cancel_epoch: AtomicU64,
 }
 
 impl NativeStatevectorBackend {
@@ -84,6 +90,7 @@ impl NativeStatevectorBackend {
             counter: AtomicU64::new(0),
             shift_fallback_logged: AtomicBool::new(false),
             fidelity_fallback_logged: AtomicBool::new(false),
+            cancel_epoch: AtomicU64::new(0),
         }
     }
 
@@ -188,11 +195,27 @@ impl NativeStatevectorBackend {
         }
     }
 
+    /// The cancellation epoch now: a sampled call reads it as it starts.
+    fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Whether [`cancel`](QuantumBackend::cancel) has been called since a call
+    /// that read `epoch` started: the cancellation hook of its simulations.
+    fn cancelled_since(&self, epoch: u64) -> bool {
+        self.cancel_epoch() != epoch
+    }
+
     /// Run one bound circuit and return Aer-compatible bitstring counts.
     ///
     /// The bitstring width and bit order match Qiskit's: little-endian qubit
     /// indexing with the highest classical bit on the left, so the counts are
     /// interchangeable with those from the Aer backend.
+    ///
+    /// `epoch` is the one the call read as it started: once
+    /// [`cancel`](QuantumBackend::cancel) moves it on, the circuit is not
+    /// started, or its simulation stops at its next checkpoint, with
+    /// [`BackendError::Aborted`].
     fn simulate_one(
         &self,
         circuit: &BoundCircuit,
@@ -200,7 +223,11 @@ impl NativeStatevectorBackend {
         seed: u64,
         opts: &TranspileOptions,
         parallel_threshold: usize,
+        epoch: u64,
     ) -> Result<HashMap<String, u64>, BackendError> {
+        if self.cancelled_since(epoch) {
+            return Err(native_run_cancelled());
+        }
         let source = self.concrete_circuit(circuit, opts)?;
         // Simulate with the gate-parallel threshold the caller picked: `run_circuits` raises it to
         // `usize::MAX` (gate kernels off) for a population batch whose across-circuit `par_iter`
@@ -211,11 +238,16 @@ impl NativeStatevectorBackend {
             parallel_threshold,
             fusion: self.simulator.fusion,
         };
+        // `run_and_sample`, with a cancellation hook on the simulation.
+        let mut hook = || self.cancelled_since(epoch);
         let raw = simulator
-            .run_and_sample(&source.circuit, shots as usize, seed)
-            .map_err(|e| {
-                log::error!("native statevector simulation failed: {e}");
-                simulation_failed(&e)
+            .run_and_sample_cancellable(&source.circuit, shots as usize, seed, Some(&mut hook))
+            .map_err(|e| match e {
+                SimError::Cancelled => native_run_cancelled(),
+                e => {
+                    log::error!("native statevector simulation failed: {e}");
+                    simulation_failed(&e)
+                }
             })?;
         Ok(format_counts(&source.circuit, source.declared_clbits, raw))
     }
@@ -266,6 +298,7 @@ impl NativeStatevectorBackend {
         qcs: &[BoundCircuit],
         config: &RunParams,
         cap: usize,
+        epoch: u64,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
         // Tuning travels as an argument; the strategy is the injected field.
         let opts = TranspileOptions {
@@ -284,7 +317,7 @@ impl NativeStatevectorBackend {
         // the previous behaviour (rayon already bounds in-flight tasks to the pool).
         if cap >= threads || cap >= qcs.len() {
             let pt = self.gate_parallel_threshold(qcs.len(), threads);
-            return self.simulate_window(qcs, config.shots, &opts, start, pt);
+            return self.simulate_window(qcs, config.shots, &opts, start, pt, epoch);
         }
 
         // Budget-throttled path: process the batch in windows of `cap` so at most
@@ -295,6 +328,10 @@ impl NativeStatevectorBackend {
         let mut out = Vec::with_capacity(qcs.len());
         let mut offset = 0usize;
         while offset < qcs.len() {
+            // A cancelled call starts no further window.
+            if self.cancelled_since(epoch) {
+                return Err(native_run_cancelled());
+            }
             let end = (offset + cap).min(qcs.len());
             let pt = self.gate_parallel_threshold(end - offset, threads);
             let block = self.simulate_window(
@@ -303,6 +340,7 @@ impl NativeStatevectorBackend {
                 &opts,
                 start + offset as u64,
                 pt,
+                epoch,
             )?;
             out.extend(block);
             offset = end;
@@ -322,13 +360,14 @@ impl NativeStatevectorBackend {
         opts: &TranspileOptions,
         global_start: u64,
         parallel_threshold: usize,
+        epoch: u64,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
         window
             .par_iter()
             .enumerate()
             .map(|(i, qc)| {
                 let seed = circuit_seed(self.base_seed, global_start.wrapping_add(i as u64));
-                self.simulate_one(qc, shots, seed, opts, parallel_threshold)
+                self.simulate_one(qc, shots, seed, opts, parallel_threshold, epoch)
             })
             .collect()
     }
@@ -1627,6 +1666,25 @@ fn simulation_failed(e: &SimError) -> BackendError {
     BackendError::NativeCircuit(format!("native statevector simulation failed: {e}"))
 }
 
+/// The work, in amplitude updates, below which a wave is not watched, per
+/// thread it keeps busy ([`QuantumBackend::interrupts_mid_wave`]): enough
+/// single-thread simulation that the fixed cost of a watched wave (a thread
+/// created and joined) stays near 1 % of it, at the throughput one thread
+/// sustains from 12 qubits up. ADR 0010 records the measurements it was
+/// calibrated from.
+const WATCH_WORK_PER_THREAD: u64 = 1 << 21;
+
+/// A gate's fixed cost, in amplitude updates, added to its `2ⁿ` in the work
+/// estimate: at a few qubits a gate costs about the same whatever its width,
+/// and that floor is worth about this many updates (calibrated with the
+/// measurements in ADR 0010).
+const GATE_OVERHEAD_UNITS: u64 = 128;
+
+/// The error of a sampled call [`cancel`](QuantumBackend::cancel) stopped.
+fn native_run_cancelled() -> BackendError {
+    BackendError::Aborted("the native simulation was cancelled".to_string())
+}
+
 /// The ceiling error for a `num_qubits`-qubit statevector that the simulator
 /// (ceiling `hard_max`) would allocate but [`check_fallback_ceiling`] refuses:
 /// under the blind fallback budget (no memory limit detected) statevectors stop
@@ -1775,6 +1833,9 @@ impl QuantumBackend for NativeStatevectorBackend {
         qcs: &[BoundCircuit],
         config: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        // Read the cancellation epoch first, so a `cancel` from here on stops
+        // this call.
+        let epoch = self.cancel_epoch();
         // Bound the peak memory to a statevector budget (plan §4.5, P1-memory):
         // the real cost of a population batch is the concurrent statevectors
         // (`2^n * 16` bytes each), not the cheap `BoundCircuit` list, so cap how
@@ -1784,7 +1845,7 @@ impl QuantumBackend for NativeStatevectorBackend {
         let widest = representative_qubits(qcs);
         self.check_memory(widest)?;
         let cap = max_statevector_concurrency(widest, rayon::current_num_threads());
-        self.run_batch_with_cap(qcs, config, cap)
+        self.run_batch_with_cap(qcs, config, cap, epoch)
     }
 
     /// Report the wave size the planner should use for this batch, derived from
@@ -1846,18 +1907,27 @@ impl QuantumBackend for NativeStatevectorBackend {
         shot_batches: &[u32],
         config: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        let epoch = self.cancel_epoch();
         let opts = TranspileOptions {
             level: config.opt_level,
         };
         // Evolve the shared circuit exactly once; the statevector is reused for
-        // every batch's sampling.
+        // every batch's sampling. The evolution stops at its next checkpoint
+        // once `cancel` is called; the sampling is not a checkpoint.
         let source = self.concrete_circuit(qc, &opts)?;
         let concrete = source.circuit.as_ref();
         self.check_memory(concrete.num_qubits())?;
-        let sv = self.simulator.run(concrete).map_err(|e| {
-            log::error!("native statevector simulation failed: {e}");
-            simulation_failed(&e)
-        })?;
+        let mut hook = || self.cancelled_since(epoch);
+        let sv = self
+            .simulator
+            .run_cancellable(concrete, Some(&mut hook))
+            .map_err(|e| match e {
+                SimError::Cancelled => native_run_cancelled(),
+                e => {
+                    log::error!("native statevector simulation failed: {e}");
+                    simulation_failed(&e)
+                }
+            })?;
         // Reserve a contiguous seed block, one seed per batch, from the same
         // scheme `run_circuits` uses so a given base seed reproduces identical
         // counts regardless of which path ran the batches.
@@ -1876,6 +1946,56 @@ impl QuantumBackend for NativeStatevectorBackend {
                 Ok(format_counts(concrete, source.declared_clbits, raw))
             })
             .collect()
+    }
+
+    /// Stop the sampled calls in flight ([`run_circuits`](Self::run_circuits),
+    /// [`run_shots_distributed`](Self::run_shots_distributed)): each simulation
+    /// stops at its next checkpoint (the simulator checks between gates, at
+    /// most once per 25 ms, so a short one finishes first), circuits not yet
+    /// started are not started, no
+    /// further memory window runs, and the call returns
+    /// [`BackendError::Aborted`]. A call that starts after this returns is not
+    /// affected, and neither are the exact paths (`run_circuits_exact` and its
+    /// siblings), which take no part in it.
+    ///
+    /// A call that has not yet read its epoch when this runs (it is read first
+    /// thing) misses it and runs to its end.
+    fn cancel(&self) {
+        self.cancel_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Asks the planner to watch a wave whose simulations are long enough to
+    /// be worth a thread, so a Ctrl+C stops them in flight through
+    /// [`cancel`](Self::cancel) instead of waiting for the wave to end. Every
+    /// call here is pure Rust, so it can run on the planner's scoped thread.
+    ///
+    /// The wave's work is estimated without simulating anything, as
+    /// Σ gates × (2ⁿ + 128) over its circuits, and the wave is watched from
+    /// 2²¹ units (about 2.3 ms of simulation) per thread it can keep
+    /// busy (its circuits, at most the pool's threads) up. A circuit whose gates
+    /// cannot be counted without parsing it (OpenQASM text) makes the wave
+    /// watched, as does one that is not native (it fails at once anyway).
+    fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
+        let busy_threads = rayon::current_num_threads().min(tasks.len()).max(1);
+        let threshold = WATCH_WORK_PER_THREAD.saturating_mul(busy_threads as u64);
+        let mut work = 0u64;
+        for task in tasks {
+            let BoundCircuit::Native(circuit) = task.circuit else {
+                return true;
+            };
+            let amplitudes = u32::try_from(circuit.num_qubits())
+                .ok()
+                .and_then(|n| 1u64.checked_shl(n))
+                .unwrap_or(u64::MAX);
+            let gates = circuit.gates().len() as u64;
+            work = work.saturating_add(
+                gates.saturating_mul(amplitudes.saturating_add(GATE_OVERHEAD_UNITS)),
+            );
+            if work >= threshold {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2093,6 +2213,7 @@ mod tests {
                 7,
                 &TranspileOptions::default(),
                 backend.simulator.parallel_threshold,
+                backend.cancel_epoch(),
             )
             .unwrap();
         let total: u64 = counts.values().sum();
@@ -2119,7 +2240,8 @@ mod tests {
                     1000,
                     42,
                     &opts,
-                    default_backend.simulator.parallel_threshold
+                    default_backend.simulator.parallel_threshold,
+                    default_backend.cancel_epoch(),
                 )
                 .unwrap(),
             explicit_backend
@@ -2128,7 +2250,8 @@ mod tests {
                     1000,
                     42,
                     &opts,
-                    explicit_backend.simulator.parallel_threshold
+                    explicit_backend.simulator.parallel_threshold,
+                    explicit_backend.cancel_epoch(),
                 )
                 .unwrap(),
         );
@@ -2151,6 +2274,7 @@ mod tests {
                 1,
                 &TranspileOptions::default(),
                 backend.simulator.parallel_threshold,
+                backend.cancel_epoch(),
             )
             .unwrap();
         // X|0> = |1>: every shot reads "1".
@@ -2170,6 +2294,7 @@ mod tests {
                 5,
                 &opts,
                 backend.simulator.parallel_threshold,
+                backend.cancel_epoch(),
             )
             .unwrap();
         let qasm = backend
@@ -2179,6 +2304,7 @@ mod tests {
                 5,
                 &opts,
                 backend.simulator.parallel_threshold,
+                backend.cancel_epoch(),
             )
             .unwrap();
         assert_eq!(native, qasm);
@@ -2289,13 +2415,13 @@ mod tests {
 
         // Reference: whole batch in one window (cap >= len => fast path).
         let full = NativeStatevectorBackend::new(2024)
-            .run_batch_with_cap(&batch, &cfg.run_params(), usize::MAX)
+            .run_batch_with_cap(&batch, &cfg.run_params(), usize::MAX, 0)
             .unwrap();
         assert_eq!(full.len(), n);
 
         for cap in [1usize, 2, 3, n - 1, n, n + 100] {
             let capped = NativeStatevectorBackend::new(2024)
-                .run_batch_with_cap(&batch, &cfg.run_params(), cap)
+                .run_batch_with_cap(&batch, &cfg.run_params(), cap, 0)
                 .unwrap();
             assert_eq!(
                 capped, full,
@@ -3281,6 +3407,7 @@ mod tests {
                 5,
                 &TranspileOptions::default(),
                 backend.simulator.parallel_threshold,
+                backend.cancel_epoch(),
             )
             .unwrap();
         // Same keys as the counts (C-3), and frequencies within a few standard
@@ -4813,5 +4940,308 @@ mod tests {
                 "{states} states, symmetric"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // `cancel()` stops a sampled call in flight (issue #438)
+    // ------------------------------------------------------------------
+
+    /// A long circuit that ends in `Rx(NaN)`, as in `polypus-sim`'s
+    /// `tests/cancellation.rs`: a run that stops early is `Aborted`, one that
+    /// reaches the end is `NonFiniteAmplitude`, so the outcome says whether
+    /// `cancel` stopped it, whatever the machine's speed. 16 qubits and 60 000
+    /// barrier-separated rotations (the barriers keep fusion from merging them)
+    /// take ~26 s to reach the end in a test build (measured on the reference
+    /// machine, with `cancel()` made a no-op), far past the cancel at 100 ms;
+    /// the run is never completed when the test passes.
+    fn long_nan_circuit() -> BoundCircuit {
+        use polypus_circuit::GateParam::Fixed;
+        const N: usize = 16;
+        let mut gates = Vec::new();
+        for i in 0..60_000 {
+            gates.push(GateInstruction::Rx {
+                qubit: i % N,
+                theta: Fixed(0.1),
+            });
+            gates.push(GateInstruction::Barrier(Vec::new()));
+        }
+        gates.push(GateInstruction::Rx {
+            qubit: 0,
+            theta: Fixed(f64::NAN),
+        });
+        BoundCircuit::Native(ConcreteCircuit::new_unchecked(N, gates))
+    }
+
+    fn sampled_params(shots: u32) -> RunParams {
+        RunParams {
+            id: "cancel".to_string(),
+            shots,
+            seed: None,
+            opt_level: OptLevel::default(),
+        }
+    }
+
+    /// Run `call` while another thread calls `backend.cancel()` after 100 ms.
+    fn cancelled_after_100ms<T: Send>(
+        backend: &NativeStatevectorBackend,
+        call: impl FnOnce() -> Result<T, BackendError> + Send,
+    ) -> Result<T, BackendError> {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                backend.cancel();
+            });
+            call()
+        })
+    }
+
+    fn assert_aborted<T>(outcome: Result<T, BackendError>, path: &str) {
+        match outcome {
+            Err(BackendError::Aborted(message)) => {
+                assert_eq!(message, "the native simulation was cancelled", "{path}")
+            }
+            Err(other) => panic!("{path}: expected Aborted, got {other:?}"),
+            Ok(_) => panic!("{path}: expected Aborted, got counts"),
+        }
+    }
+
+    /// Criterion 3: `cancel()` from another thread stops `run_circuits` (one
+    /// window, and several windows of a budget-capped batch) and
+    /// `run_shots_distributed` with `Aborted`. Before #438 `cancel()` was a
+    /// no-op and every call ended in `NonFiniteAmplitude`.
+    #[test]
+    fn cancel_stops_a_sampled_call_in_flight() {
+        let backend = NativeStatevectorBackend::new(1);
+        let circuit = long_nan_circuit();
+        assert_aborted(
+            cancelled_after_100ms(&backend, || {
+                backend.run_circuits(&[circuit.duplicate()], &sampled_params(8))
+            }),
+            "run_circuits",
+        );
+        let three = [
+            circuit.duplicate(),
+            circuit.duplicate(),
+            circuit.duplicate(),
+        ];
+        assert_aborted(
+            cancelled_after_100ms(&backend, || {
+                // One circuit per window: three windows in one call.
+                let epoch = backend.cancel_epoch();
+                backend.run_batch_with_cap(&three, &sampled_params(8), 1, epoch)
+            }),
+            "run_circuits, several windows",
+        );
+        assert_aborted(
+            cancelled_after_100ms(&backend, || {
+                backend.run_shots_distributed(&circuit, &[4, 4], &sampled_params(8))
+            }),
+            "run_shots_distributed",
+        );
+        assert!(backend.interrupts_mid_wave(&[crate::CircuitTask {
+            circuit: &circuit,
+            shots: 8,
+        }]));
+        assert!(
+            !backend.wants_cancel_watcher(),
+            "the scheduler's watcher would add up to 50 ms to every run"
+        );
+    }
+
+    /// A `cancel()` stops the calls in flight, not the next ones: after it, a
+    /// call runs as usual. (A latch that stayed set would refuse every call
+    /// from then on.) Before #438 `cancel()` did nothing, so this cannot fail
+    /// there; it pins the epoch against a latch.
+    #[test]
+    fn a_cancel_does_not_stop_a_later_call() {
+        let backend = NativeStatevectorBackend::new(3);
+        backend.cancel();
+        let counts = backend
+            .run_circuits(&[BoundCircuit::Native(bell())], &sampled_params(64))
+            .expect("a call after cancel() runs");
+        assert_eq!(counts[0].values().sum::<u64>(), 64);
+        let replicas = backend
+            .run_shots_distributed(
+                &BoundCircuit::Native(bell()),
+                &[32, 32],
+                &sampled_params(64),
+            )
+            .expect("a call after cancel() runs");
+        assert_eq!(replicas.len(), 2);
+    }
+
+    /// Only a wave long enough to be worth a thread asks to be watched: its
+    /// work, Σ gates × (2ⁿ + 128), reaches 2²¹ per thread it keeps busy (its
+    /// circuits, at most the pool's threads). Gates are counted only on native
+    /// circuits; OpenQASM text is always watched.
+    #[test]
+    fn only_a_wave_long_enough_asks_to_be_watched() {
+        let backend = NativeStatevectorBackend::new(0);
+        let task = |circuit| CircuitTask { circuit, shots: 8 };
+        // `gates` Hadamards on an 18-qubit register, no measurement: each gate
+        // is 2^18 + 128 = 262 272 units.
+        let wide = |gates: usize| {
+            let mut circuit = ParameterizedCircuit::new(18);
+            for q in 0..gates {
+                circuit = circuit.h(q);
+            }
+            BoundCircuit::Native(circuit.assign_parameters(&[]).unwrap())
+        };
+        let (seven, eight) = (wide(7), wide(8));
+        // 3 gates × (4 + 128): far below.
+        let small = BoundCircuit::Native(bell());
+        assert!(!backend.interrupts_mid_wave(&[task(&small)]));
+        // One circuit: 7 × 262 272 = 1 835 904 < 2^21 = 2 097 152 ≤ 8 × 262 272.
+        assert!(!backend.interrupts_mid_wave(&[task(&seven)]));
+        assert!(backend.interrupts_mid_wave(&[task(&eight)]));
+        // Two circuits keep two threads busy when the pool has them: 3 671 808
+        // units reach one thread's 2^21, not two threads' 4 194 304.
+        assert_eq!(
+            backend.interrupts_mid_wave(&[task(&seven), task(&seven)]),
+            rayon::current_num_threads() == 1
+        );
+        // OpenQASM text, whose gates are not counted: watched.
+        let qasm = BoundCircuit::Qasm2(bell().try_to_qasm2().unwrap());
+        assert!(backend.interrupts_mid_wave(&[task(&qasm)]));
+        assert!(!backend.interrupts_mid_wave(&[]));
+    }
+
+    /// Native forwarded with a wave cap, recording the thread each wave ran on,
+    /// so the planner splits a batch into several watched waves.
+    struct CappedWaves<'a> {
+        inner: &'a NativeStatevectorBackend,
+        cap: usize,
+        threads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl CappedWaves<'_> {
+        fn note(&self) {
+            self.threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(std::thread::current().id());
+        }
+    }
+
+    impl QuantumBackend for CappedWaves<'_> {
+        fn run_circuits(
+            &self,
+            qcs: &[BoundCircuit],
+            params: &RunParams,
+        ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+            self.note();
+            self.inner.run_circuits(qcs, params)
+        }
+        fn run_shots_distributed(
+            &self,
+            qc: &BoundCircuit,
+            shot_batches: &[u32],
+            params: &RunParams,
+        ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+            self.note();
+            self.inner.run_shots_distributed(qc, shot_batches, params)
+        }
+        fn cancel(&self) {
+            self.inner.cancel();
+        }
+        /// Always watched: the circuits here are far below native's threshold,
+        /// and the test is about what watching does to the counts.
+        fn interrupts_mid_wave(&self, _tasks: &[CircuitTask<'_>]) -> bool {
+            true
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                max_concurrency: self.cap,
+                supports_shot_distribution: true,
+            }
+        }
+    }
+
+    /// A guard that never reports an interrupt: it makes a token watched.
+    struct Quiet;
+    impl crate::Interrupt for Quiet {
+        fn poll(&self) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    /// Criterion 4 (C-7, C-3): watching does not change a single count. Through
+    /// both planners, with waves of two circuits (and two replicas), a run with
+    /// a guarded token (each wave on its own thread) equals a run with a
+    /// guard-less one (each wave on the calling thread), and both equal
+    /// `run_and_sample` with each circuit's seed — the route every sampled
+    /// call took before #438, so the cancellation hook and the classical-bit
+    /// check moved before the simulation change nothing.
+    #[test]
+    fn watched_waves_give_the_same_counts_as_unwatched_ones() {
+        use crate::{CircuitTask, Planner, SequentialPlanner, ShotDistributingPlanner};
+        let caller = std::thread::current().id();
+        let circuits: Vec<BoundCircuit> = (0..5)
+            .map(|k| {
+                BoundCircuit::Native(
+                    ParameterizedCircuit::new(4)
+                        .h(0)
+                        .h(1)
+                        .ry(2, polypus_circuit::Param(0))
+                        .cx(1, 3)
+                        .measure_all()
+                        .assign_parameters(&[0.3 * f64::from(k)])
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let tasks: Vec<CircuitTask<'_>> = circuits
+            .iter()
+            .map(|circuit| CircuitTask {
+                circuit,
+                shots: 500,
+            })
+            .collect();
+        let run = |token: crate::CancelToken| {
+            let native = NativeStatevectorBackend::new(77);
+            let backend = CappedWaves {
+                inner: &native,
+                cap: 2,
+                threads: std::sync::Mutex::new(Vec::new()),
+            };
+            let sequential = SequentialPlanner
+                .execute(&backend, &tasks, &sampled_params(500), &token)
+                .unwrap();
+            let replicas = ShotDistributingPlanner::new(4)
+                .execute_replicas(&backend, &tasks[..1], &sampled_params(500), &token)
+                .unwrap();
+            let threads = backend.threads.into_inner().unwrap();
+            assert_eq!(
+                threads.len(),
+                5,
+                "three sequential waves, two replica waves"
+            );
+            (sequential, replicas, threads)
+        };
+        let (watched, watched_replicas, watched_threads) =
+            run(crate::CancelToken::with_interrupt(Arc::new(Quiet)));
+        let (plain, plain_replicas, plain_threads) = run(crate::CancelToken::default());
+        assert!(watched_threads.iter().all(|&t| t != caller));
+        assert!(plain_threads.iter().all(|&t| t == caller));
+        assert_eq!(watched, plain);
+        assert_eq!(watched_replicas, plain_replicas);
+
+        // The independent route: `run_and_sample` per circuit, seeded as the
+        // backend seeds circuit i of its first call.
+        let simulator = StatevectorSimulator::new();
+        let expected: Vec<HashMap<String, u64>> = circuits
+            .iter()
+            .enumerate()
+            .map(|(i, circuit)| {
+                let BoundCircuit::Native(concrete) = circuit else {
+                    unreachable!("the test builds native circuits")
+                };
+                let raw = simulator
+                    .run_and_sample(concrete, 500, circuit_seed(77, i as u64))
+                    .unwrap();
+                format_counts(concrete, concrete.declared_clbits(), raw)
+            })
+            .collect();
+        assert_eq!(plain, expected);
     }
 }

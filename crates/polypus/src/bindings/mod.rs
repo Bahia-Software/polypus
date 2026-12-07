@@ -6,6 +6,8 @@ use pyo3::PyResult;
 
 pub mod adam;
 mod backend_config;
+#[cfg(test)]
+mod backend_lifecycle_tests;
 pub mod calibration;
 mod call_trace;
 pub mod callback;
@@ -88,6 +90,8 @@ fn python_version(cargo_version: &str) -> String {
 pub fn polypus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Baked in at compile time, so it names the binary actually loaded (C-6).
     m.add("__version__", python_version(env!("CARGO_PKG_VERSION")))?;
+    // Which thread can see a Ctrl+C mid-wave: known now, while attached.
+    interrupt::record_main_thread(m.py());
     crate::exceptions::register(m)?;
     m.add_class::<DE>()?;
     m.add_class::<PSO>()?;

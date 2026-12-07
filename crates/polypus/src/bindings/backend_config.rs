@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use pyo3::prelude::*;
 
+use super::extract::UnsignedArg;
 use super::targets::{target_from_strings, ProgramFormat, Target};
+use crate::exceptions::configuration_error;
 use crate::infrastructure::{validate_walltime, BackendConfig, OptionValue, DEFAULT_WALLTIME};
 
 /// The [`BackendConfig`] a [`Target`] runs on. Every check lives where the
@@ -208,6 +210,97 @@ pub(super) fn validate_cunqa_allocation(
             .map_err(|e| crate::exceptions::configuration_error(e.to_string()))?;
     }
     Ok(())
+}
+
+/// What a negative `shots` or `n_qpus` must be: the words of `0`'s refusal
+/// (`validate_shots_and_qpus`), so `-1` reads as `0` does.
+const AT_LEAST_ONE: &str = ">= 1";
+
+/// What a negative `nodes` or `cores_per_qpu` must be off `cunqa`: their
+/// type's bound, since only `cunqa` refuses `0`.
+const NON_NEGATIVE: &str = "an integer >= 0";
+
+/// What a negative `nodes` or `cores_per_qpu` must be on `cunqa`: the words of
+/// `0`'s refusal there (`validate_cunqa_allocation`), so `-1` reads as `0`
+/// does.
+const CUNQA_AT_LEAST_ONE: &str = ">= 1 for the 'cunqa' infrastructure";
+
+/// What a negative `seed` must be, in the words of `polypus.torch`'s check.
+const SEED_LOWEST: &str = "an integer >= 0 or None";
+
+/// `shots` and `n_qpus` checked as every entry point checks them, one after
+/// the other: `shots` within a `u32` (a negative one with the message
+/// of `0`), then `>= 1` ([`validate_shots_and_qpus`]), then `n_qpus` the same
+/// way. Each refusal a `polypus.ConfigurationError` naming the argument and
+/// the value.
+pub(super) fn checked_shots_and_qpus(
+    shots: &UnsignedArg<u32>,
+    n_qpus: &UnsignedArg<u32>,
+) -> PyResult<(u32, u32)> {
+    let shots = shots
+        .in_range("shots", AT_LEAST_ONE, u32::MAX)
+        .map_err(configuration_error)?;
+    // `shots`' own `>= 1` before `n_qpus`'s range: an `n_qpus` of 1 passes it.
+    validate_shots_and_qpus(shots, 1)?;
+    let n_qpus = n_qpus
+        .in_range("n_qpus", AT_LEAST_ONE, u32::MAX)
+        .map_err(configuration_error)?;
+    validate_shots_and_qpus(shots, n_qpus)?;
+    Ok((shots, n_qpus))
+}
+
+/// `nodes` and `cores_per_qpu` checked as every entry point and `polypus.Cunqa`
+/// check them, one after the other: each within a `u32` on any infrastructure,
+/// then its part of the CUNQA allocation ([`validate_cunqa_allocation`], which
+/// refuses `0` on `cunqa` only), and `walltime` last. Each refusal a
+/// `polypus.ConfigurationError` naming the argument and the value; a negative
+/// one says what `0`'s refusal says on `cunqa` (`nodes must be >= 1 for the
+/// 'cunqa' infrastructure, got -1`) and `nodes must be an integer >= 0, got -1`
+/// elsewhere.
+pub(super) fn checked_allocation(
+    infrastructure: &str,
+    nodes: &UnsignedArg<u32>,
+    cores_per_qpu: &UnsignedArg<u32>,
+    walltime: Option<&str>,
+) -> PyResult<(u32, u32)> {
+    let lowest = if infrastructure == "cunqa" {
+        CUNQA_AT_LEAST_ONE
+    } else {
+        NON_NEGATIVE
+    };
+    let nodes = nodes
+        .in_range("nodes", lowest, u32::MAX)
+        .map_err(configuration_error)?;
+    // `nodes`' own part of the allocation before `cores_per_qpu`'s range: a
+    // `cores_per_qpu` of 1 and no `walltime` pass the rest of it.
+    validate_cunqa_allocation(infrastructure, nodes, 1, None)?;
+    let cores_per_qpu = cores_per_qpu
+        .in_range("cores_per_qpu", lowest, u32::MAX)
+        .map_err(configuration_error)?;
+    validate_cunqa_allocation(infrastructure, nodes, cores_per_qpu, walltime)?;
+    Ok((nodes, cores_per_qpu))
+}
+
+/// An explicit `seed` within a `u64`, or `None`: one outside it is refused
+/// with `wrap` (a `polypus.ConfigurationError` at the entry points, a plain
+/// `ValueError` in the `Dataset` builder), naming `seed` and the value.
+pub(super) fn checked_seed(
+    seed: Option<&UnsignedArg<u64>>,
+    wrap: impl FnOnce(String) -> PyErr,
+) -> PyResult<Option<u64>> {
+    seed.map(|seed| seed.in_range("seed", SEED_LOWEST, u64::MAX))
+        .transpose()
+        .map_err(wrap)
+}
+
+/// The `dimensions` of `train` and `qml.train` within a `u32`, checked right
+/// before it is compared with the circuit's or the ansatz's parameters: a
+/// negative one is `dimensions must be an integer >= 0, got -1`, the bound of
+/// its type, since the binding takes `0` (some optimizers refuse it, C-5).
+pub(super) fn checked_dimensions(dimensions: &UnsignedArg<u32>) -> PyResult<u32> {
+    dimensions
+        .in_range("dimensions", NON_NEGATIVE, u32::MAX)
+        .map_err(configuration_error)
 }
 
 /// Maximum length accepted for the caller-supplied `id` prefix

@@ -15,11 +15,12 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 
-use super::backend_config::{build_backend_config, validate_id, validate_shots_and_qpus};
+use super::backend_config::{build_backend_config, checked_shots_and_qpus, validate_id};
 use super::calibration;
+use super::extract::UnsignedArg;
 use super::options::OptionsArg;
 use super::seeds::check_seed_for_backend;
-use super::targets::{self, Selection};
+use super::targets::{self, Allocation, Selection};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{
     BackendConfig, ExecutionConfig, Infrastructure, InfrastructureError, OptLevel, Planner,
@@ -140,15 +141,17 @@ pub(super) struct TargetArgs<'a, 'py> {
     pub(super) sim_method: &'a str,
     pub(super) noise_model: Option<Bound<'py, PyAny>>,
     pub(super) fusion: Option<bool>,
-    pub(super) nodes: Option<u32>,
-    pub(super) cores_per_qpu: Option<u32>,
+    pub(super) nodes: Option<UnsignedArg<u32>>,
+    pub(super) cores_per_qpu: Option<UnsignedArg<u32>>,
     pub(super) walltime: Option<String>,
 }
 
 /// The [`Selection`] `args` make for `entry`, the first check of every entry
 /// point: a `target=` next to a string argument is a `ConfigurationError`, and
 /// without `target=`, `infrastructure` (and for training also `nodes` and
-/// `cores_per_qpu`) is required.
+/// `cores_per_qpu`) is required. `nodes` and `cores_per_qpu` are not checked
+/// here: [`check_arguments`] does, so an out-of-range one given next to
+/// `target=` is the conflict.
 pub(super) fn select(entry: Entry, args: TargetArgs<'_, '_>) -> PyResult<Selection> {
     let selection = Selection::new(
         entry.name(),
@@ -168,34 +171,54 @@ pub(super) fn select(entry: Entry, args: TargetArgs<'_, '_>) -> PyResult<Selecti
     Ok(selection)
 }
 
+/// What [`check_arguments`] checked: the prefix of the run id, `shots` and
+/// `n_qpus` in range and `>= 1`, and the CUNQA allocation the target is
+/// resolved with.
+pub(super) struct CheckedArguments {
+    /// The prefix of the run id, which [`unique_id`](super::seeds::unique_id)
+    /// suffixes with a UUID: the caller's `id` when training,
+    /// `run_{n_qpus}_{infrastructure}` for `run_quantum_circuit` and
+    /// `predict_{n_qpus}_{infrastructure}` for `qml.predict`.
+    pub(super) id: String,
+    pub(super) shots: u32,
+    pub(super) n_qpus: u32,
+    pub(super) allocation: Allocation,
+}
+
 /// The argument checks every entry point makes right after [`select`], in
-/// this order: `id` given (training only), `shots` and `n_qpus` (contract
-/// C-3), the CUNQA allocation, and the `id` charset (training only, contract
-/// C-9).
-///
-/// Returns the prefix of the run id, which [`unique_id`](super::seeds::unique_id)
-/// suffixes with a UUID: the caller's `id` when training,
-/// `run_{n_qpus}_{infrastructure}` for `run_quantum_circuit` and
-/// `predict_{n_qpus}_{infrastructure}` for `qml.predict`.
+/// this order: `id` given (training only), `shots` and `n_qpus` (each its
+/// range, then its `>= 1`, contracts C-3 and C-11), the CUNQA allocation
+/// (`nodes`, `cores_per_qpu`, `walltime`), and the `id` charset (training
+/// only, contract C-9). Every refusal but the missing `id` is a
+/// `polypus.ConfigurationError`.
 pub(super) fn check_arguments(
     entry: Entry,
     selection: &Selection,
-    shots: u32,
-    n_qpus: u32,
+    shots: &UnsignedArg<u32>,
+    n_qpus: &UnsignedArg<u32>,
     id: Option<String>,
-) -> PyResult<String> {
+) -> PyResult<CheckedArguments> {
+    let checked = |id: String| -> PyResult<CheckedArguments> {
+        let (shots, n_qpus) = checked_shots_and_qpus(shots, n_qpus)?;
+        let allocation = selection.validate_allocation()?;
+        Ok(CheckedArguments {
+            id,
+            shots,
+            n_qpus,
+            allocation,
+        })
+    };
     match entry.id_label() {
         Some(label) => {
-            validate_shots_and_qpus(shots, n_qpus)?;
-            selection.validate_allocation()?;
-            Ok(format!("{label}_{n_qpus}_{}", selection.infrastructure))
+            let mut checked = checked(String::new())?;
+            checked.id = format!("{label}_{}_{}", checked.n_qpus, selection.infrastructure);
+            Ok(checked)
         }
         None => {
             let id = targets::require_arg(entry.name(), "id", id)?;
-            validate_shots_and_qpus(shots, n_qpus)?;
-            selection.validate_allocation()?;
-            validate_id(&id)?;
-            Ok(id)
+            let checked = checked(id)?;
+            validate_id(&checked.id)?;
+            Ok(checked)
         }
     }
 }
@@ -227,8 +250,9 @@ pub(super) fn reject_foreign_circuit(
     Ok(())
 }
 
-/// The [`BackendConfig`] the run goes to: `selection` resolved with `options`
-/// and mapped by [`build_backend_config`], with the run's resolved `seed`
+/// The [`BackendConfig`] the run goes to: `selection` resolved with the
+/// `allocation` [`check_arguments`] checked and `options`, and mapped by
+/// [`build_backend_config`], with the run's resolved `seed`
 /// checked against it ([`check_seed_for_backend`]: below `2^63` on Aer and
 /// CUNQA, #393). When that is the native simulator, its gate-parallel
 /// threshold is calibrated here, lazily, before the backend is built (#351);
@@ -236,10 +260,11 @@ pub(super) fn reject_foreign_circuit(
 pub(super) fn backend_config(
     py: Python<'_>,
     selection: Selection,
+    allocation: Allocation,
     options: Option<OptionsArg>,
     seed: Option<u64>,
 ) -> PyResult<BackendConfig> {
-    let target = selection.resolve(options.map(OptionsArg::into_inner))?;
+    let target = selection.resolve(allocation, options.map(OptionsArg::into_inner))?;
     let config = build_backend_config(target)?;
     check_seed_for_backend(seed, &config)?;
     if matches!(config, BackendConfig::LocalNative { .. }) {
@@ -273,14 +298,37 @@ pub(super) fn execution_config(
 /// Create the backend `config` selects and a single-run scheduler over it,
 /// with `planner`, or the backend's default planner when `None`, paired and
 /// checked up front. Creating the backend is what requests a CUNQA
-/// allocation, so every argument check comes before this.
+/// allocation, so every argument check comes before this. In tests, each
+/// call counts as one attempt to build a backend on its thread, failed ones
+/// included, which `take_backend_builds` reads.
 pub(super) fn scheduler(
     config: &ExecutionConfig,
     planner: Option<Arc<dyn Planner>>,
 ) -> Result<Scheduler, InfrastructureError> {
+    #[cfg(test)]
+    BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
     let backend = Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?;
     let resources = Resources::new(backend, planner, Arc::new(config.run_params()))?;
     Ok(Scheduler::ephemeral(resources))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The backends [`scheduler`] has tried to build on this thread, counted
+    /// before each attempt, so a backend that fails to build (the sentinel of
+    /// the entry-point tests) counts too. The sentinel counts only its own
+    /// builds, so this count is what shows that a rejection on the native
+    /// backend or QMIO came before any backend. Thread-local, so tests
+    /// running in parallel do not see each other's builds; `py.detach` runs
+    /// its closure on the calling thread.
+    static BACKEND_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The backends [`scheduler`] has tried to build on this thread since the
+/// last call, which resets the count.
+#[cfg(test)]
+pub(super) fn take_backend_builds() -> usize {
+    BACKEND_BUILDS.replace(0)
 }
 
 #[cfg(test)]
@@ -307,8 +355,8 @@ mod tests {
                 fusion: None,
                 // Required for training on the string path, refused next to a
                 // target.
-                nodes: target.is_none().then_some(1),
-                cores_per_qpu: target.is_none().then_some(1),
+                nodes: target.is_none().then(|| UnsignedArg::of(1)),
+                cores_per_qpu: target.is_none().then(|| UnsignedArg::of(1)),
                 walltime: None,
             },
         )
@@ -425,30 +473,35 @@ mod tests {
     #[test]
     fn the_run_id_prefix_is_the_callers_id_or_generated() {
         Python::initialize();
+        let of = UnsignedArg::of;
+        let id_of = |entry, selection: &Selection, shots, n_qpus, id: Option<&str>| {
+            check_arguments(
+                entry,
+                selection,
+                &of(shots),
+                &of(n_qpus),
+                id.map(str::to_owned),
+            )
+            .map(|checked| checked.id)
+        };
         let run = selection(Entry::Run, None, Some("local"), "aer");
-        assert_eq!(
-            check_arguments(Entry::Run, &run, 8, 3, None).unwrap(),
-            "run_3_local"
-        );
+        assert_eq!(id_of(Entry::Run, &run, 8, 3, None).unwrap(), "run_3_local");
         let predict = selection(Entry::QmlPredict, None, Some("cunqa"), "aer");
         assert_eq!(
-            check_arguments(Entry::QmlPredict, &predict, 8, 2, None).unwrap(),
+            id_of(Entry::QmlPredict, &predict, 8, 2, None).unwrap(),
             "predict_2_cunqa"
         );
         let train = selection(Entry::Train, None, Some("local"), "aer");
         assert_eq!(
-            check_arguments(Entry::Train, &train, 8, 1, Some("run1".to_string())).unwrap(),
+            id_of(Entry::Train, &train, 8, 1, Some("run1")).unwrap(),
             "run1"
         );
         // `shots` before the `id` charset; a missing `id` before both.
-        let err = check_arguments(Entry::Train, &train, 0, 1, Some("a b".to_string()))
-            .expect_err("shots=0 is rejected");
+        let err = id_of(Entry::Train, &train, 0, 1, Some("a b")).expect_err("shots=0 is rejected");
         crate::exceptions::tests::assert_configuration_error(&err, "shots must be >= 1, got 0");
-        let err = check_arguments(Entry::Train, &train, 8, 1, Some("a b".to_string()))
-            .expect_err("a space is rejected");
+        let err = id_of(Entry::Train, &train, 8, 1, Some("a b")).expect_err("a space is rejected");
         crate::exceptions::tests::assert_configuration_error(&err, "invalid character ' '");
-        let err = check_arguments(Entry::QmlTrain, &train, 0, 1, None)
-            .expect_err("a missing id is rejected");
+        let err = id_of(Entry::QmlTrain, &train, 0, 1, None).expect_err("a missing id is rejected");
         assert_eq!(
             err.to_string(),
             "TypeError: train() missing 1 required positional argument: 'id'"
@@ -474,7 +527,10 @@ mod tests {
             let mut resolved_native = 0;
             let mut check = |selection: Selection, what: &str| {
                 let native = selection.names_native_backend();
-                let Ok(target) = selection.resolve(None) else {
+                let Ok(allocation) = selection.validate_allocation() else {
+                    return;
+                };
+                let Ok(target) = selection.resolve(allocation, None) else {
                     return;
                 };
                 let Ok(config) = build_backend_config(target) else {
@@ -506,8 +562,8 @@ mod tests {
                             sim_method: "automatic",
                             noise_model: None,
                             fusion: None,
-                            nodes: Some(1),
-                            cores_per_qpu: Some(1),
+                            nodes: Some(UnsignedArg::of(1)),
+                            cores_per_qpu: Some(UnsignedArg::of(1)),
                             walltime: None,
                         };
                         if let Ok(selection) = select(entry, args) {
@@ -535,6 +591,86 @@ mod tests {
             // Per entry point: the three native aliases on `local` and the
             // typed `Native`. Fewer would mean the loop above checked nothing.
             assert_eq!(resolved_native, 2 * 4);
+        });
+    }
+
+    /// The order of [`check_arguments`] with integers out of range, read from
+    /// Python as the entry points read them: `shots`, then `n_qpus`, then
+    /// `nodes`, then `cores_per_qpu`, each refused by its range at the place
+    /// of its `0`, and a negative `nodes` in the words of `0`'s refusal on
+    /// `cunqa` only. A refusal returns no [`Allocation`], so no target can be
+    /// resolved from an unchecked value.
+    #[test]
+    fn out_of_range_integers_are_refused_in_order_before_any_allocation() {
+        Python::initialize();
+        Python::attach(|py| {
+            let read = |source: &str| {
+                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
+                    .unwrap()
+                    .extract::<UnsignedArg<u32>>()
+                    .unwrap()
+            };
+            let message = |infrastructure: &str,
+                           shots: &str,
+                           n_qpus: &str,
+                           nodes: &str,
+                           cores_per_qpu: &str| {
+                let selection = select(
+                    Entry::Run,
+                    TargetArgs {
+                        target: None,
+                        infrastructure: Some(infrastructure.to_owned()),
+                        backend: "aer",
+                        sim_method: "automatic",
+                        noise_model: None,
+                        fusion: None,
+                        nodes: Some(read(nodes)),
+                        cores_per_qpu: Some(read(cores_per_qpu)),
+                        walltime: Some("soon".to_owned()),
+                    },
+                )
+                .expect("the selection does not check the integers");
+                let err =
+                    check_arguments(Entry::Run, &selection, &read(shots), &read(n_qpus), None)
+                        .err()
+                        .expect("refused");
+                let text = err.value(py).to_string();
+                crate::exceptions::tests::assert_configuration_error(&err, &text);
+                text
+            };
+            assert_eq!(
+                message("cunqa", "-1", "-1", "-1", "-1"),
+                "shots must be >= 1, got -1"
+            );
+            assert_eq!(
+                message("cunqa", "0", "2**32", "-1", "-1"),
+                "shots must be >= 1, got 0"
+            );
+            assert_eq!(
+                message("cunqa", "1", "2**32", "-1", "-1"),
+                "n_qpus must be at most 4294967295, got 4294967296"
+            );
+            assert_eq!(
+                message("cunqa", "1", "1", "-1", "2**32"),
+                "nodes must be >= 1 for the 'cunqa' infrastructure, got -1"
+            );
+            assert_eq!(
+                message("local", "1", "1", "-1", "2**32"),
+                "nodes must be an integer >= 0, got -1"
+            );
+            assert_eq!(
+                message("cunqa", "1", "1", "0", "2**32"),
+                "nodes must be >= 1 for the 'cunqa' infrastructure, got 0"
+            );
+            assert_eq!(
+                message("local", "1", "1", "0", "2**32"),
+                "cores_per_qpu must be at most 4294967295, got 4294967296"
+            );
+            // The largest values pass their ranges: `walltime` is next.
+            assert!(
+                message("cunqa", "2**32 - 1", "2**32 - 1", "2**32 - 1", "2**32 - 1")
+                    .contains("walltime"),
+            );
         });
     }
 }

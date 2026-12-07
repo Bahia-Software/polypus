@@ -272,12 +272,12 @@ next ask(), took ... Raise `walltime` or lower the max_evaluations.").
 
 ### Cancellation
 
-Three things interact, by design:
+Four things interact, by design:
 
-1. **Between waves (cooperative).** A wave (one `run_circuits` call) is *atomic*.
-   The `Planner` checks a `CancelToken` and runs a host-interrupt guard *between*
-   waves, so a Ctrl+C or a cooperative cancel takes effect at the next wave
-   boundary. You get this for free.
+1. **Between waves (cooperative).** The `Planner` checks a `CancelToken` and runs
+   a host-interrupt guard *between* waves (a wave is one `run_circuits` or
+   `run_shots_distributed` call), so a Ctrl+C or a cooperative cancel takes effect
+   at the next wave boundary. You get this for free.
 2. **A call aborted by a signal → `BackendError::Aborted`.** If your backend can
    tell that its in-flight call was interrupted by an external signal — the clearest
    case is a subprocess worker that catches a terminal Ctrl+C delivered to the
@@ -295,22 +295,45 @@ Three things interact, by design:
    blocked call unblocks and returns (typically `Aborted`). Polling a token from
    inside the blocked call cannot work — the thread never reaches a poll point — which
    is why this is a separate, asynchronous hook. Both default to no-op/`false`, so the
-   four built-in backends spawn no watcher thread and are unchanged.
+   four built-in backends spawn no scheduler watcher thread.
 
-   > **What triggers `cancel()` today.** The watcher lives in
-   > `Scheduler::run_cancellable` and fires when the run's `CancelToken` is
-   > **explicitly cancelled** — i.e. someone holding the token calls `.cancel()` from
-   > another thread. That is a **programmatic** path, available to a Rust embedder.
-   > **Polypus does not currently expose a cancellation handle from Python**, so a
-   > `pip install polypus` user cannot trigger this path; it is groundwork for a
-   > future Python cancel API, not a user-facing feature of this phase.
+   > **What triggers this watcher.** It lives in `Scheduler::run_cancellable` and
+   > fires when the run's `CancelToken` is **explicitly cancelled** — i.e. someone
+   > holding the token calls `.cancel()` from another thread. That is a
+   > **programmatic** path, available to a Rust embedder. **Polypus does not
+   > currently expose a cancellation handle from Python**, so a
+   > `pip install polypus` user cannot trigger this path.
    >
-   > The watcher deliberately does **not** try to detect a raw Ctrl+C itself: the
+   > This watcher deliberately does **not** try to detect a raw Ctrl+C itself: the
    > host-interrupt guard is CPython's `PyErr_CheckSignals`, which is a guaranteed
-   > no-op on any non-main thread, and the watcher runs on a spawned thread. A
-   > terminal Ctrl+C instead reaches a subprocess backend directly through the OS
-   > process group (mechanism 2 above) and comes back as `Aborted` →
-   > `KeyboardInterrupt`.
+   > no-op on any non-main thread, and the watcher runs on a spawned thread. It also
+   > sleeps 50 ms between checks and is joined when the run ends, so it can add up
+   > to 50 ms to every run. A terminal Ctrl+C reaches a subprocess backend directly
+   > through the OS process group (mechanism 2 above); for a backend whose calls
+   > run in this process, mechanism 4 below is the one that sees it.
+4. **Inside a wave — `fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool`.**
+   If a call can run for long and your `cancel` can stop it (mechanism 3),
+   override this to return `true` for the waves worth watching; it is asked once
+   per wave, with that wave's tasks. When it is `true` and the run's
+   `CancelToken` carries a host-interrupt guard that can see an interrupt from
+   the calling thread (the Polypus edge's guard can on Python's main thread,
+   where Ctrl+C is delivered), the planner makes the wave's call on a scoped
+   thread and polls the token from the calling thread every 25 ms. On a
+   Ctrl+C it calls your `cancel()` once, waits for the call to return, and ends
+   the run with the interrupt's own error (`KeyboardInterrupt` in Python), whatever
+   your call returned; on a cooperative cancel, with `Cancelled`. The thread is
+   joined before the planner moves on, a panic in your call reaches the caller as
+   itself, and the worker wakes the calling thread as it ends, so a short wave
+   does not wait for a poll. Watching costs a thread created and joined per
+   wave (ADR 0010 has the measurement), so answer `false` for waves too short
+   to matter. Only
+   opt in if your calls may run on a thread other than the caller's (a backend
+   that must run Python on the caller's thread, as the Aer and CUNQA backends
+   do, must not). The default is `false`. QMIO asks for every wave (it abandons
+   the request, never resending one that may have reached the QPU); the native
+   backend asks for a wave whose estimated work makes that cost negligible (its
+   simulations stop at their next checkpoint). See
+   [ADR 0010](adr/0010-planner-watches-interrupts-mid-wave.md).
 
 ## Registering a backend from Rust
 
@@ -624,8 +647,9 @@ Two paths reach the worker, and both end the run as `KeyboardInterrupt`:
   FFI edge raises as `KeyboardInterrupt`. This works for a `pip install polypus`
   user today.
 - **Programmatic cancel (Rust embedder / future work).** `SubprocessBackend` sets
-  `wants_cancel_watcher() == true`, so a cancellable run spawns the planner watcher
-  (see [Cancellation](#cancellation) above). If someone holding the run's
+  `wants_cancel_watcher() == true`, so a cancellable run spawns the scheduler's
+  watcher (see [Cancellation](#cancellation) above; it does not opt into
+  `interrupts_mid_wave`, since the terminal's Ctrl+C already reaches its worker). If someone holding the run's
   `CancelToken` calls `.cancel()` from another thread, the watcher calls `cancel()`,
   which sends the worker `SIGINT` via `nix::sys::signal::kill` (no `unsafe`); the
   worker aborts, replies `aborted`, and stays alive and reusable, and the run ends as

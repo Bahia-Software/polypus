@@ -108,17 +108,31 @@ boundary stays out-of-process and explicit; see
   themselves need to acquire it: release it first with
   `Python::attach(|py| py.detach(...))`. Ignoring this deadlocks: the waiting
   thread holds the GIL that every worker is blocked trying to acquire. This is
-  why the entry points (`train`, `qml.train`, `run_quantum_circuit`) run
-  `Scheduler::run_cancellable` inside `py.detach`: the Python-backed pieces
-  below it (the Aer and CUNQA backends, Python cost callbacks, a
-  `polypus.External` optimizer's `ask()` and `tell()`, the training
-  `callback` of `train`, `qml.train` and `Model.fit`) attach on their own,
-  on whichever thread evaluates them. Each of those attaches is a *fresh*
-  one (`detach` resets the thread's attachment), so each goes through
-  `attach_or` and turns an unreachable interpreter into the typed
+  why every entry point (`run_quantum_circuit`, `train`, `qml.train`,
+  `qml.predict`, `Model.fit`, `TrainedModel.predict` and `run`, and the QML
+  primitives `qml.expval`, `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`)
+  keeps the whole life of the backend its `infrastructure` selects inside one
+  `py.detach`: the backend is created, run (`Scheduler::run_cancellable`, or
+  the primitives' block runner), closed and dropped there, its error paths
+  included. Only the conversion of the result to Python, the closing of the
+  call trace and the end-of-run records stay outside, with the GIL. Two kinds
+  of wait sit in that life. A backend's construction, `close` or `Drop` may
+  wait for a thread of its own that attaches, or that logs while
+  `polypus.log_to_python()` is installed, since that sink attaches (§9); a
+  backend registered with `register_backend` may do any of these, so creating,
+  closing or dropping it with the GIL held can deadlock (#657). And the
+  Python-backed pieces below `run_cancellable` (the Aer and CUNQA backends,
+  Python cost callbacks, a `polypus.External` optimizer's `ask()` and
+  `tell()`, the training `callback` of `train`, `qml.train` and `Model.fit`)
+  attach on their own, on whichever thread evaluates them. Each of those
+  attaches is a *fresh* one (`detach` resets the thread's attachment), so each
+  goes through `attach_or` and turns an unreachable interpreter into the typed
   `InterpreterUnavailable` error, never a panic or a hang (§9). The one attach
-  that cannot fail this way, `BackendConfig::clone` with a noise model, is never
-  called while detached.
+  that cannot fail this way, `BackendConfig::clone` with a noise model, is
+  never called while detached. With `exact=True`, `TrainedModel.predict` and
+  `run` build and drop their in-process native simulator with the GIL held,
+  and `Model.fit` builds its own with the GIL held: it starts no thread and
+  has nothing to close.
 - **Releasing the GIL does not by itself process signals.** `detach`
   lets other Python threads run, but a pending SIGINT (Ctrl+C) is turned into a
   `KeyboardInterrupt` only when the **main thread** runs Python bytecode or when
@@ -129,7 +143,9 @@ boundary stays out-of-process and explicit; see
   whole `optimize()` call, and the `Planner` runs a **host-interrupt check**
   between execution waves (inside `execute`) — the one place that boundary now
   lives, so both the VQC and QML oracles stay interruptible without their own
-  signal loop.
+  signal loop. For a backend that can stop a call in flight (native, QMIO) the
+  planner also runs it *during* a long enough wave, from the calling thread
+  (below).
   - **The `Planner` itself no longer names `py.check_signals()` — it moved to the
     edge.** The planner and all its types now live in the pyo3-free
     `polypus-backend` crate, so between waves it calls a small injected guard, the
@@ -146,6 +162,28 @@ boundary stays out-of-process and explicit; see
     token (`Scheduler::run`) and the check is a no-op — which is why `run` is
     documented as **not** interruptible and is never used on a Python-facing
     path.
+  - **Inside a wave, the planner watches from the calling thread (issue #438,
+    ADR 0010).** While a wave runs, the calling thread — the one
+    `check_signals` serves — is blocked inside the backend's call (the native
+    simulation runs on rayon's threads; QMIO's request is driven by `block_on`
+    until its reply or timeout), so it never reaches a poll. For a wave the
+    backend asks to be watched
+    (`QuantumBackend::interrupts_mid_wave`, asked per wave with its tasks: every
+    QMIO wave, and a native one whose estimated work makes the cost of watching
+    it negligible; never Aer or CUNQA, whose Python must stay on the
+    calling thread to process signals), the
+    planner makes the wave's call on a scoped thread (`std::thread::scope`,
+    joined before it moves on; a panic is resumed on the caller) and polls the
+    token from the calling thread every 25 ms. On a Ctrl+C it calls
+    `QuantumBackend::cancel()` — the native backend stops its simulations at
+    their next checkpoint, QMIO abandons its request without resending it — and
+    raises the consumed `KeyboardInterrupt`, never the backend's error; on a
+    cooperative cancel, `Cancelled`. The worker unparks the calling thread as it
+    ends, so a short wave does not wait for a poll. It watches only where the
+    guard can see a signal: `Interrupt::can_observe_on_current_thread`, which
+    `SignalInterrupt` answers `true` on Python's main thread only (recorded at
+    module initialisation). A run on another thread makes no attach during a
+    wave, as before; the between-wave poll is unchanged everywhere.
   The resulting `PyErr` — a `KeyboardInterrupt`, or an error raised by the user
   `expectation_function` / variance callback / `polypus.External` optimizer's
   `ask()` or `tell()` (which also call `py.check_signals()` before the user's
@@ -217,7 +255,8 @@ boundary stays out-of-process and explicit; see
 - The same discipline applies to `run_quantum_circuit`: it releases the GIL
   around the whole `scheduler.run_cancellable(flow, &token)` call, where `token`
   carries the edge's `SignalInterrupt` guard; the `Planner` runs that guard between
-  execution waves (in `execute`), and the counts are converted to a Python object
+  execution waves (in `execute`) and, from the main thread, during a QMIO wave
+  or a long enough native one, and the counts are converted to a Python object
   back at the edge — GIL re-acquired — only after the run returns. A pending Ctrl+C surfaces there as a `KeyboardInterrupt`
   propagated verbatim through the function's `Result`, never swallowed or retyped.
 - `statevector` follows the same rule at a smaller scale: it releases the GIL
@@ -634,7 +673,8 @@ and CUNQA `run_circuits`, `LocalBackend::capabilities_for`, CUNQA's `raise_qpus`
 parameter binding, `PyCallbackObservable`, the supervised objectives,
 `PyVarianceOracle`, the External bridge (`PyAskTell`), the training callback
 (`PyTrainObserver`, which calls `py.check_signals()` before the user's code, as
-`PyAskTell` does) and the planner's between-wave guard (`SignalInterrupt`). The
+`PyAskTell` does) and the planner's interrupt guard (`SignalInterrupt`, polled
+between waves and, from the main thread, during a watched one). The
 `attach_or` "unavailable" branch of each of these sites returns
 `polypus_infrastructure::InterpreterUnavailable` (in `attach.rs`), an error that
 holds nothing from Python and so can be formatted, logged or dropped anywhere.
@@ -723,14 +763,13 @@ calibration: `AUTOCALIBRATION` in `bindings/calibration.rs` (its `call_once`
 runs inside `py.detach`) and the calibration cache's file lock (only
 `calibrate_and_cache` takes it, which the bindings call detached, and the wait
 gives up after `LOCK_TIMEOUT`). Releasing the guard first is also what keeps a
-slow sink from stalling every other thread that needs the lock. One known gap
-remains, in the `qmio` feature only: `QmioBackend::close` (a `block_on`) and the
-drop of its Tokio runtime can run with the GIL held while `zeromq`'s tasks log
-from the runtime's worker threads, so with the Python bridge installed that
-close can hang; `docs/guide/running.md` documents it. CI runs the Python
-suite once more with the bridge installed at `DEBUG` (the `logging bridge` leg
-of `python-tests`), so a record emitted under such a lock, on a path the suite
-covers, hangs that leg until its timeout fails it.
+slow sink from stalling every other thread that needs the lock. A backend's
+construction, `close` and `Drop` are such waits too, whenever its own threads
+log or attach, which is why the entry points create, run, close and drop every
+backend while detached (§3). CI runs the Python suite once more with the
+bridge installed at `DEBUG` (the `logging bridge` leg of `python-tests`), so a
+record emitted under such a lock, on a path the suite covers, hangs that leg
+until its timeout fails it.
 
 **Performance.** Don't optimize prematurely; justify any
 performance/readability trade-off. Any claimed performance improvement is
@@ -760,7 +799,8 @@ the §2 `pyo3` bans.
 
 - [ ] Does the affected crate respect its PyO3/Python boundary? (§2)
 - [ ] If it touches `polypus`: is the GIL released before waiting on workers?
-      Is binding/computation still GIL-free? (§3)
+      Does every entry point create, run, close and drop its backend inside
+      `py.detach`? Is binding/computation still GIL-free? (§3)
 - [ ] If it touches the simulator: statevector normalized, gates unitary, and
       parallel == sequential with tests? (§4)
 - [ ] Deterministic given a seed? (§4)

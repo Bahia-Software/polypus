@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use pyo3::prelude::*;
 
+use super::backend_config::{checked_dimensions, checked_seed};
 use super::callback::validate_callback;
-use super::extract::{extract_circuit_source, extract_cost_observable};
+use super::extract::{extract_circuit_source, extract_cost_observable, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     check_rotosolve_circuit, is_rotosolve, method_from_pyclass, training_observer,
@@ -18,7 +19,9 @@ use super::results::{finish_optimization, log_training_start};
 use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
 use super::{call_trace, python_log, python_version};
 use crate::evaluation::{CircuitSource, OracleErrorSlot, VqcOracleFactory};
+use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
+use crate::infrastructure::InfrastructureError;
 use crate::orchestration::trace::{TraceFlow, TraceHeader};
 use crate::orchestration::TrainFlow;
 
@@ -75,12 +78,12 @@ use crate::orchestration::TrainFlow;
 /// highest re-evaluated value (`best_params` on a tie) and `final_fitness`
 /// that value; both are `None` without it, and `best_params`, `best_fitness`
 /// and `fitness_history` are the same with and without it, seeded runs
-/// included (contract C-5). It must be an integer `>= 1`, checked before
-/// anything runs: a smaller one raises `ValueError`, and a value that is not
-/// an integer (a `bool` or a `float` too) `TypeError`, as `shots` does. The batch is sent
-/// whatever stopped the optimizer, but not after an error or an interrupt; it
-/// is not part of the CUNQA walltime projection, and if it fails, `train`
-/// raises as for any batch.
+/// included (contract C-5). It must be an integer from 1 to 4294967295,
+/// checked before anything runs: another one raises `ValueError`, and a value
+/// that is not an integer (a `bool` or a `float` too) `TypeError`, as `shots`
+/// does. The batch is sent whatever stopped the optimizer, but not after an
+/// error or an interrupt; it is not part of the CUNQA walltime projection, and
+/// if it fails, `train` raises as for any batch.
 ///
 /// `callback` (keyword-only, default `None`) is called once per iteration of
 /// the optimizer, `iterations_run` times in all, with a read-only
@@ -128,6 +131,11 @@ use crate::orchestration::TrainFlow;
 /// `nodes` and `cores_per_qpu` size the SLURM allocation and are consumed only
 /// by `infrastructure="cunqa"`; `local`/`qmio` accept but ignore them. For
 /// `cunqa` both must be `>= 1` (a zero is meaningless to SLURM and rejected).
+/// `shots`, `n_qpus`, `dimensions`, `nodes`, `cores_per_qpu` and `seed` are
+/// integers (contract C-11): a negative one, or one above 4294967295 (2⁶⁴ − 1
+/// for `seed`), raises `polypus.ConfigurationError` naming it, before anything
+/// runs, and a `bool` or another type `TypeError`. A NumPy integer is the
+/// integer it holds.
 /// `walltime` (default `"10:00:00"`) is the SLURM walltime of the CUNQA QPUs,
 /// also `cunqa` only: `"HH:MM:SS"` (hours may exceed 24, e.g. `"48:00:00"`;
 /// `D-HH:MM:SS` is rejected), otherwise `ValueError` before any QPU is requested.
@@ -170,23 +178,23 @@ use crate::orchestration::TrainFlow;
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
-    shots: u32,
-    n_qpus: u32,
-    dimensions: u32,
+    shots: UnsignedArg<u32>,
+    n_qpus: UnsignedArg<u32>,
+    dimensions: UnsignedArg<u32>,
     expectation_function: Bound<'py, PyAny>,
     infrastructure: Option<String>,
-    nodes: Option<u32>,
-    cores_per_qpu: Option<u32>,
+    nodes: Option<UnsignedArg<u32>>,
+    cores_per_qpu: Option<UnsignedArg<u32>>,
     id: Option<String>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     fusion: Option<bool>,
     options: Option<OptionsArg>,
     walltime: Option<String>,
     initial_point: Option<Vec<f64>>,
-    final_shots: Option<Bound<'py, PyAny>>,
+    final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     trace: Option<PathBuf>,
     target: Option<Bound<'py, PyAny>>,
@@ -209,7 +217,10 @@ pub fn train<'py>(
         },
     )?;
     let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
-    let id = prepare::check_arguments(Entry::Train, &selection, shots, n_qpus, id)?;
+    let checked = prepare::check_arguments(Entry::Train, &selection, &shots, &n_qpus, id)?;
+    let (id, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
+    // An explicit seed within a `u64` (C-11), before it is resolved.
+    let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Resolve the seed that drives the optimizer's RNG (contract C-7): explicit
     // kwarg > optimizer object's `seed` field > fresh OS entropy. Unlike
     // `run_quantum_circuit`, a seed is always meaningful here — it seeds the
@@ -217,12 +228,14 @@ pub fn train<'py>(
     // `ExecutionConfig::seed` so the native backend's shot sampling becomes
     // deterministic too, making a native-backend training run fully reproducible.
     let effective_seed = resolve_optimizer_seed(seed, method_seed(&method), random_seed)?;
+    // `dimensions` within a `u32` (C-11), right before its first use.
+    let dimensions = checked_dimensions(&dimensions)?;
     // Native circuits know their parameter count — catch a mismatch with the
     // requested optimisation dimensions before any QPU work starts.
     let circuit_source = extract_circuit_source(&qc);
     if let Some(num_params) = circuit_source.num_params() {
         if num_params != dimensions as usize {
-            return Err(crate::exceptions::configuration_error(format!(
+            return Err(configuration_error(format!(
                 "dimensions ({dimensions}) does not match the circuit's free parameters ({num_params})"
             )));
         }
@@ -246,8 +259,13 @@ pub fn train<'py>(
     // As in `run_quantum_circuit`: the native backend's simulator resolves the
     // gate-parallel threshold, so it is calibrated lazily before it is built
     // (#351).
-    let backend_config =
-        prepare::backend_config(qc.py(), selection, options, Some(effective_seed))?;
+    let backend_config = prepare::backend_config(
+        qc.py(),
+        selection,
+        checked.allocation,
+        options,
+        Some(effective_seed),
+    )?;
     // Suffix the caller-supplied `id` with a UUID v4 so two concurrent training
     // runs sharing the same `id` never collide on the SLURM family/allocation,
     // temp files or log streams named by ExecutionConfig::id (#75, mirroring
@@ -306,11 +324,6 @@ pub fn train<'py>(
         seed: Some(effective_seed),
     };
     let tracer = py.detach(|| call_trace::open(trace, header));
-    // Pair the backend with its default planner (the atomic-wave SequentialPlanner)
-    // and validate the pairing up front.
-    let scheduler = prepare::scheduler(&config, None)
-        .map_err(crate::exceptions::infrastructure_error_to_pyerr)
-        .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     let flow = TrainFlow {
         factory: VqcOracleFactory {
             circuit: circuit_source,
@@ -327,13 +340,29 @@ pub fn train<'py>(
     };
     // Release the GIL for the whole optimization: parameter binding and native
     // simulation are GIL-free, so holding it would stall every other Python
-    // thread and (with the Planner's between-wave check_signals) keep Ctrl+C from
-    // taking effect until the run ends. See docs/ENGINEERING.md §3. The run token
+    // thread and (with the Planner's check_signals) keep Ctrl+C from taking
+    // effect until the run ends. See docs/ENGINEERING.md §3. The run token
     // carries the `check_signals`-backed interrupt guard the pyo3-free planner
-    // calls between waves, so Ctrl+C still aborts at the next wave boundary.
+    // calls between waves and, from the main thread, every 25 ms during a
+    // QMIO wave or a native one long enough to be watched, so Ctrl+C stops
+    // even a long wave.
+    // The backend lives entirely inside that `detach`, created, run, closed and
+    // dropped there, as in `run_quantum_circuit`: its `close` or `Drop` may wait
+    // for a thread that attaches or logs, and with `polypus.log_to_python()`
+    // logging attaches, so holding the GIL there would deadlock (#657).
     let token = interruptible_token();
-    let result = py.detach(|| scheduler.run_cancellable(flow, &token));
-    scheduler.close();
+    let result = py.detach(|| -> Result<_, InfrastructureError> {
+        // Pair the backend with its default planner (the wave-by-wave
+        // SequentialPlanner) and validate the pairing up front.
+        let scheduler = prepare::scheduler(&config, None)?;
+        let out = scheduler.run_cancellable(flow, &token);
+        scheduler.close();
+        Ok(out)
+    });
+    // A backend that could not be created closes the trace as an error (C-12).
+    let result = result
+        .map_err(crate::exceptions::infrastructure_error_to_pyerr)
+        .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     let out = finish_optimization(py, result, effective_seed, effective_id, start);
     call_trace::close(py, tracer.as_ref(), &out);
     out
