@@ -1,0 +1,5 @@
+# Versions used to generate fci_energies.csv (Python 3.11).
+pyscf==2.15.1
+numpy==2.4.6
+scipy==1.17.1
+h5py==3.16.0

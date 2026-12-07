@@ -8,9 +8,10 @@
 //! # Limitations
 //!
 //! - **s orbitals only.** p and d orbitals need higher Boys functions and
-//!   angular factors that are not implemented. Molecules beyond H₂-like
-//!   systems (e.g. LiH, H₂O) enter through FCIDUMP files
-//!   ([`super::Fcidump`], issue #535), not through this engine.
+//!   angular factors that are not implemented. STO-3G data is built in for H
+//!   and He ([`super::Molecule`]); molecules with heavier atoms (e.g. LiH,
+//!   H₂O) enter through FCIDUMP files ([`super::Fcidump`], issue #535), not
+//!   through this engine.
 //! - Units are atomic: positions in bohr, energies in hartree.
 
 use crate::error::PhysicsError;
@@ -19,7 +20,10 @@ use std::f64::consts::PI;
 /// STO-3G exponents of the hydrogen 1s orbital (Slater exponent ζ = 1.24).
 const STO3G_H_EXPONENTS: [f64; 3] = [3.425_250_91, 0.623_913_73, 0.168_855_40];
 
-/// STO-3G contraction coefficients of the 1s orbital.
+/// STO-3G exponents of the helium 1s orbital (Slater exponent ζ = 1.69).
+const STO3G_HE_EXPONENTS: [f64; 3] = [6.362_421_39, 1.158_923_00, 0.313_649_79];
+
+/// STO-3G contraction coefficients of the 1s orbital (H and He).
 const STO3G_1S_COEFFICIENTS: [f64; 3] = [0.154_328_97, 0.535_328_14, 0.444_634_54];
 
 /// Below this argument `F₀` uses its Taylor series `1 − t/3 + t²/10`
@@ -95,6 +99,18 @@ impl ContractedGaussian {
     /// [`PhysicsError::InvalidIntegrals`] if a coordinate is not finite.
     pub fn sto3g_hydrogen_1s(center: [f64; 3]) -> Result<Self, PhysicsError> {
         let primitives: Vec<(f64, f64)> = STO3G_H_EXPONENTS
+            .into_iter()
+            .zip(STO3G_1S_COEFFICIENTS)
+            .collect();
+        Self::new(center, &primitives)
+    }
+
+    /// The STO-3G helium 1s orbital centred at `center` (bohr).
+    ///
+    /// # Errors
+    /// [`PhysicsError::InvalidIntegrals`] if a coordinate is not finite.
+    pub fn sto3g_helium_1s(center: [f64; 3]) -> Result<Self, PhysicsError> {
+        let primitives: Vec<(f64, f64)> = STO3G_HE_EXPONENTS
             .into_iter()
             .zip(STO3G_1S_COEFFICIENTS)
             .collect();

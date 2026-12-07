@@ -32,6 +32,7 @@ Rules of the road:
 | C-10 | OpenQASM 3 profile | `polypus-circuit` `tests/qasm3.rs` + `polypus-sim` `tests/qasm3_semantics.rs` + `tests/python/test_qasm3*.py` + `fuzz/fuzz_targets/from_qasm3.rs` | ✅ present | — |
 | C-11 | Native QML (problem ↔ oracle, expectation Jacobian, quantum kernel, `polypus.qml.Model`, `qml.expval`/`qml.jacobian`/`qml.vjp`, `qml.kernel_matrix`, `polypus.torch.QuantumLayer`) | `polypus-qml` `tests/contracts.rs` + `tests/gradient_exactness.rs` + `tests/jacobian.rs` + `tests/adjoint.rs` + `tests/kernel.rs` + `src/kernel.rs` + `src/model.rs` serde tests + `polypus-sim` `tests/adjoint.rs` + `polypus-infrastructure` `native.rs` adjoint and fidelity tests + `polypus-evaluation` `qml_oracle.rs` + the primitive tests in `crates/polypus/src/bindings/qml.rs` + `tests/python/test_qml_native*.py` + `tests/python/test_qiskit_execution_ints.py` + `tests/python/test_qml_adjoint.py` + `tests/python/test_torch_*.py` | ✅ present | the parameter-shift gradient was wrong for parameters shared across gates (convolution, pooling) until it shifted each occurrence (found when the native QML was brought onto `main`) |
 | C-12 | Call trace (`trace=` / `POLYPUS_CALL_TRACE`, JSON Lines v1) | `polypus-orchestration` `src/trace.rs`, `src/trace/decorators.rs`, `src/flow/trace_tests.rs`, `tests/conformance_with_trace.rs` + `polypus` `src/bindings/call_trace.rs` + `tests/python/test_call_trace*.py` (+ `tests/python/test_interrupt.py` `test_trace_on_interrupt` for Ctrl+C, and `tests/python/test_typing_stubs.py` `TestTraceType` for the stub type and the guide's example) | ✅ present | — |
+| C-13 | Molecule specification (`chemistry::Molecule`: atoms, charge, multiplicity → Hamiltonian and sector energy) | `polypus-physics` `tests/molecule_reference.rs` + the tests of `src/chemistry/molecule.rs` | ✅ present | the dense solver returned the minimum over every electron number, so an ion would get a neighbour's energy (H₂⁺ that of H₂); `Molecule` returns its sector's (#640) |
 
 ✅ means the listed test enforces the contract; a ⏳ contract would be
 specified but only review-enforced until its test lands (none today). Known
@@ -3887,3 +3888,60 @@ which validates every whole line against it.
   - `tests/python/test_interrupt.py`: `test_trace_on_interrupt` (h: Ctrl+C
     during a traced run closes its trace `cancelled`, a complete trace that
     validates against the schema).
+
+---
+
+## C-13 · Molecule specification (`polypus-physics` `chemistry::Molecule`)
+
+`Molecule::new(atoms, charge, multiplicity)` builds the STO-3G Hamiltonian of
+a molecule of H and He atoms and its exact energy. The Python bindings (#532)
+and the variational work on molecules build on these rules; a change to any of
+them changes every energy or qubit layout downstream.
+
+- **(a) Input and units.** An `Atom` is a chemical symbol (case-sensitive,
+  `"He"`) and a position in ångström. Positions become bohr with
+  `BOHR_RADIUS_ANGSTROM` (CODATA 2018); energies are in hartree. Only H and
+  He have built-in STO-3G data; heavier elements enter through FCIDUMP
+  (`chemistry::Fcidump`).
+- **(b) Sector.** `N = ΣZ − charge` electrons; multiplicity `M = 2S + 1`;
+  `(N↑, N↓) = ((N + M − 1)/2, (N − M + 1)/2)`, the component `M_S = S`, as
+  `Fcidump::sector` maps `MS2`.
+- **(c) Errors, never a panic.** `PhysicsError::InvalidSector`: a negative
+  `N`, `M = 0`, `M − 1` of another parity than `N`, `M − 1 > N`, or
+  `N↑ > K`. `InvalidMolecule`: no atoms, a coordinate that is not finite,
+  two atoms at the same position, a nuclear repulsion that is not finite.
+  `UnknownElement`: a symbol that is not an element. `UnsupportedOperation`:
+  an element other than H and He, more than `MAX_MOLECULE_ATOMS` (32) atoms,
+  or an overlap matrix whose smallest eigenvalue is below `1e-10`.
+- **(d) Orbitals and qubits.** Löwdin orbitals (`S^{-1/2}`), orbital `p` on
+  atom `p` in the order given. Spin-orbitals in block order: `p↑` is mode
+  `p`, `p↓` mode `p + K`; in Jordan–Wigner, qubit `q` is mode `q`. The
+  orbitals are not symmetry adapted, so `Molecule::tapered` finds the two
+  spin parities only and leaves `2K − 2` qubits.
+- **(e) Energy.** `Molecule::ground_energy` is the lowest eigenvalue of the
+  sector (b): a state of total spin `S' ≥ S`. The lowest eigenvalue of
+  `Molecule::qubit_hamiltonian` spans every electron number and is not the
+  molecule's energy (for H₂⁺ it is that of H₂).
+- **(f) `H2Molecule`.** It is the `Molecule` of two H atoms, neutral singlet,
+  over `σ = (L₁ + L₂)/√2` and `σ* = (L₁ − L₂)/√2` instead of the Löwdin
+  orbitals `L₁, L₂`; its integrals and qubit Hamiltonians are those it had
+  before `Molecule`.
+
+Enforcing tests:
+
+- `crates/polypus-physics/tests/molecule_reference.rs`:
+  `sector_energies_match_pyscf_fci` (a, b, e: H₂⁺ at six bond lengths, the
+  H₂ triplet, HeH⁺ and linear H₃⁺ against PySCF's FCI in
+  `reference-data/molecule-sto3g/`) and
+  `h2_cation_returns_the_sector_energy_not_the_full_space_minimum` (e);
+- `crates/polypus-physics/src/chemistry/molecule.rs`:
+  `sector_follows_charge_and_multiplicity` (b),
+  `invalid_input_is_rejected_with_a_clear_error` (c),
+  `lowdin_orbitals_of_h2_have_the_closed_form`, `orbitals_are_orthonormal`
+  and `tapered_hamiltonian_holds_the_sector_energy` (d),
+  `single_atoms_match_pyscf`, `positions_are_kept_in_angstrom` and
+  `energies_are_invariant_under_rigid_motion_and_atom_order` (a, e),
+  `h2_through_molecule_equals_h2_molecule` (f);
+- `crates/polypus-physics/src/chemistry/h2.rs`: its OpenFermion and PySCF
+  reference tests and
+  `short_bond_lengths_keep_only_the_symmetry_allowed_terms` (f).
