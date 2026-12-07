@@ -6,8 +6,11 @@ use std::time::Instant;
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict, PyModule};
 
+use super::backend_config::{checked_dimensions, checked_seed};
 use super::callback::validate_callback;
-use super::extract::{extract_cost_observable, extract_labels, extract_supervised_objective};
+use super::extract::{
+    extract_cost_observable, extract_labels, extract_supervised_objective, UnsignedArg,
+};
 use super::interrupt::interruptible_token;
 use super::observable::SampleCost;
 use super::optimizer::{
@@ -20,6 +23,7 @@ use super::results::{counts_to_pylist, finish_optimization, log_training_start, 
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
 use super::{python_log, qml};
 use crate::evaluation::{OracleErrorSlot, QmlObjective, QmlOracleFactory, QmlSource};
+use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::{BoundCircuit, Counts, InfrastructureError};
 use crate::orchestration::{RunCircuitFlow, TrainFlow};
@@ -165,6 +169,11 @@ fn bind_feature_rows<'py>(
 /// `nodes` and `cores_per_qpu` size the SLURM allocation and are consumed only
 /// by `infrastructure="cunqa"`; `local`/`qmio` accept but ignore them. For
 /// `cunqa` both must be `>= 1` (a zero is meaningless to SLURM and rejected).
+/// `shots`, `n_qpus`, `dimensions`, `nodes`, `cores_per_qpu` and `seed` are
+/// integers (contract C-11): a negative one, or one above 4294967295 (2⁶⁴ − 1
+/// for `seed`), raises `polypus.ConfigurationError` naming it, before anything
+/// runs, and a `bool` or another type `TypeError`. A NumPy integer is the
+/// integer it holds.
 /// `walltime` (default `"10:00:00"`) is the SLURM walltime of the CUNQA QPUs,
 /// also `cunqa` only: `"HH:MM:SS"` (hours may exceed 24, e.g. `"48:00:00"`;
 /// `D-HH:MM:SS` is rejected), otherwise `ValueError` before any QPU is requested.
@@ -214,23 +223,23 @@ pub fn qml_train<'py>(
     ansatz: Bound<'py, PyAny>,
     x_train: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
-    shots: u32,
-    n_qpus: u32,
-    dimensions: u32,
+    shots: UnsignedArg<u32>,
+    n_qpus: UnsignedArg<u32>,
+    dimensions: UnsignedArg<u32>,
     expectation_function: Bound<'py, PyAny>,
     infrastructure: Option<String>,
-    nodes: Option<u32>,
-    cores_per_qpu: Option<u32>,
+    nodes: Option<UnsignedArg<u32>>,
+    cores_per_qpu: Option<UnsignedArg<u32>>,
     id: Option<String>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     options: Option<OptionsArg>,
     walltime: Option<String>,
     y_train: Option<Bound<'py, PyAny>>,
     initial_point: Option<Vec<f64>>,
-    final_shots: Option<Bound<'py, PyAny>>,
+    final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     target: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
@@ -252,9 +261,12 @@ pub fn qml_train<'py>(
         },
     )?;
     let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
-    let id = prepare::check_arguments(Entry::QmlTrain, &selection, shots, n_qpus, id)?;
+    let checked = prepare::check_arguments(Entry::QmlTrain, &selection, &shots, &n_qpus, id)?;
+    let (id, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     // Native models have their own entry point (plan D4-R).
     qml::reject_native_pieces("train", &feature_map, &ansatz)?;
+    // An explicit seed within a `u64` (C-11), before it is resolved.
+    let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Same seed precedence as `train` (contract C-7): kwarg > optimizer field >
     // OS entropy. qml.train always runs on a Qiskit/Aer path (native rejected
     // below); this seed governs the optimizer's RNG and, since it's threaded
@@ -270,10 +282,11 @@ pub fn qml_train<'py>(
     // binding error inside the oracle. Catch it upfront, mirroring how `train`
     // validates `dimensions` against the circuit's parameter count (contract
     // C-8). `len()` calls `__len__`, working on Qiskit's ParameterView the same
-    // as on a list.
+    // as on a list. `dimensions` within a `u32` (C-11) first.
+    let dimensions = checked_dimensions(&dimensions)?;
     let num_ansatz_params = ansatz.getattr("parameters")?.len()?;
     if num_ansatz_params != dimensions as usize {
-        return Err(crate::exceptions::configuration_error(format!(
+        return Err(configuration_error(format!(
             "dimensions ({dimensions}) does not match the ansatz's free parameters ({num_ansatz_params})"
         )));
     }
@@ -345,7 +358,13 @@ pub fn qml_train<'py>(
     // `reject_foreign_circuit` above refused every native selection, so this
     // never calibrates the native threshold (pinned by `prepare`'s
     // `every_selection_that_resolves_to_the_native_backend_names_it`).
-    let backend_config = prepare::backend_config(py, selection, options, Some(effective_seed))?;
+    let backend_config = prepare::backend_config(
+        py,
+        selection,
+        checked.allocation,
+        options,
+        Some(effective_seed),
+    )?;
     // Suffix the caller-supplied `id` with a UUID v4 (see `train` and #75) so
     // concurrent qml.train runs sharing the same `id` never collide on the
     // SLURM family/allocation, temp files or log streams named by
@@ -431,7 +450,8 @@ pub fn qml_train<'py>(
 ///
 /// `nodes`, `cores_per_qpu` and `walltime` size the SLURM allocation and are
 /// consumed only by `infrastructure="cunqa"`, with the same rules as in
-/// [`run_quantum_circuit`]; `local` ignores them.
+/// [`run_quantum_circuit`]; `local` ignores them. `shots`, `n_qpus`, `nodes`,
+/// `cores_per_qpu` and `seed` are integers, read as there (contract C-11).
 /// With `infrastructure="cunqa"`, whose QPUs run Aer, `backend` must be `"aer"`
 /// (default) or `"AerSimulator"` and `noise_model` is not accepted; either one
 /// raises `ValueError` before any QPU is requested.
@@ -453,21 +473,21 @@ pub fn qml_train<'py>(
 /// `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` is required.
 // `nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=1, nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, *, target=None), text_signature = "(feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, *, target=None)")]
+#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, *, target=None), text_signature = "(feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, *, target=None)")]
 pub fn qml_predict<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
     x: Bound<'py, PyAny>,
     params: Vec<f64>,
-    shots: u32,
+    shots: UnsignedArg<u32>,
     infrastructure: Option<String>,
-    n_qpus: u32,
-    nodes: Option<u32>,
-    cores_per_qpu: Option<u32>,
+    n_qpus: UnsignedArg<u32>,
+    nodes: Option<UnsignedArg<u32>>,
+    cores_per_qpu: Option<UnsignedArg<u32>>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     walltime: Option<String>,
     target: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
@@ -489,7 +509,8 @@ pub fn qml_predict<'py>(
         },
     )?;
     let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
-    let id_prefix = prepare::check_arguments(Entry::QmlPredict, &selection, shots, n_qpus, None)?;
+    let checked = prepare::check_arguments(Entry::QmlPredict, &selection, &shots, &n_qpus, None)?;
+    let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     qml::reject_native_pieces("predict", &feature_map, &ansatz)?;
     // The model is a Qiskit circuit: neither the native backend nor QMIO runs it.
     prepare::reject_foreign_circuit(Entry::QmlPredict, &selection, true)?;
@@ -530,13 +551,21 @@ pub fn qml_predict<'py>(
         })
         .collect::<PyResult<_>>()?;
 
-    // Always simulated (qmio is rejected), so a seed always applies (contract C-7).
+    // Always simulated (qmio is rejected), so a seed always applies (contract
+    // C-7); an explicit one within a `u64` (C-11).
+    let seed = checked_seed(seed.as_ref(), configuration_error)?;
     let effective_seed = seed_or_entropy(seed, random_seed)?;
     let id = unique_id(&id_prefix)?;
     // predict has no `options=`; a `Registered` target brings its own. As in
     // `qml_train`, the native selections were refused above, so this never
     // calibrates the native threshold.
-    let backend_config = prepare::backend_config(py, selection, None, Some(effective_seed))?;
+    let backend_config = prepare::backend_config(
+        py,
+        selection,
+        checked.allocation,
+        None,
+        Some(effective_seed),
+    )?;
     let config = prepare::execution_config(
         id.clone(),
         shots,
