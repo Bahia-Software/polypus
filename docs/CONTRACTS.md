@@ -1894,8 +1894,7 @@ freezes the *internal* `run_qcs` seam to the `polypus_python` package.)
     and reproducibility end to end against a fake CUNQA, and the opt-in
     `tests/python/test_cunqa_real.py` checks that a seed reproduces and that
     QPUs differ on a real family (#357; passed on CUNQA 3.0.0 with the
-    `seed + k` seeds before #635, not yet run with the derived ones, whose
-    QPUs `k >= 1` receive seeds near `2**63`).
+    derived seeds of #635, whose QPUs `k >= 1` receive seeds near `2**63`).
   - With physical hardware (`infrastructure="qmio"`): passing an explicit
     `seed` raises `ValueError`. Real quantum processors rely on physical
     processes and cannot be deterministically seeded, so silently accepting
@@ -2127,8 +2126,7 @@ the derivation by the `qpu_seed` tests in
 `crates/polypus-infrastructure/src/cunqa.rs`. The
 `cunqa` package isn't installed in CI; the opt-in
 `tests/python/test_cunqa_real.py` checks the same on a real family; it passed
-on CUNQA 3.0.0 with the `seed + k` seeds before #635 and is still to be run
-with the derived ones.
+on CUNQA 3.0.0 with the derived seeds of #635.
 
 ---
 

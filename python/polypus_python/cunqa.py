@@ -231,8 +231,8 @@ class Cunqa(Infraestructure):
                     # Pinned against a fake CUNQA (tests/python/
                     # test_cunqa_run_flow.py). The opt-in
                     # tests/python/test_cunqa_real.py passed on CUNQA 3.0.0
-                    # with the seeds before #635, whose QPUs k >= 1 now get
-                    # seeds near 2**63; it is still to be run with them.
+                    # with the derived seeds of #635, which give QPUs k >= 1
+                    # seeds near 2**63.
                     qjob = run(qc, qpus[k], seed=seeds[i], **run_kwargs)
                 else:
                     qjob = run(qc, qpus[k], **run_kwargs)
