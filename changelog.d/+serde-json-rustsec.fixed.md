@@ -1,0 +1,1 @@
+The wheels are built against `serde_json` 1.0.157, which fixes RUSTSEC-2026-0649 (deserializing `RawValue` from a map skipped JSON validation) and RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could overflow the stack).
