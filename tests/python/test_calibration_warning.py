@@ -79,7 +79,9 @@ def _seed_old_schema_cache(cache_home) -> None:
 
     Since commit ea6562a (``feat(sim): key the gate-parallel calibration cache by
     thread count``) the on-disk cache is a map (``schema:3`` since issue #214,
-    which qualified the thread-count key with a CPU fingerprint), and
+    which qualified the thread-count key with a CPU fingerprint; ``schema:4``
+    since issue #593, which added the allowed CPU count and the simulator's code
+    fingerprint), and
     ``read_cache_from`` treats any other schema as **absent** — no migration,
     worst case one recalibration. So this file does not model a "different
     hardware" cache (``FallbackReason::HardwareChanged`` is unreachable under
@@ -94,15 +96,16 @@ def _seed_old_schema_cache(cache_home) -> None:
 
 
 def _seed_foreign_thread_count_cache(cache_home) -> None:
-    """Write a current-schema (``schema:3``) cache holding a calibrated entry for a
+    """Write a current-schema (``schema:4``) cache holding a calibrated entry for a
     key that cannot match this machine (thread count ``999999`` on a made-up CPU
     fingerprint), so the map is populated but has no entry for the current key.
 
     The schema must be the current one: an older schema is treated as absent
     (``NotCalibrated``), which would silently turn this into the empty-cache test.
-    The key follows the ``"{threads}|{model}|{cache size}|{sockets}"`` shape of
-    ``cache_key`` in ``calibration.rs``, so it is a well-formed foreign entry —
-    another node on a shared ``$HOME`` — not just an unparseable one.
+    The key follows the
+    ``"{threads}|cpus={allowed cpus}|{model}|{cache size}|{sockets}|code={build}"``
+    shape of ``cache_key`` in ``calibration.rs``, so it is a well-formed foreign
+    entry — another node on a shared ``$HOME`` — not just an unparseable one.
 
     This is the routine "size-uncalibrated" case a shared SLURM node hits when a
     job runs at a ``--cpus-per-task`` allotment not yet calibrated: the machine is
@@ -112,7 +115,8 @@ def _seed_foreign_thread_count_cache(cache_home) -> None:
     d = cache_home / "polypus"
     d.mkdir(parents=True, exist_ok=True)
     (d / "parallel_threshold.json").write_text(
-        '{"schema":3,"entries":{"999999|Foreign CPU @ 1.00GHz|1 KB|1":14}}'
+        '{"schema":4,"entries":{"999999|cpus=999999|Foreign CPU @ 1.00GHz|1 KB|1'
+        '|code=0123456789abcdef":14}}'
     )
 
 

@@ -3,12 +3,15 @@
 //! `polypus.calibrate_parallel_threshold(force=False)` measures the qubit count
 //! at which the native statevector simulator's gate kernels should switch to the
 //! rayon parallel path on *this* machine, caches it on disk keyed by the rayon
-//! thread count *and* a CPU fingerprint (so nodes sharing one `$HOME` keep
-//! separate entries; see `polypus_sim::calibration`), and returns what it
-//! decided. It mirrors `polypus.init_logger` and `polypus.log_to_python`:
-//! a one-shot, process-level setup call, meant to run once — the first line of a
-//! SLURM script, or inside `install.sh` — **before** any circuits are simulated,
-//! because the per-process resolver reads the cache once and memoises it.
+//! thread count, the number of CPUs the process may run on, a CPU fingerprint
+//! *and* a fingerprint of the simulator's code (so nodes sharing one `$HOME`
+//! keep separate entries, and the first native run after an upgrade that
+//! changes the simulator's code, or a rebuild with other kernels, recalibrates;
+//! see `polypus_sim::calibration`), and returns what it decided. It mirrors
+//! `polypus.init_logger` and `polypus.log_to_python`: a one-shot, process-level
+//! setup call, meant to run once — the first line of a SLURM script, or inside
+//! `install.sh` — **before** any circuits are simulated, because the
+//! per-process resolver reads the cache once and memoises it.
 //!
 //! Like every other library diagnostic, its `log::*` output stays silent until
 //! `polypus.init_logger()` or `polypus.log_to_python()` installs a sink.
@@ -192,21 +195,25 @@ fn warn_if_using_default_threshold(py: Python<'_>) -> PyResult<()> {
 /// Calibrate (or reuse) the gate-parallelism threshold for this machine.
 ///
 /// With `force=False` (default) a cache entry already valid for the current
-/// hardware (same CPU fingerprint *and* rayon thread count) is reused unchanged
-/// and nothing is measured; with `force=True` the crossover is re-measured and
-/// that one entry replaced — entries for other thread counts or other nodes are
-/// preserved. The write is atomic and lock-protected, so concurrent calls (e.g.
-/// several ranks or nodes on a shared `$HOME`) never tear the file. Unlike the
-/// implicit calibration of the first native run, this explicit call runs on every
-/// rank it is invoked on, secondary SLURM/OpenMPI ranks included, and ignores
-/// `POLYPUS_NO_AUTOCALIBRATE`.
+/// hardware and build (same rayon thread count, number of allowed CPUs, CPU
+/// fingerprint *and* simulator code fingerprint) is reused unchanged and nothing
+/// is measured; with `force=True` the crossover is re-measured and that one
+/// entry replaced — entries for other thread counts, other nodes or other builds
+/// are preserved. A polypus version whose simulator code differs, or a rebuild
+/// with other kernels or at another optimisation level, finds no entry of its
+/// own, so its first native run recalibrates. The write is atomic and
+/// lock-protected, so concurrent calls (e.g. several ranks or nodes on a shared
+/// `$HOME`) never tear the file. Unlike the implicit calibration of the first
+/// native run, this explicit call runs on every rank it is invoked on, secondary
+/// SLURM/OpenMPI ranks included, and ignores `POLYPUS_NO_AUTOCALIBRATE`.
 ///
 /// Returns a `dict` describing the outcome:
 /// * `threshold` (int) — qubit count at/above which gates go parallel; `31`
 ///   means *never* (parallelism paid at no probed size; the value is kept from
 ///   when the qubit ceiling was 30, so caches keep their meaning, issue #428);
-/// * `num_threads` (int) — rayon threads detected (one half of the cache key,
-///   alongside the CPU fingerprint, which is not returned);
+/// * `num_threads` (int) — rayon threads detected (one part of the cache key,
+///   alongside the allowed CPU count, the CPU fingerprint and the code
+///   fingerprint, which are not returned);
 /// * `duration_secs` (float) — measurement time (`0.0` when reused);
 /// * `reused_cache` (bool) — whether a valid cache was reused as-is;
 /// * `cache_path` (str | None) — where the cache lives / would live;

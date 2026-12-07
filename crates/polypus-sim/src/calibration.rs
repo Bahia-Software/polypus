@@ -7,10 +7,13 @@
 //! at a constant makes the native simulator go parallel too late on a big node
 //! (measurably slower than Qiskit Aer around n = 12–18) or too eagerly on a
 //! small one. This module measures that crossover, caches it on disk keyed by
-//! rayon thread count *and* a CPU fingerprint — one entry per (hardware, thread
-//! count) pair, since a single SLURM node hands its jobs different CPU allotments
-//! and a cluster with a shared `$HOME` hands the same cache file to different
-//! nodes — and reuses it across processes, the same "wisdom" mechanism FFTW uses.
+//! rayon thread count, the number of CPUs the process may run on, a CPU
+//! fingerprint *and* a fingerprint of the simulator's own code — one entry per
+//! (hardware, CPU allotment, build), since a single SLURM node hands its jobs
+//! different CPU allotments, a cluster with a shared `$HOME` hands the same cache
+//! file to different nodes, and a threshold measured with other kernels says
+//! nothing about these — and reuses it across processes, the same "wisdom"
+//! mechanism FFTW uses.
 //!
 //! ## Concurrent writers
 //!
@@ -85,6 +88,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{gates, kernels, C64, DEFAULT_PARALLEL_THRESHOLD};
 
+// The fingerprint function `build.rs` computes `CODE_FINGERPRINT` with. The
+// crate itself only reads the result, so the module is compiled for the tests
+// that recompute it.
+#[cfg(test)]
+mod code_fingerprint;
+
 /// Qubit counts probed during calibration, ascending. The smallest is the floor
 /// below which the parallel path is never worth it on any machine we have seen;
 /// probing stops at 18 because by then a single gate's `2^n` work dwarfs the
@@ -134,7 +143,17 @@ const CALIBRATION_SESSIONS: usize = 3;
 /// trusted under the new meaning and is dropped rather than carried along as a
 /// key nothing will ever match again. Same cost as the 1→2 bump: at worst one
 /// recalibration per (hardware, thread count).
-const CACHE_SCHEMA: u32 = 3;
+///
+/// Bumped to `4` when the key gained the number of CPUs the process may run on
+/// and a fingerprint of the simulator's sources (`"8|cpus=8|<cpu
+/// fingerprint>|code=<hex>"`, see [`cache_key`]; issue #593). A `schema = 3`
+/// entry was reused for as long as its key matched, whatever kernels measured
+/// it — one machine kept reusing a 12 from an earlier calibration while the
+/// current probe picks 16 — so it cannot be trusted either and is dropped.
+/// Same cost again: at worst one recalibration per key. Entries of older
+/// builds that write `schema = 4` are not pruned: like another node's, they
+/// stay in the map without matching any key of this build.
+const CACHE_SCHEMA: u32 = 4;
 
 /// How long a writer waits for the cache lock **without seeing any progress**
 /// before giving up on it (see [`acquire_cache_lock`]). Progress means the
@@ -207,8 +226,9 @@ pub struct CalibrationResult {
     /// [`parallel_threshold`](Self::parallel_threshold), which reads `31` as
     /// [`usize::MAX`] as the process-wide resolution does.
     pub threshold: usize,
-    /// `rayon::current_num_threads()` observed during calibration — one half of
-    /// the cache key, alongside the CPU fingerprint (see `cache_key`).
+    /// `rayon::current_num_threads()` observed during calibration — one part of
+    /// the cache key, alongside the allowed CPU count, the CPU fingerprint and
+    /// the simulator's code fingerprint (see `cache_key`).
     pub num_threads: usize,
     /// Wall-clock time the measurement itself took.
     pub duration: Duration,
@@ -224,7 +244,8 @@ pub struct CalibrationOutcome {
     /// simulator's `parallel_threshold`, use
     /// [`parallel_threshold`](Self::parallel_threshold).
     pub threshold: usize,
-    /// Rayon threads detected — one half of the cache key, alongside the CPU
+    /// Rayon threads detected — one part of the cache key, alongside the
+    /// allowed CPU count, the CPU fingerprint and the simulator's code
     /// fingerprint (see `cache_key`).
     pub num_threads: usize,
     /// Measurement time; [`Duration::ZERO`] when `reused_cache` is true.
@@ -258,10 +279,11 @@ impl CalibrationOutcome {
 
 /// On-disk cache payload. Small and forward-guarded by `schema`.
 ///
-/// [`entries`](Self::entries) maps a hardware-qualified key ([`cache_key`]: the
-/// rayon thread count plus a CPU fingerprint) to the gate-parallel threshold
-/// calibrated for it, e.g.
-/// `{"8|Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz|49152 KB|2": 16}` on disk.
+/// [`entries`](Self::entries) maps a key ([`cache_key`]: the rayon thread count,
+/// the allowed CPU count, a CPU fingerprint and the simulator's code
+/// fingerprint) to the gate-parallel threshold calibrated for it, e.g.
+/// `{"16|cpus=16|13th Gen Intel(R) Core(TM) i9-13900|36864 KB|1|code=1422dcf9c2e81a7f": 16}`
+/// on disk.
 ///
 /// The thread count is in the key because a single SLURM node hands its jobs
 /// different CPU allotments (`--cpus-per-task`), and `rayon::current_num_threads()`
@@ -274,6 +296,20 @@ impl CalibrationOutcome {
 /// hands this one file to every node: two heterogeneous nodes running at the
 /// same thread count must not share — and clobber — one entry (the `schema = 2`
 /// limitation, keyed by thread count alone).
+///
+/// The allowed CPU count is in the key because the crossover depends on the
+/// cores the threads actually get, and the thread count alone does not say
+/// that: `RAYON_NUM_THREADS` or an explicit pool can run 16 threads on 4 CPUs.
+/// It is the count, not the list, so every rank of a SLURM job with the same
+/// `--cpus-per-task` shares one entry even though each is pinned to different
+/// cores — only rank 0 auto-calibrates, so a per-list key would leave the other
+/// ranks uncalibrated for good.
+///
+/// The code fingerprint is in the key because a threshold is a measurement of
+/// particular kernels: without it an entry measured before an upgrade that
+/// changed the kernels (or by a build with other kernels) was reused for
+/// ever. With it, a new build simply finds no entry and the first native run
+/// of a process recalibrates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedCalibration {
     schema: u32,
@@ -281,17 +317,38 @@ struct CachedCalibration {
     entries: HashMap<String, usize>,
 }
 
-/// The canonical cache key for `num_threads` rayon threads on hardware described
-/// by `cpu` (a [`cpu_fingerprint`]): `"{num_threads}|{cpu}"`, or the bare thread
-/// count when no fingerprint is available (non-Linux targets, an unreadable
-/// `/proc/cpuinfo`). That fallback is exactly as specific as the `schema = 2`
-/// key, never less — the heterogeneous shared-`$HOME` cluster this guards
-/// against is a Linux one. Pure, so the key shape is unit-tested directly.
-fn cache_key(num_threads: usize, cpu: Option<&str>) -> String {
-    match cpu {
-        Some(cpu) => format!("{num_threads}|{cpu}"),
-        None => num_threads.to_string(),
+/// The canonical cache key for `num_threads` rayon threads, with `allowed_cpus`
+/// CPUs available to the process (see [`allowed_cpus`]), on hardware described
+/// by `cpu` (a [`cpu_fingerprint`]), for the simulator build whose sources
+/// fingerprint to `code` ([`CODE_FINGERPRINT`]):
+///
+/// `"{num_threads}|cpus={allowed_cpus}|{cpu}|code={code}"`, e.g.
+/// `"16|cpus=16|13th Gen Intel(R) Core(TM) i9-13900|36864 KB|1|code=1422dcf9c2e81a7f"`.
+///
+/// A segment whose value is unknown is left out: `cpus=` when the CPU count
+/// cannot be read, the three CPU fields on non-Linux targets or with an
+/// unreadable `/proc/cpuinfo` (the heterogeneous shared-`$HOME` cluster that
+/// segment guards against is a Linux one). The thread count and the code
+/// fingerprint are always there. The key stays unambiguous: the thread count
+/// comes first, `cpus=` and `code=` name themselves, and the CPU fingerprint is
+/// always exactly three segments that cannot contain `|` ([`normalize_field`]).
+/// Pure, so the key shape is unit-tested directly.
+fn cache_key(
+    num_threads: usize,
+    allowed_cpus: Option<usize>,
+    cpu: Option<&str>,
+    code: &str,
+) -> String {
+    let mut key = num_threads.to_string();
+    if let Some(n) = allowed_cpus {
+        key.push_str(&format!("|cpus={n}"));
     }
+    if let Some(cpu) = cpu {
+        key.push('|');
+        key.push_str(cpu);
+    }
+    key.push_str(&format!("|code={code}"));
+    key
 }
 
 /// Extract a stable hardware fingerprint from the text of `/proc/cpuinfo`:
@@ -308,7 +365,7 @@ fn cache_key(num_threads: usize, cpu: Option<&str>) -> String {
 ///
 /// Whitespace runs are collapsed and `|` is replaced so a field can never forge
 /// the key's separator. Returns `None` when nothing identifying is found at all,
-/// so [`cache_key`] falls back to the thread count rather than keying every
+/// so [`cache_key`] leaves the CPU segments out rather than keying every
 /// unknown machine as the same `?|?|0` hardware. Pure over its input, so it is
 /// unit-tested with canned `cpuinfo` text.
 fn parse_cpuinfo(text: &str) -> Option<String> {
@@ -363,8 +420,8 @@ fn normalize_field(value: &str) -> String {
 
 /// This machine's CPU fingerprint ([`parse_cpuinfo`] over `/proc/cpuinfo`),
 /// read once per process and memoised. `None` on non-Linux targets and whenever
-/// the file cannot be read or identifies nothing — [`cache_key`] then degrades
-/// to the thread count alone, never to an error.
+/// the file cannot be read or identifies nothing — [`cache_key`] then leaves
+/// the CPU segments out, never an error.
 fn cpu_fingerprint() -> Option<&'static str> {
     static FINGERPRINT: OnceLock<Option<String>> = OnceLock::new();
     FINGERPRINT
@@ -378,9 +435,33 @@ fn cpu_fingerprint() -> Option<&'static str> {
         .as_deref()
 }
 
-/// The cache key for `num_threads` rayon threads on *this* machine.
+/// The number of CPUs this process may run on, read once per process and
+/// memoised: [`std::thread::available_parallelism`], which on Linux counts the
+/// CPU affinity mask (what `srun --cpus-per-task` pins) bounded by any cgroup
+/// CPU quota. `None` when it cannot be determined — [`cache_key`] then leaves
+/// the segment out, never an error.
+fn allowed_cpus() -> Option<usize> {
+    static ALLOWED: OnceLock<Option<usize>> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::thread::available_parallelism().ok().map(usize::from))
+}
+
+/// Fingerprint of the simulator sources this crate was built from, and of the
+/// optimisation level it was built at: 16 hex digits computed by `build.rs`
+/// (see `calibration/code_fingerprint.rs`) over `src/calibration.rs` (the
+/// probe), `src/kernels.rs` and `src/statevector.rs` (the kernels it times and
+/// their dispatch). Any change to those three files, or to the optimisation
+/// level, changes it, and with it every [`cache_key`].
+const CODE_FINGERPRINT: &str = env!("POLYPUS_SIM_CODE_FINGERPRINT");
+
+/// The cache key for `num_threads` rayon threads on *this* machine, in this
+/// process's CPU allotment, for this build of the simulator.
 fn hardware_key(num_threads: usize) -> String {
-    cache_key(num_threads, cpu_fingerprint())
+    cache_key(
+        num_threads,
+        allowed_cpus(),
+        cpu_fingerprint(),
+        CODE_FINGERPRINT,
+    )
 }
 
 /// One size's median timings, nanoseconds per gate application.
@@ -997,7 +1078,8 @@ static RESOLUTION: OnceLock<Resolution> = OnceLock::new();
 /// fallback reason.
 ///
 /// It reads the on-disk cache and looks up this machine's [`cache_key`] (the
-/// current `rayon::current_num_threads()` plus the CPU fingerprint) in it:
+/// current `rayon::current_num_threads()`, the allowed CPU count, the CPU
+/// fingerprint and this build's code fingerprint) in it:
 /// * entry present → the calibrated threshold, no fallback;
 /// * entries exist but not for this key → [`DEFAULT_PARALLEL_THRESHOLD`] plus an
 ///   `info!` and **no** fallback reason. A shared SLURM node serves jobs sized by
@@ -1066,12 +1148,13 @@ impl ResolutionRecords {
                 "using cached gate-parallel threshold {threshold} qubit(s) for \
                  {current} thread(s) (cache key {key:?})"
             ),
-            // Routine on a shared node or shared $HOME: other thread counts or
-            // nodes are calibrated, this one is simply new. Informational only —
+            // Routine on a shared node or shared $HOME: other thread counts,
+            // nodes or builds are calibrated, this one is simply new. Informational only —
             // no warnable fallback, so the bindings raise no Python warning for it.
             Decision::SizeUncalibrated => log::info!(
                 "no gate-parallel calibration cached for {current} thread(s) on this \
-                 hardware (cache key {key:?}; other keys are calibrated); using the default \
+                 hardware, CPU allotment and build (cache key {key:?}; other keys are \
+                 calibrated); using the default \
                  threshold {DEFAULT_PARALLEL_THRESHOLD}. Run \
                  polypus.calibrate_parallel_threshold() to tune this one too (visible only \
                  with a log sink: polypus.init_logger() or polypus.log_to_python())."
@@ -1257,10 +1340,23 @@ mod tests {
     }
 
     /// Two fingerprinted keys with the *same* thread count on different CPUs —
-    /// the heterogeneous shared-`$HOME` pair the schema-3 key must keep apart.
-    const XEON_8: &str = "8|Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz|49152 KB|2";
-    const EPYC_8: &str = "8|AMD EPYC 7763 64-Core Processor|512 KB|2";
-    const XEON_32: &str = "32|Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz|49152 KB|2";
+    /// the heterogeneous shared-`$HOME` pair the key must keep apart — in the
+    /// `schema = 4` shape [`cache_key`] gives them.
+    const XEON_8: &str =
+        "8|cpus=8|Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz|49152 KB|2|code=0123456789abcdef";
+    const EPYC_8: &str = "8|cpus=8|AMD EPYC 7763 64-Core Processor|512 KB|2|code=0123456789abcdef";
+    const XEON_32: &str =
+        "32|cpus=32|Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz|49152 KB|2|code=0123456789abcdef";
+
+    /// Two code fingerprints, as `build.rs` writes them: two builds of the
+    /// simulator whose sources differ.
+    const CODE_A: &str = "0123456789abcdef";
+    const CODE_B: &str = "fedcba9876543210";
+
+    /// The sources `build.rs` fingerprints, in its order — written out again
+    /// here rather than shared, so the test notices when the two lists drift.
+    const FINGERPRINTED_SOURCES: [&str; 3] =
+        ["src/calibration.rs", "src/kernels.rs", "src/statevector.rs"];
 
     /// A two-socket x86 `/proc/cpuinfo` excerpt (two logical CPUs shown, one per
     /// socket), with the kernel's padding kept verbatim.
@@ -1442,21 +1538,155 @@ core id\t\t: 0
 
     #[test]
     fn cache_key_qualifies_the_thread_count_with_the_cpu_fingerprint() {
-        assert_eq!(cache_key(8, Some("cpu A|1 KB|1")), "8|cpu A|1 KB|1");
+        assert_eq!(
+            cache_key(8, Some(8), Some("cpu A|1 KB|1"), CODE_A),
+            "8|cpus=8|cpu A|1 KB|1|code=0123456789abcdef"
+        );
         // Same thread count, different hardware ⇒ different keys: the
-        // acceptance criterion the schema-3 key exists for.
+        // acceptance criterion the schema-3 key existed for.
         assert_ne!(
-            cache_key(8, Some("cpu A|1 KB|1")),
-            cache_key(8, Some("cpu B|1 KB|1"))
+            cache_key(8, Some(8), Some("cpu A|1 KB|1"), CODE_A),
+            cache_key(8, Some(8), Some("cpu B|1 KB|1"), CODE_A)
         );
         // Same hardware, different thread count ⇒ different keys, as before.
         assert_ne!(
-            cache_key(8, Some("cpu A|1 KB|1")),
-            cache_key(32, Some("cpu A|1 KB|1"))
+            cache_key(8, Some(8), Some("cpu A|1 KB|1"), CODE_A),
+            cache_key(32, Some(8), Some("cpu A|1 KB|1"), CODE_A)
         );
-        // No fingerprint (non-Linux, unreadable /proc/cpuinfo) degrades to the
-        // bare thread count — as specific as the schema-2 key, never an error.
-        assert_eq!(cache_key(8, None), "8");
+    }
+
+    #[test]
+    fn cache_key_separates_allowed_cpu_counts() {
+        // Issue #593: 16 rayon threads on 16 CPUs and on 64 CPUs are different
+        // machines for the crossover, so they must not share an entry.
+        let on_16 = cache_key(16, Some(16), Some("cpu A|1 KB|1"), CODE_A);
+        let on_64 = cache_key(16, Some(64), Some("cpu A|1 KB|1"), CODE_A);
+        assert_ne!(on_16, on_64);
+        assert_eq!(on_16, "16|cpus=16|cpu A|1 KB|1|code=0123456789abcdef");
+        assert_eq!(on_64, "16|cpus=64|cpu A|1 KB|1|code=0123456789abcdef");
+        // Without a CPU fingerprint the count still tells them apart.
+        assert_ne!(
+            cache_key(16, Some(16), None, CODE_A),
+            cache_key(16, Some(64), None, CODE_A)
+        );
+        // An unknown count leaves the segment out, never an error.
+        assert_eq!(
+            cache_key(16, None, Some("cpu A|1 KB|1"), CODE_A),
+            "16|cpu A|1 KB|1|code=0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn cache_key_separates_code_fingerprints() {
+        // Issue #593: two builds of the simulator never share an entry ...
+        assert_ne!(
+            cache_key(8, Some(8), Some("cpu A|1 KB|1"), CODE_A),
+            cache_key(8, Some(8), Some("cpu A|1 KB|1"), CODE_B)
+        );
+        // ... and the code fingerprint is there whatever else is unknown: with
+        // neither /proc/cpuinfo nor a CPU count (the bare thread count was the
+        // whole key before), the key is the thread count plus the build.
+        assert_eq!(cache_key(8, None, None, CODE_A), "8|code=0123456789abcdef");
+        assert_ne!(
+            cache_key(8, None, None, CODE_A),
+            cache_key(8, None, None, CODE_B)
+        );
+        assert_eq!(
+            cache_key(8, Some(8), None, CODE_B),
+            "8|cpus=8|code=fedcba9876543210"
+        );
+    }
+
+    #[test]
+    fn hardware_key_carries_this_process_cpu_count_and_build() {
+        // The key the cache really uses, not the pure `cache_key`: it must carry
+        // this process's allowed CPU count and the fingerprint `build.rs` made.
+        let key = hardware_key(8);
+        assert!(key.ends_with(&format!("|code={CODE_FINGERPRINT}")), "{key}");
+        if let Ok(n) = std::thread::available_parallelism() {
+            assert!(key.starts_with(&format!("8|cpus={n}")), "{key}");
+        }
+    }
+
+    #[test]
+    fn an_entry_from_another_build_is_not_reused() {
+        // The phase-1 finding of issue #593: an entry calibrated by an earlier
+        // build was reused for ever. Same machine, same allotment, other code.
+        let key_a = cache_key(16, Some(16), Some("cpu A|1 KB|1"), CODE_A);
+        let key_b = cache_key(16, Some(16), Some("cpu A|1 KB|1"), CODE_B);
+        let cache = cached(&[(&key_a, 12)]);
+        // The new build finds no entry for itself: it runs on the default and
+        // its auto-calibration measures instead of reusing the old 12 ...
+        assert_eq!(
+            decide(Some(cache.clone()), &key_b),
+            Decision::SizeUncalibrated
+        );
+        assert_eq!(threshold_to_reuse(false, Some(cache.clone()), &key_b), None);
+        // ... while the build that measured it still uses it.
+        assert_eq!(decide(Some(cache.clone()), &key_a), Decision::Cached(12));
+        assert_eq!(threshold_to_reuse(false, Some(cache), &key_a), Some(12));
+    }
+
+    #[test]
+    fn code_fingerprint_matches_the_sources_it_was_built_from() {
+        // `build.rs` and this test must hash the same files in the same order:
+        // recompute the fingerprint from the sources on disk with the shared
+        // function and compare it with the one the crate was built with.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let contents: Vec<Vec<u8>> = FINGERPRINTED_SOURCES
+            .iter()
+            .map(|path| std::fs::read(root.join(path)).expect("the crate's sources are readable"))
+            .collect();
+        let files: Vec<(&str, &[u8])> = FINGERPRINTED_SOURCES
+            .iter()
+            .zip(&contents)
+            .map(|(path, bytes)| (*path, bytes.as_slice()))
+            .collect();
+        let recomputed =
+            code_fingerprint::code_fingerprint(&files, env!("POLYPUS_SIM_BUILD_OPT_LEVEL"));
+        assert_eq!(recomputed, CODE_FINGERPRINT);
+        // The shape `cache_key` documents: 16 lowercase hex digits.
+        assert_eq!(CODE_FINGERPRINT.len(), 16);
+        assert!(CODE_FINGERPRINT
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    }
+
+    #[test]
+    fn code_fingerprint_changes_with_each_input() {
+        use code_fingerprint::{code_fingerprint, fnv1a_64};
+        // Reference vectors of 64-bit FNV-1a, checked against an independent
+        // implementation.
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+
+        // Two files `a.rs` and `b.rs` with the given contents.
+        let two =
+            |a: &[u8], b: &[u8], opt: &str| code_fingerprint(&[("a.rs", a), ("b.rs", b)], opt);
+        let base = two(b"abc", b"def", "3");
+        assert_eq!(base.len(), 16);
+        // A changed byte in either file.
+        assert_ne!(base, two(b"abd", b"def", "3"));
+        assert_ne!(base, two(b"abc", b"deg", "3"));
+        // A byte moved from one file to the next: same concatenation, other files.
+        assert_ne!(base, two(b"ab", b"cdef", "3"));
+        // Bytes moved across a field boundary, here from a file's contents into
+        // the next file's path: without the length prefixes both would hash the
+        // same stream, `a.rs abcb .rs def 3`.
+        assert_ne!(
+            base,
+            code_fingerprint(&[("a.rs", b"abcb"), (".rs", b"def")], "3")
+        );
+        // A renamed file.
+        assert_ne!(
+            base,
+            code_fingerprint(&[("c.rs", b"abc"), ("b.rs", b"def")], "3")
+        );
+        // Another optimisation level (a debug build against a release one).
+        assert_ne!(base, two(b"abc", b"def", "0"));
+        // And the same inputs, the same fingerprint.
+        assert_eq!(base, two(b"abc", b"def", "3"));
     }
 
     #[test]
@@ -1649,6 +1879,23 @@ core id\t\t: 0
         let path = dir.join("parallel_threshold.json");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, br#"{"schema":1,"threshold":18,"num_threads":32}"#).unwrap();
+        assert_eq!(read_cache_from(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_cache_treats_the_hardware_keyed_schema_3_as_absent() {
+        // A `schema = 3` file has the same JSON shape and valid entries, but its
+        // keys say nothing about the build that measured them (issue #593), so
+        // it is treated as absent: one recalibration, never a stale reuse.
+        let dir = temp_dir("schema-3");
+        let path = dir.join("parallel_threshold.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            br#"{"schema":3,"entries":{"16|Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz|49152 KB|2":12,"8":14}}"#,
+        )
+        .unwrap();
         assert_eq!(read_cache_from(&path), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

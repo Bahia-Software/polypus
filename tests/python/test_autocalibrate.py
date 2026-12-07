@@ -162,21 +162,36 @@ def test_optout_set_after_import_is_honoured(tmp_path):
     assert "AFTER_RUN False" in out, out
 
 
-def test_first_run_replaces_a_thread_count_only_cache(tmp_path):
-    # Upgrade path (issue #214): a ``schema:2`` cache keyed by bare thread count
-    # may hold another node's measurement on a shared $HOME, so it is treated as
-    # absent — the first run recalibrates and rewrites it as a ``schema:3`` map
-    # keyed by this machine's hardware.
+# Caches of earlier key layouts, each with the one key they hold. Both are
+# treated as absent, so the first run recalibrates and rewrites the file as a
+# ``schema:4`` map holding only this build's entry.
+#   * ``schema:2`` (issue #214) keys by bare thread count, so on a shared $HOME
+#     it may hold another node's measurement;
+#   * ``schema:3`` (issue #593) keys by thread count and CPU but not by the
+#     simulator build, so it may hold a threshold measured with older kernels.
+_OLD_SCHEMA_CACHES = [
+    pytest.param(2, "999999", id="schema-2-thread-count-only"),
+    pytest.param(3, "999999|Foreign CPU @ 1.00GHz|1 KB|1", id="schema-3-no-build"),
+]
+
+
+@pytest.mark.parametrize(("schema", "key"), _OLD_SCHEMA_CACHES)
+def test_first_run_replaces_an_old_schema_cache(tmp_path, schema, key):
     cache_file = tmp_path / _CACHE_REL[0] / _CACHE_REL[1]
     cache_file.parent.mkdir(parents=True)
-    cache_file.write_text('{"schema":2,"entries":{"999999":14}}')
+    cache_file.write_text(json.dumps({"schema": schema, "entries": {key: 14}}))
     r = _run_child(f"import polypus\n{_STATEVECTOR}\nprint('RAN')", tmp_path)
     assert r.returncode == 0, r.stderr
     assert "RAN" in r.stdout
     data = json.loads(cache_file.read_text())
-    assert data["schema"] == 3
-    assert "999999" not in data["entries"], "the untrusted schema-2 entry is dropped"
+    assert data["schema"] == 4
+    assert key not in data["entries"], f"the untrusted schema-{schema} entry is dropped"
     assert len(data["entries"]) == 1
+    # The one entry is this build's: it carries the CPU count and the code
+    # fingerprint (issue #593).
+    (new_key,) = data["entries"]
+    assert "|code=" in new_key, new_key
+    assert "|cpus=" in new_key, new_key
     # No torn-write or temp debris next to the cache: only it and its lock file.
     assert sorted(p.name for p in cache_file.parent.iterdir()) == [
         "parallel_threshold.json",
