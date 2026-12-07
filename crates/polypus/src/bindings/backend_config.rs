@@ -293,14 +293,37 @@ pub(super) fn checked_seed(
         .map_err(wrap)
 }
 
-/// The `dimensions` of `train` and `qml.train` within a `u32`, checked right
-/// before it is compared with the circuit's or the ansatz's parameters: a
+/// The `dimensions` of `train` and `qml.train`: the `count` free parameters
+/// of the `what` (`"circuit"` or `"ansatz"`) the optimizer binds a candidate
+/// to. Omitted, it is `count`. Given, it is checked within a `u32` first (a
 /// negative one is `dimensions must be an integer >= 0, got -1`, the bound of
-/// its type, since the binding takes `0` (some optimizers refuse it, C-5).
-pub(super) fn checked_dimensions(dimensions: &UnsignedArg<u32>) -> PyResult<u32> {
-    dimensions
-        .in_range("dimensions", NON_NEGATIVE, u32::MAX)
-        .map_err(configuration_error)
+/// its type, since the binding takes `0`; some optimizers refuse it, C-5), then
+/// against `count`, through `count()`, which is read only after that check.
+pub(super) fn resolved_dimensions(
+    dimensions: Option<&UnsignedArg<u32>>,
+    what: &str,
+    count: impl FnOnce() -> PyResult<usize>,
+) -> PyResult<u32> {
+    let given = dimensions
+        .map(|d| {
+            d.in_range("dimensions", NON_NEGATIVE, u32::MAX)
+                .map_err(configuration_error)
+        })
+        .transpose()?;
+    let count = count()?;
+    match given {
+        Some(given) if given as usize == count => Ok(given),
+        Some(given) => Err(configuration_error(format!(
+            "dimensions ({given}) does not match the {what}'s free parameters ({count})"
+        ))),
+        None => u32::try_from(count).map_err(|_| {
+            configuration_error(format!(
+                "the {what} has {count} free parameters, more than the {} an optimizer \
+                 can search",
+                u32::MAX
+            ))
+        }),
+    }
 }
 
 /// Maximum length accepted for the caller-supplied `id` prefix

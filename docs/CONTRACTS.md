@@ -2119,8 +2119,12 @@ reference worker receives) and the `CallSeeds` tests in
   `counts` (the C-3 payload — always a `list[dict]`, one dict per QPU
   replica, length `n_qpus`), `merged_counts` (`dict`, the key-by-key sum of
   `counts` over all `shots`; see C-3), `id` (str), `seed` (`int | None`; the effective seed used, or
-  `None` only for the `qmio` infrastructure), `backend` (str), `infrastructure`
-  (str).
+  `None` only for the `qmio` infrastructure), `backend` (str, the device the
+  run went to: `"qmio"` on QMIO, whatever `backend` string or `Qmio` target
+  chose the program format), `program_format` (`str | None`: on QMIO the
+  format the circuit was sent in, `"openqasm"`, `"qir"` or `"qir_bitcode"`;
+  `None` elsewhere), `infrastructure` (str). The call trace's header (C-12)
+  and the start log record carry the same `backend`.
 - `qml.predict` returns the same **`RunResult`**, but `counts` is always a
   `list[dict]`, one C-3 dict per row of `x` in row order: `n_qpus` spreads the
   rows, never one row's shots. `merged_counts` is `None`: the rows are
@@ -2176,7 +2180,11 @@ trajectories on the fixture's build only, opt-in with
 `POLYPUS_DETERMINISM_STRICT=1`, and the same trajectories replayed in a fresh
 process on every CI leg, #407), plus the Rust tests in
 `crates/polypus/src/bindings/run.rs` (native seed round-trip through
-`run_quantum_circuit`, the `qmio` rejection path) and
+`run_quantum_circuit`, the `qmio` rejection path, and with `--features qmio`
+`a_qmio_run_reports_qmio_and_its_program_format`, which also has unit
+counterparts in `targets.rs` and `prepare.rs`;
+`a_native_model_run_reports_its_device_and_program_format` in `qml.rs` covers
+`TrainedModel.run`) and
 `crates/polypus/src/bindings/seeds.rs` (the seed-resolution precedence /
 optimizer determinism, the default-seed entropy-failure path
 (`seed_or_entropy`, `resolve_optimizer_seed`), and the run-id entropy-failure
@@ -2219,13 +2227,16 @@ labels.
   offending **0-based** row index and both lengths (row features vs.
   `len(feature_map.parameters)`), consistent with how `x_train` is indexed as an
   array/list on the Python side.
-- **Dimensions.** `dimensions` must be **exactly `len(ansatz.parameters)`**. This
-  mirrors `train`, which validates `dimensions` against the circuit's free
-  parameter count (`circuit_source.num_params()`); that symmetry was documented
-  only implicitly (in `train`'s docstring) and was missing entirely from
-  `qml.train`, which is precisely why it now earns an explicit contract. A
-  mismatch is a `ValueError` naming both `dimensions` and the ansatz's free
-  parameter count.
+- **Dimensions.** `dimensions` is optional: omitted, it is
+  **`len(ansatz.parameters)`**; given, it must be **exactly that**. This
+  mirrors `train`, where an omitted `dimensions` is the circuit's free
+  parameter count (`num_params()` of a `polypus.Circuit`, `len(qc.parameters)`
+  of a Qiskit circuit) and a given one is checked against it, for both kinds
+  (before #434 a Qiskit circuit was not checked and a mismatch failed inside
+  the run). A mismatch is a `polypus.ConfigurationError` (a `ValueError`)
+  naming both `dimensions` and the free parameter count, raised before any
+  backend exists; a `qc` without `parameters` is a `TypeError` naming its
+  type.
 
 - **Labels.** `y_train` (keyword-only, optional) holds **exactly one label per
   `x_train` row**, in row order, because the oracle pairs circuits with labels by
@@ -2263,15 +2274,18 @@ with nothing executed, NumPy's complex labels included), the `extract_labels_*`
 unit tests in `crates/polypus/src/bindings/extract.rs` (the label checks, a
 complex label included), `tests/python/test_qml_supervised.py` (each sample's
 counts meet its own label; the objective calling convention) and
-`tests/python/test_qml_predict.py` (the inference agreements) and
-`tests/python/test_qml_native.py` (native pieces rejected by both).
+`tests/python/test_qml_predict.py` (the inference agreements),
+`tests/python/test_qml_native.py` (native pieces rejected by both) and
+`tests/python/test_inferred_dimensions.py` (an omitted `dimensions` counted
+from the circuit or ansatz, a seeded run equal to one that gives it, and a
+wrong one refused before any backend for both circuit kinds in `train`).
 
 ---
 
 ## C-9 · `id` charset validation (`train` / `qml.train` Python entry points)
 
-The `id` kwarg of `polypus.train` and `polypus.qml.train` is a caller-supplied
-*prefix*: the entry point appends a UUID v4 to it and the result becomes
+The `id` kwarg of `polypus.train` and `polypus.qml.train` (keyword-only and
+required) is a caller-supplied *prefix*: the entry point appends a UUID v4 to it and the result becomes
 `ExecutionConfig::id` (and the `RunParams::id` derived from it), which names the
 run's temp files and log streams and —
 on `infrastructure="cunqa"` — travels to SLURM as the C-1 kwargs `family_name`

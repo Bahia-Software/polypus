@@ -47,9 +47,14 @@ pub struct RunResult {
     /// Now supported for `native`, `aer`, and `cunqa`. `None` for `qmio` hardware.
     #[pyo3(get)]
     pub seed: Option<u64>,
-    /// Device selected within the infrastructure (`"aer"`, `"polypus"`, …).
+    /// Device the run went to: the `backend` it was chosen with (`"aer"`,
+    /// `"polypus"`, …), or `"qmio"` on QMIO.
     #[pyo3(get)]
     pub backend: String,
+    /// The program format submitted to QMIO (`"openqasm"`, `"qir"` or
+    /// `"qir_bitcode"`); `None` on every other infrastructure.
+    #[pyo3(get)]
+    pub program_format: Option<String>,
     /// Execution infrastructure label (`"local"`, `"cunqa"`, `"qmio"`).
     #[pyo3(get)]
     pub infrastructure: String,
@@ -64,9 +69,13 @@ impl RunResult {
         let seed = self
             .seed
             .map_or_else(|| "None".to_string(), |s| s.to_string());
+        let program_format = self
+            .program_format
+            .as_ref()
+            .map_or_else(|| "None".to_string(), |f| format!("{f:?}"));
         Ok(format!(
             "RunResult(counts={}, merged_counts={}, id={:?}, seed={seed}, backend={:?}, \
-             infrastructure={:?})",
+             program_format={program_format}, infrastructure={:?})",
             self.counts.bind(py).repr()?,
             self.merged_counts.bind(py).repr()?,
             self.id,

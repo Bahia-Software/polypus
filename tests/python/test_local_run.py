@@ -209,6 +209,9 @@ class TestMergedCounts:
             "RunResult(counts=[{'1': 5}, {'1': 5}], merged_counts={'1': 10}, "
         )
         assert "seed=3," in text
+        assert text.endswith(
+            'backend="polypus", program_format=None, infrastructure="local")'
+        )
 
     def test_single_qpu_merged_counts_equals_the_only_entry(self, bell_circuit):
         import polypus

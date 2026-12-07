@@ -20,7 +20,7 @@ use super::calibration;
 use super::extract::UnsignedArg;
 use super::options::OptionsArg;
 use super::seeds::check_seed_for_backend;
-use super::targets::{self, Allocation, Selection};
+use super::targets::{Allocation, Manifest, Selection};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{
     BackendConfig, ExecutionConfig, Infrastructure, InfrastructureError, OptLevel, Planner,
@@ -79,25 +79,6 @@ pub(super) enum Entry {
 }
 
 impl Entry {
-    /// The function name its argument errors show (`train() missing …`):
-    /// `qml.train` and `qml.predict` are `train` and `predict` in Python.
-    fn name(self) -> &'static str {
-        match self {
-            Entry::Run => "run_quantum_circuit",
-            Entry::Train | Entry::QmlTrain => "train",
-            Entry::QmlPredict => "predict",
-        }
-    }
-
-    /// Whether it trains: `nodes`, `cores_per_qpu` and `id` are then required
-    /// on the string path, and `id` is the caller's.
-    fn trains(self) -> bool {
-        match self {
-            Entry::Train | Entry::QmlTrain => true,
-            Entry::Run | Entry::QmlPredict => false,
-        }
-    }
-
     /// The label its generated run id starts with, or `None` when the
     /// caller's `id` is the run id. The id names the SLURM job family, the
     /// temporary files and the log stream, so a new entry point has to choose
@@ -146,15 +127,13 @@ pub(super) struct TargetArgs<'a, 'py> {
     pub(super) walltime: Option<String>,
 }
 
-/// The [`Selection`] `args` make for `entry`, the first check of every entry
-/// point: a `target=` next to a string argument is a `ConfigurationError`, and
-/// without `target=`, `infrastructure` (and for training also `nodes` and
-/// `cores_per_qpu`) is required. `nodes` and `cores_per_qpu` are not checked
-/// here: [`check_arguments`] does, so an out-of-range one given next to
-/// `target=` is the conflict.
-pub(super) fn select(entry: Entry, args: TargetArgs<'_, '_>) -> PyResult<Selection> {
-    let selection = Selection::new(
-        entry.name(),
+/// The [`Selection`] `args` make, the first check of every entry point: a
+/// `target=` next to a string argument is a `ConfigurationError`, and without
+/// `target=` an omitted `infrastructure` is `"local"`. `nodes` and
+/// `cores_per_qpu` are not checked here: [`check_arguments`] does, so an
+/// out-of-range one given next to `target=` is the conflict.
+pub(super) fn select(args: TargetArgs<'_, '_>) -> PyResult<Selection> {
+    Selection::new(
         args.target,
         args.infrastructure,
         args.backend,
@@ -164,11 +143,7 @@ pub(super) fn select(entry: Entry, args: TargetArgs<'_, '_>) -> PyResult<Selecti
         args.nodes,
         args.cores_per_qpu,
         args.walltime,
-    )?;
-    if entry.trains() {
-        selection.require_allocation(entry.name())?;
-    }
-    Ok(selection)
+    )
 }
 
 /// What [`check_arguments`] checked: the prefix of the run id, `shots` and
@@ -186,10 +161,11 @@ pub(super) struct CheckedArguments {
 }
 
 /// The argument checks every entry point makes right after [`select`], in
-/// this order: `id` given (training only), `shots` and `n_qpus` (each its
-/// range, then its `>= 1`, contracts C-3 and C-11), the CUNQA allocation
-/// (`nodes`, `cores_per_qpu`, `walltime`), and the `id` charset (training
-/// only, contract C-9). Every refusal but the missing `id` is a
+/// this order: `shots` and `n_qpus` (each its range, then its `>= 1`,
+/// contracts C-3 and C-11), the CUNQA allocation (`nodes`, `cores_per_qpu`,
+/// `walltime`), and the caller's `id` (training only, contract C-9), which an
+/// entry point that trains always passes: Python requires it, and a missing
+/// one is checked as the empty id C-9 refuses. Every refusal is a
 /// `polypus.ConfigurationError`.
 pub(super) fn check_arguments(
     entry: Entry,
@@ -215,8 +191,7 @@ pub(super) fn check_arguments(
             Ok(checked)
         }
         None => {
-            let id = targets::require_arg(entry.name(), "id", id)?;
-            let checked = checked(id)?;
+            let checked = checked(id.unwrap_or_default())?;
             validate_id(&checked.id)?;
             Ok(checked)
         }
@@ -250,11 +225,11 @@ pub(super) fn reject_foreign_circuit(
     Ok(())
 }
 
-/// The [`BackendConfig`] the run goes to: `selection` resolved with the
-/// `allocation` [`check_arguments`] checked and `options`, and mapped by
-/// [`build_backend_config`], with the run's resolved `seed`
-/// checked against it ([`check_seed_for_backend`]: below `2^63` on Aer and
-/// CUNQA, #393). When that is the native simulator, its gate-parallel
+/// The [`BackendConfig`] the run goes to, and the [`Manifest`] it reports:
+/// `selection` resolved with the `allocation` [`check_arguments`] checked and
+/// `options`, and mapped by [`build_backend_config`], with the run's resolved
+/// `seed` checked against it ([`check_seed_for_backend`]: below `2^63` on Aer
+/// and CUNQA, #393). When that is the native simulator, its gate-parallel
 /// threshold is calibrated here, lazily, before the backend is built (#351);
 /// no other backend reads it, so they never pay for it.
 pub(super) fn backend_config(
@@ -263,14 +238,16 @@ pub(super) fn backend_config(
     allocation: Allocation,
     options: Option<OptionsArg>,
     seed: Option<u64>,
-) -> PyResult<BackendConfig> {
+) -> PyResult<(BackendConfig, Manifest)> {
+    let backend = selection.backend.clone();
     let target = selection.resolve(allocation, options.map(OptionsArg::into_inner))?;
+    let manifest = target.manifest(&backend);
     let config = build_backend_config(target)?;
     check_seed_for_backend(seed, &config)?;
     if matches!(config, BackendConfig::LocalNative { .. }) {
         calibration::prepare_native_threshold(py)?;
     }
-    Ok(config)
+    Ok((config, manifest))
 }
 
 /// The [`ExecutionConfig`] of a run: its effective `id`, its shots and QPUs,
@@ -339,27 +316,21 @@ mod tests {
     /// The selection of `infrastructure`/`backend` on the string path, or of
     /// `target` when given.
     fn selection(
-        entry: Entry,
         target: Option<&Bound<'_, PyAny>>,
         infrastructure: Option<&str>,
         backend: &str,
     ) -> Selection {
-        select(
-            entry,
-            TargetArgs {
-                target,
-                infrastructure: infrastructure.map(str::to_owned),
-                backend,
-                sim_method: "automatic",
-                noise_model: None,
-                fusion: None,
-                // Required for training on the string path, refused next to a
-                // target.
-                nodes: target.is_none().then(|| UnsignedArg::of(1)),
-                cores_per_qpu: target.is_none().then(|| UnsignedArg::of(1)),
-                walltime: None,
-            },
-        )
+        select(TargetArgs {
+            target,
+            infrastructure: infrastructure.map(str::to_owned),
+            backend,
+            sim_method: "automatic",
+            noise_model: None,
+            fusion: None,
+            nodes: None,
+            cores_per_qpu: None,
+            walltime: None,
+        })
         .expect("a valid selection")
     }
 
@@ -400,39 +371,33 @@ mod tests {
             for (entry, native_message, qmio_message) in entries {
                 let destinations = [
                     (
-                        selection(entry, None, Some("local"), "polypus"),
+                        selection(None, Some("local"), "polypus"),
                         Some(native_message),
                     ),
                     (
-                        selection(entry, Some(&native_target), None, "aer"),
+                        selection(Some(&native_target), None, "aer"),
                         Some(native_message),
                     ),
                     (
-                        selection(entry, None, Some("cunqa"), "polypus"),
+                        selection(None, Some("cunqa"), "polypus"),
                         Some(native_message),
                     ),
                     (
-                        selection(entry, None, Some("a-registered-name"), "polypus"),
+                        selection(None, Some("a-registered-name"), "polypus"),
                         Some(native_message),
                     ),
+                    (selection(None, Some("qmio"), "polypus"), Some(qmio_message)),
                     (
-                        selection(entry, None, Some("qmio"), "polypus"),
+                        selection(None, Some("qmio"), "openqasm"),
                         Some(qmio_message),
                     ),
                     (
-                        selection(entry, None, Some("qmio"), "openqasm"),
+                        selection(Some(&qmio_target), None, "aer"),
                         Some(qmio_message),
                     ),
-                    (
-                        selection(entry, Some(&qmio_target), None, "aer"),
-                        Some(qmio_message),
-                    ),
-                    (selection(entry, None, Some("local"), "aer"), None),
-                    (selection(entry, None, Some("cunqa"), "aer"), None),
-                    (
-                        selection(entry, None, Some("a-registered-name"), "aer"),
-                        None,
-                    ),
+                    (selection(None, Some("local"), "aer"), None),
+                    (selection(None, Some("cunqa"), "aer"), None),
+                    (selection(None, Some("a-registered-name"), "aer"), None),
                 ];
                 for (selection, refusal) in destinations {
                     let place = format!(
@@ -457,16 +422,6 @@ mod tests {
         });
     }
 
-    /// The two per-entry choices about the run id agree: an entry point that
-    /// trains takes the caller's `id`, and every other one generates its id
-    /// from its own label.
-    #[test]
-    fn an_entry_point_generates_its_id_exactly_when_it_does_not_train() {
-        for entry in [Entry::Run, Entry::Train, Entry::QmlTrain, Entry::QmlPredict] {
-            assert_eq!(entry.id_label().is_none(), entry.trains(), "{entry:?}");
-        }
-    }
-
     /// The run id's prefix: the caller's `id` when training, checked after
     /// `shots` and the allocation; generated from `n_qpus` and the
     /// infrastructure otherwise.
@@ -484,28 +439,27 @@ mod tests {
             )
             .map(|checked| checked.id)
         };
-        let run = selection(Entry::Run, None, Some("local"), "aer");
+        let run = selection(None, Some("local"), "aer");
         assert_eq!(id_of(Entry::Run, &run, 8, 3, None).unwrap(), "run_3_local");
-        let predict = selection(Entry::QmlPredict, None, Some("cunqa"), "aer");
+        let predict = selection(None, Some("cunqa"), "aer");
         assert_eq!(
             id_of(Entry::QmlPredict, &predict, 8, 2, None).unwrap(),
             "predict_2_cunqa"
         );
-        let train = selection(Entry::Train, None, Some("local"), "aer");
+        let train = selection(None, Some("local"), "aer");
         assert_eq!(
             id_of(Entry::Train, &train, 8, 1, Some("run1")).unwrap(),
             "run1"
         );
-        // `shots` before the `id` charset; a missing `id` before both.
+        // `shots` before the `id` charset.
         let err = id_of(Entry::Train, &train, 0, 1, Some("a b")).expect_err("shots=0 is rejected");
         crate::exceptions::tests::assert_configuration_error(&err, "shots must be >= 1, got 0");
         let err = id_of(Entry::Train, &train, 8, 1, Some("a b")).expect_err("a space is rejected");
         crate::exceptions::tests::assert_configuration_error(&err, "invalid character ' '");
-        let err = id_of(Entry::QmlTrain, &train, 0, 1, None).expect_err("a missing id is rejected");
-        assert_eq!(
-            err.to_string(),
-            "TypeError: train() missing 1 required positional argument: 'id'"
-        );
+        // Python requires `id`; a training entry point without one is checked
+        // as the empty id contract C-9 refuses, never given a generated one.
+        let err = id_of(Entry::QmlTrain, &train, 8, 1, None).expect_err("no id is rejected");
+        crate::exceptions::tests::assert_configuration_error(&err, "id must not be empty");
     }
 
     /// `qml.train` and `qml.predict` call [`backend_config`], which calibrates
@@ -544,53 +498,110 @@ mod tests {
                     );
                 }
             };
-            for entry in [Entry::QmlTrain, Entry::QmlPredict] {
-                for infrastructure in ["local", "cunqa", "qmio"] {
-                    for backend in [
-                        "aer",
-                        "AerSimulator",
-                        "polypus",
-                        "statevector",
-                        "polypus_statevector",
-                        "openqasm",
-                        "qir",
-                    ] {
-                        let args = TargetArgs {
-                            target: None,
-                            infrastructure: Some(infrastructure.to_owned()),
-                            backend,
-                            sim_method: "automatic",
-                            noise_model: None,
-                            fusion: None,
-                            nodes: Some(UnsignedArg::of(1)),
-                            cores_per_qpu: Some(UnsignedArg::of(1)),
-                            walltime: None,
-                        };
-                        if let Ok(selection) = select(entry, args) {
-                            check(selection, &format!("{infrastructure}/{backend}"));
-                        }
-                    }
-                }
-                for target in &targets {
+            for infrastructure in ["local", "cunqa", "qmio"] {
+                for backend in [
+                    "aer",
+                    "AerSimulator",
+                    "polypus",
+                    "statevector",
+                    "polypus_statevector",
+                    "openqasm",
+                    "qir",
+                ] {
                     let args = TargetArgs {
-                        target: Some(target),
-                        infrastructure: None,
-                        backend: "aer",
+                        target: None,
+                        infrastructure: Some(infrastructure.to_owned()),
+                        backend,
                         sim_method: "automatic",
                         noise_model: None,
                         fusion: None,
-                        nodes: None,
-                        cores_per_qpu: None,
+                        nodes: Some(UnsignedArg::of(1)),
+                        cores_per_qpu: Some(UnsignedArg::of(1)),
                         walltime: None,
                     };
-                    if let Ok(selection) = select(entry, args) {
-                        check(selection, &format!("target {target}"));
+                    if let Ok(selection) = select(args) {
+                        check(selection, &format!("{infrastructure}/{backend}"));
                     }
                 }
             }
-            // Per entry point: the three native aliases on `local` and the
-            // typed `Native`. Fewer would mean the loop above checked nothing.
-            assert_eq!(resolved_native, 2 * 4);
+            for target in &targets {
+                let args = TargetArgs {
+                    target: Some(target),
+                    infrastructure: None,
+                    backend: "aer",
+                    sim_method: "automatic",
+                    noise_model: None,
+                    fusion: None,
+                    nodes: None,
+                    cores_per_qpu: None,
+                    walltime: None,
+                };
+                if let Ok(selection) = select(args) {
+                    check(selection, &format!("target {target}"));
+                }
+            }
+            // The three native aliases on `local` and the typed `Native`. Fewer
+            // would mean the loops above checked nothing.
+            assert_eq!(resolved_native, 4);
+        });
+    }
+
+    /// The manifest [`backend_config`] returns for `selection`.
+    fn manifest_of(py: Python<'_>, selection: Selection) -> Manifest {
+        let allocation = selection.validate_allocation().expect("in range");
+        backend_config(py, selection, allocation, None, None)
+            .expect("the backend config builds")
+            .1
+    }
+
+    /// A run that is not on QMIO reports the `backend` string it was chosen
+    /// with, or the typed target's equivalent, and no program format.
+    #[test]
+    fn a_run_off_qmio_reports_its_backend_and_no_program_format() {
+        Python::initialize();
+        Python::attach(|py| {
+            let aer = py.get_type::<Aer>().call0().unwrap();
+            for (selection, backend) in [
+                (
+                    selection(None, Some("local"), "AerSimulator"),
+                    "AerSimulator",
+                ),
+                (selection(None, Some("cunqa"), "aer"), "aer"),
+                (selection(Some(&aer), None, "aer"), "aer"),
+            ] {
+                let manifest = manifest_of(py, selection);
+                assert_eq!(manifest.backend, backend);
+                assert_eq!(manifest.program_format, None, "{backend}");
+            }
+        });
+    }
+
+    /// Every spelling that runs on QMIO reports `"qmio"` as the backend and
+    /// the program format it chose, the entry-point default `"aer"` included
+    /// (OpenQASM), and so does a typed `Qmio` (#434).
+    #[cfg(feature = "qmio")]
+    #[test]
+    fn a_qmio_run_reports_qmio_and_its_program_format() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (backend, format) in [
+                ("aer", "openqasm"),
+                ("openqasm", "openqasm"),
+                ("qasm", "openqasm"),
+                ("qmio", "openqasm"),
+                ("qir", "qir"),
+                ("qir_text", "qir"),
+                ("qir_bitcode", "qir_bitcode"),
+                ("qir_compiled", "qir_bitcode"),
+            ] {
+                let manifest = manifest_of(py, selection(None, Some("qmio"), backend));
+                assert_eq!(manifest.backend, "qmio", "{backend}");
+                assert_eq!(manifest.program_format, Some(format), "{backend}");
+            }
+            let typed = py.get_type::<Qmio>().call1(("qir",)).unwrap();
+            let manifest = manifest_of(py, selection(Some(&typed), None, "aer"));
+            assert_eq!(manifest.backend, "qmio");
+            assert_eq!(manifest.program_format, Some("qir"));
         });
     }
 
@@ -615,20 +626,17 @@ mod tests {
                            n_qpus: &str,
                            nodes: &str,
                            cores_per_qpu: &str| {
-                let selection = select(
-                    Entry::Run,
-                    TargetArgs {
-                        target: None,
-                        infrastructure: Some(infrastructure.to_owned()),
-                        backend: "aer",
-                        sim_method: "automatic",
-                        noise_model: None,
-                        fusion: None,
-                        nodes: Some(read(nodes)),
-                        cores_per_qpu: Some(read(cores_per_qpu)),
-                        walltime: Some("soon".to_owned()),
-                    },
-                )
+                let selection = select(TargetArgs {
+                    target: None,
+                    infrastructure: Some(infrastructure.to_owned()),
+                    backend: "aer",
+                    sim_method: "automatic",
+                    noise_model: None,
+                    fusion: None,
+                    nodes: Some(read(nodes)),
+                    cores_per_qpu: Some(read(cores_per_qpu)),
+                    walltime: Some("soon".to_owned()),
+                })
                 .expect("the selection does not check the integers");
                 let err =
                     check_arguments(Entry::Run, &selection, &read(shots), &read(n_qpus), None)

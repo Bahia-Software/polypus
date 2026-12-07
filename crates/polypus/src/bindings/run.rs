@@ -117,9 +117,10 @@ use crate::orchestration::RunCircuitFlow;
 /// `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` given at
 /// all, or `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` is required.
-// `nodes`/`cores_per_qpu` are `None` at runtime so an explicit value next to
-// `target=` is seen; `text_signature` keeps showing their defaults.
-#[pyfunction(signature=(qc, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, *, trace=None, target=None), text_signature = "(qc, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, *, trace=None, target=None)")]
+// `infrastructure`/`nodes`/`cores_per_qpu` are `None` at runtime so an
+// explicit value next to `target=` is seen; `text_signature` shows their
+// defaults (`"local"`, 1, 2) and must name the same parameters, in order.
+#[pyfunction(signature=(qc, *, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, trace=None, target=None), text_signature = "(qc, *, shots, infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, trace=None, target=None)")]
 pub fn run_quantum_circuit<'py>(
     qc: Bound<'py, PyAny>,
     shots: UnsignedArg<u32>,
@@ -140,20 +141,17 @@ pub fn run_quantum_circuit<'py>(
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
     let start = Instant::now();
-    let selection = prepare::select(
-        Entry::Run,
-        TargetArgs {
-            target: target.as_ref(),
-            infrastructure,
-            backend,
-            sim_method,
-            noise_model,
-            fusion,
-            nodes,
-            cores_per_qpu,
-            walltime,
-        },
-    )?;
+    let selection = prepare::select(TargetArgs {
+        target: target.as_ref(),
+        infrastructure,
+        backend,
+        sim_method,
+        noise_model,
+        fusion,
+        nodes,
+        cores_per_qpu,
+        walltime,
+    })?;
     let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
     // Entry-point trace carrying the full circuit `Debug` repr on every call:
     // large and high-volume, so it stays at `debug` rather than the default log.
@@ -199,13 +197,16 @@ pub fn run_quantum_circuit<'py>(
     // Aer/CUNQA/QMIO. Gated on the resolved `BackendConfig`, not the raw
     // `backend` string, so it tracks the real dispatch rather than re-deriving
     // it from the kwargs.
-    let backend_config = prepare::backend_config(
+    let (backend_config, manifest) = prepare::backend_config(
         qc.py(),
         selection,
         checked.allocation,
         options,
         effective_seed,
     )?;
+    // From here `backend` is the device the run reports (C-7): `"qmio"` on
+    // QMIO, whose program format goes in `program_format`.
+    let backend = manifest.backend;
     let config = prepare::execution_config(
         id.clone(),
         shots,
@@ -236,7 +237,7 @@ pub fn run_quantum_circuit<'py>(
         polypus: python_version(env!("CARGO_PKG_VERSION")),
         method: None,
         dims: None,
-        backend: backend.to_owned(),
+        backend: backend.clone(),
         infrastructure: infrastructure.clone(),
         n_qpus,
         shots,
@@ -303,7 +304,8 @@ pub fn run_quantum_circuit<'py>(
                 merged_counts,
                 id,
                 seed: effective_seed,
-                backend: backend.to_string(),
+                backend,
+                program_format: manifest.program_format.map(str::to_owned),
                 infrastructure,
             },
         )
@@ -487,6 +489,78 @@ mod tests {
                 id1, id2,
                 "ids from identical calls must differ (unique per run)"
             );
+        });
+    }
+
+    /// A run on QMIO reports `"qmio"` as its backend and the program format
+    /// apart, also when called as before #434, with the default
+    /// `backend="aer"` (OpenQASM), and with a typed `Qmio`. A stand-in
+    /// registered as `"qmio"` answers in place of the QPU, every shot on `0`;
+    /// no other test in this binary builds a QMIO backend.
+    #[cfg(feature = "qmio")]
+    #[test]
+    fn a_qmio_run_reports_qmio_and_its_program_format() {
+        use crate::infrastructure::{
+            register_backend, BackendBuildContext, BackendError, BoundCircuit, QuantumBackend,
+            RunParams,
+        };
+
+        struct AllZeros;
+        impl QuantumBackend for AllZeros {
+            fn run_circuits(
+                &self,
+                qcs: &[BoundCircuit],
+                params: &RunParams,
+            ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+                Ok(qcs
+                    .iter()
+                    .map(|_| HashMap::from([("0".to_string(), u64::from(params.shots))]))
+                    .collect())
+            }
+        }
+        register_backend("qmio", |_ctx: &BackendBuildContext| {
+            Ok(Arc::new(AllZeros) as Arc<dyn QuantumBackend>)
+        });
+
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let manifest = |backend: &str, target: Option<Bound<'_, PyAny>>| {
+                let qc = PyString::new(py, &uniform3_qasm()).into_any();
+                let result = run_quantum_circuit(
+                    qc,
+                    UnsignedArg::of(8),
+                    target.is_none().then(|| "qmio".to_string()),
+                    UnsignedArg::of(1),
+                    None,
+                    None,
+                    "automatic",
+                    None,
+                    backend,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    target,
+                )
+                .expect("the stand-in runs the circuit");
+                let bound = result.bind(py);
+                let get = |name: &str| bound.getattr(name).unwrap();
+                assert_eq!(get("infrastructure").extract::<String>().unwrap(), "qmio");
+                assert_eq!(get("seed").extract::<Option<u64>>().unwrap(), None);
+                (
+                    get("backend").extract::<String>().unwrap(),
+                    get("program_format").extract::<Option<String>>().unwrap(),
+                )
+            };
+            let qmio = |format: &str| (String::from("qmio"), Some(format.to_owned()));
+            assert_eq!(manifest("aer", None), qmio("openqasm"));
+            assert_eq!(manifest("qir", None), qmio("qir"));
+            let typed = py
+                .get_type::<crate::bindings::targets::Qmio>()
+                .call1(("qir_bitcode",))
+                .unwrap();
+            assert_eq!(manifest("aer", Some(typed)), qmio("qir_bitcode"));
         });
     }
 

@@ -7,18 +7,15 @@ result = polypus.train(
     qc,  # parameterized polypus.Circuit or Qiskit QuantumCircuit
     polypus.DE(generations=100, population_size=50),
     shots=1024,
-    n_qpus=1,
-    dimensions=2,  # number of variational parameters
     expectation_function=cost,
-    infrastructure="local",
-    nodes=1,
-    cores_per_qpu=1,
     id="qaoa",
     seed=42,
 )
 ```
 
 Optimizers **maximise** the fitness. For a minimisation problem, return the negated cost.
+
+Every argument after `method` is keyword-only. `shots`, `expectation_function` and `id` are required; the rest have defaults, so the run above is local, on one QPU, with Aer.
 
 ## Parameters
 
@@ -27,19 +24,19 @@ Optimizers **maximise** the fitness. For a minimisation problem, return the nega
 | `qc` | Parameterized circuit: a `polypus.Circuit` with `polypus.Param(i)` angles, or a Qiskit `QuantumCircuit` |
 | `method` | `polypus.DE`, `polypus.PSO`, `polypus.QNG`, `polypus.CMAES`, `polypus.Adam`, `polypus.SPSA`, `polypus.Rotosolve`, or `polypus.External` for an optimizer from another library or of your own |
 | `shots` | Shots per circuit execution |
-| `n_qpus` | Number of QPUs the population is spread over |
-| `dimensions` | Number of variational parameters |
+| `n_qpus` | Number of QPUs the population is spread over (default 1) |
+| `dimensions` | Optional number of variational parameters. Without it, the circuit's free parameters are counted; a value that differs raises `polypus.ConfigurationError` before anything runs |
 | `expectation_function` | The fitness: a `bitstring -> float` callable, a `polypus.CachedCost`, or a native `polypus.Qubo` / `polypus.Ising` |
-| `infrastructure` | `"local"`, `"cunqa"` or `"qmio"` |
-| `nodes`, `cores_per_qpu` | SLURM allocation, used by `"cunqa"` only (must be `>= 1` there) |
+| `infrastructure` | `"local"` (default), `"cunqa"` or `"qmio"` |
+| `nodes`, `cores_per_qpu` | SLURM allocation, used by `"cunqa"` only (defaults 1 and 2; must be `>= 1` there) |
 | `walltime` | Optional SLURM walltime of the QPUs as `HH:MM:SS` (default `"10:00:00"`), used by `"cunqa"` only |
 | `id` | Run name prefix: `[A-Za-z0-9._-]`, at most 64 characters. A UUID is appended for uniqueness. |
 | `backend` | `"aer"` (default) or `"polypus"` for `infrastructure="local"` |
 | `seed` | Optional RNG seed. Without one, a seed is drawn from OS entropy and reported in the result. |
 | `initial_point` | Optional point to start the search from, such as an earlier run's `best_params`: `dimensions` finite numbers. See [Starting point](#starting-point). |
 | `final_shots` | Optional shots per circuit for one last batch that re-evaluates the best candidates after the optimizer stops: an integer `>= 1`. See [Final re-evaluation](#final-re-evaluation). |
-| `callback` | Keyword-only. Optional callable, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run. See [Watching and stopping a run](#watching-and-stopping-a-run). |
-| `trace` | Keyword-only. Optional path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12). See [Tracing the calls of a run](#tracing-the-calls-of-a-run). |
+| `callback` | Optional callable, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run. See [Watching and stopping a run](#watching-and-stopping-a-run). |
+| `trace` | Optional path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12). See [Tracing the calls of a run](#tracing-the-calls-of-a-run). |
 
 Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or without a `callback`. An exception raised by `expectation_function`, by the `ask()` or `tell()` of an [external optimizer](#external-optimizers), or by a `callback`, propagates as itself.
 

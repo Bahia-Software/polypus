@@ -27,6 +27,25 @@ pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> CircuitSource {
     }
 }
 
+/// The free parameters of `train`'s `qc`, which `source` was read from: a
+/// `polypus.Circuit` counts its own, a Qiskit circuit is `len(qc.parameters)`.
+/// Anything without `parameters` is neither, a `TypeError`.
+pub(super) fn circuit_parameter_count(
+    qc: &Bound<'_, PyAny>,
+    source: &CircuitSource,
+) -> PyResult<usize> {
+    if let Some(count) = source.num_params() {
+        return Ok(count);
+    }
+    let Ok(parameters) = qc.getattr("parameters") else {
+        return Err(PyTypeError::new_err(format!(
+            "qc must be a polypus.Circuit or a Qiskit QuantumCircuit, got {}",
+            qc.get_type().name()?
+        )));
+    };
+    parameters.len()
+}
+
 /// Start of the `ValueError` message for a circuit with free parameters, the
 /// same for a `polypus.Circuit` and a Qiskit `QuantumCircuit`.
 const UNBOUND_PARAMETERS: &str = "circuit has unbound parameters and cannot be executed directly";

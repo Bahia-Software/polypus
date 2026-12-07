@@ -36,7 +36,8 @@ use polypus_qml::{
 };
 
 use super::backend_config::{
-    checked_allocation, checked_seed, checked_shots_and_qpus, config_from_strings, validate_id,
+    build_backend_config, checked_allocation, checked_seed, checked_shots_and_qpus,
+    config_from_strings, validate_id,
 };
 use super::callback::validate_callback;
 use super::circuit::Circuit;
@@ -50,6 +51,7 @@ use super::results::{counts_to_pylist, finish_optimization, log_training_start, 
 use super::seeds::{
     check_seed_for_backend, method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id,
 };
+use super::targets::{target_from_strings, Manifest};
 use crate::evaluation::{
     candidate_window_size, Label, MinibatchConfig, OracleErrorSlot, QmlOracleFactory, QmlSource,
 };
@@ -1675,12 +1677,13 @@ impl<'a> Execution<'a, '_> {
     /// with an `id` of `id_prefix` plus a UUID and the seed: an explicit one
     /// outside a `u64` is a `polypus.ConfigurationError`; then `None` on
     /// `qmio`, where an explicit one is a `polypus.ConfigurationError`, else
-    /// the explicit one or one drawn from OS entropy (C-7).
+    /// the explicit one or one drawn from OS entropy (C-7). With it, the run's
+    /// [`Manifest`]: on QMIO, `"qmio"` and the program format.
     fn into_config(
         self,
         checked: CheckedExecution<'_>,
         id_prefix: &str,
-    ) -> PyResult<ExecutionConfig> {
+    ) -> PyResult<(ExecutionConfig, Manifest)> {
         let explicit_seed = checked_seed(self.seed.as_ref(), configuration_error)?;
         // As in `run_quantum_circuit` (C-7): `qmio` is hardware, so a seed there
         // would be silently ineffective.
@@ -1694,7 +1697,7 @@ impl<'a> Execution<'a, '_> {
         } else {
             Some(seed_or_entropy(explicit_seed, random_seed)?)
         };
-        let backend_config = config_from_strings(
+        let target = target_from_strings(
             self.infrastructure,
             checked.backend,
             self.sim_method,
@@ -1705,8 +1708,10 @@ impl<'a> Execution<'a, '_> {
             None,
             self.options.map(OptionsArg::into_inner),
         )?;
+        let manifest = target.manifest(checked.backend);
+        let backend_config = build_backend_config(target)?;
         check_seed_for_backend(seed, &backend_config)?;
-        Ok(ExecutionConfig {
+        let config = ExecutionConfig {
             id: unique_id(id_prefix)?,
             shots: checked.shots,
             n_qpus: checked.n_qpus,
@@ -1714,7 +1719,8 @@ impl<'a> Execution<'a, '_> {
             backend_config,
             opt_level: OptLevel::default(),
             seed,
-        })
+        };
+        Ok((config, manifest))
     }
 }
 
@@ -1726,6 +1732,8 @@ struct RowsRun {
     id: String,
     seed: Option<u64>,
     backend: String,
+    /// On QMIO, the program format the rows went in (C-7).
+    program_format: Option<&'static str>,
     infrastructure: String,
 }
 
@@ -1831,7 +1839,6 @@ impl TrainedModel {
         super::python_log::refresh_levels(py);
         let start = Instant::now();
         let checked = exec.check()?;
-        let backend = checked.backend;
         // The labels play no part in inference.
         let (rows, _) = native_dataset(x, None)?;
         let compiled = self
@@ -1852,7 +1859,11 @@ impl TrainedModel {
             checked.shots,
             exec.exact,
         );
-        let config = exec.into_config(checked, &format!("qml_{n_qpus}_{infrastructure}"))?;
+        let (config, manifest) =
+            exec.into_config(checked, &format!("qml_{n_qpus}_{infrastructure}"))?;
+        // The device the run reports: `"qmio"` on QMIO, as in
+        // `run_quantum_circuit`.
+        let backend = manifest.backend;
         let (id, seed) = (config.id.clone(), config.seed);
         log::info!(
             "qml inference {id} starting: rows={}, infrastructure={infrastructure}, \
@@ -1902,7 +1913,8 @@ impl TrainedModel {
             results,
             id,
             seed,
-            backend: backend.to_string(),
+            backend,
+            program_format: manifest.program_format,
             infrastructure: infrastructure.to_string(),
         })
     }
@@ -2081,6 +2093,7 @@ impl TrainedModel {
                     id: run.id,
                     seed: run.seed,
                     backend: run.backend,
+                    program_format: run.program_format.map(str::to_owned),
                     infrastructure: run.infrastructure,
                 },
             )
@@ -3246,7 +3259,8 @@ fn run_primitive<P: Primitive + Send>(
         checked.shots,
         exec.exact,
     );
-    let config = exec.into_config(checked, &format!("qml_{entry}_{n_qpus}_{infrastructure}"))?;
+    let (config, _) =
+        exec.into_config(checked, &format!("qml_{entry}_{n_qpus}_{infrastructure}"))?;
     let (id, seed) = (config.id.clone(), config.seed);
     let circuits_per_sample = primitive.circuits_per_sample();
     log::info!(
@@ -4060,6 +4074,42 @@ mod tests {
         assert_eq!(resolve_backend(None, "cunqa"), "aer");
         assert_eq!(resolve_backend(None, "qmio"), "aer");
         assert_eq!(resolve_backend(Some("aer"), "local"), "aer");
+    }
+
+    /// The manifest of a native model's run: on QMIO the device and the
+    /// program format apart, as `run_quantum_circuit` reports them (#434).
+    #[test]
+    fn a_native_model_run_reports_its_device_and_program_format() {
+        Python::initialize();
+        let manifest = |infrastructure: &str, backend: Option<&str>| {
+            let exec = Execution {
+                shots: UnsignedArg::of(8),
+                infrastructure,
+                n_qpus: UnsignedArg::of(1),
+                nodes: UnsignedArg::of(1),
+                cores_per_qpu: UnsignedArg::of(2),
+                walltime: None,
+                options: None,
+                sim_method: "automatic",
+                noise_model: None,
+                backend,
+                seed: None,
+                exact: false,
+            };
+            let checked = exec.check().unwrap();
+            exec.into_config(checked, "manifest").unwrap().1
+        };
+        let device = |backend: &str, program_format| Manifest {
+            backend: backend.to_owned(),
+            program_format,
+        };
+        assert_eq!(manifest("local", None), device("polypus", None));
+        assert_eq!(manifest("local", Some("aer")), device("aer", None));
+        #[cfg(feature = "qmio")]
+        {
+            assert_eq!(manifest("qmio", None), device("qmio", Some("openqasm")));
+            assert_eq!(manifest("qmio", Some("qir")), device("qmio", Some("qir")));
+        }
     }
 
     #[test]

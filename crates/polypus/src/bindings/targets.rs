@@ -20,7 +20,9 @@ use crate::exceptions::configuration_error;
 use crate::infrastructure::OptionValue;
 
 /// Entry-point defaults of the string arguments. An argument that differs from
-/// its default is "given", and conflicts with `target=`.
+/// its default is "given", and conflicts with `target=`; `infrastructure`,
+/// `nodes` and `cores_per_qpu` conflict whenever they are given at all.
+pub(crate) const DEFAULT_INFRASTRUCTURE: &str = "local";
 pub(crate) const DEFAULT_BACKEND: &str = "aer";
 pub(crate) const DEFAULT_SIM_METHOD: &str = "automatic";
 pub(crate) const DEFAULT_NODES: u32 = 1;
@@ -148,6 +150,17 @@ fn qmio_program_format(backend: &str) -> PyResult<ProgramFormat> {
     }
 }
 
+/// Where a run reports it ran (contract C-7): `RunResult.backend` and
+/// `RunResult.program_format`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Manifest {
+    /// The device: `"qmio"` on QMIO, else the `backend` string the run was
+    /// chosen with.
+    pub(crate) backend: String,
+    /// The program format submitted to QMIO; `None` everywhere else.
+    pub(crate) program_format: Option<&'static str>,
+}
+
 /// Where a run executes and the settings that backend reads.
 pub(crate) enum Target {
     Aer {
@@ -194,6 +207,23 @@ impl Target {
             Self::Aer { .. } | Self::Cunqa { .. } | Self::Registered { .. } => {
                 DEFAULT_BACKEND.to_owned()
             }
+        }
+    }
+
+    /// What a run on this target reports, `backend` being the string it was
+    /// chosen with ([`Selection::backend`]). On QMIO that string is a program
+    /// format, or the entry-point default, so the device is `"qmio"` and the
+    /// format is reported apart (#434).
+    pub(crate) fn manifest(&self, backend: &str) -> Manifest {
+        match self {
+            Self::Qmio { program_format, .. } => Manifest {
+                backend: "qmio".to_owned(),
+                program_format: Some(program_format.public_name()),
+            },
+            _ => Manifest {
+                backend: backend.to_owned(),
+                program_format: None,
+            },
         }
     }
 
@@ -538,15 +568,6 @@ fn with_options(target: Target, options: Option<HashMap<String, OptionValue>>) -
     }
 }
 
-/// A `TypeError` like the one Python raises for a missing argument.
-pub(crate) fn require_arg<T>(func: &str, name: &str, value: Option<T>) -> PyResult<T> {
-    value.ok_or_else(|| {
-        pyo3::exceptions::PyTypeError::new_err(format!(
-            "{func}() missing 1 required positional argument: '{name}'"
-        ))
-    })
-}
-
 /// The target an entry point runs on, chosen by `target=` or by the strings.
 pub(crate) struct Selection {
     /// The infrastructure and backend strings of the manifest: the caller's on
@@ -584,8 +605,8 @@ impl Selection {
     /// `nodes`, `cores_per_qpu` or `walltime` given, or `backend`/`sim_method`
     /// off its default, is a `ConfigurationError` naming each one: a given
     /// `nodes` or `cores_per_qpu` is a conflict even when it is out of range.
+    /// Without `target`, an omitted `infrastructure` is `"local"`.
     pub(crate) fn new(
-        func: &str,
         target: Option<&Bound<'_, PyAny>>,
         infrastructure: Option<String>,
         backend: &str,
@@ -606,7 +627,7 @@ impl Selection {
         };
         let Some(target) = target else {
             return Ok(Self {
-                infrastructure: require_arg(func, "infrastructure", infrastructure)?,
+                infrastructure: infrastructure.unwrap_or_else(|| DEFAULT_INFRASTRUCTURE.to_owned()),
                 backend: backend.to_owned(),
                 typed: None,
                 strings,
@@ -640,16 +661,6 @@ impl Selection {
             typed: Some(target),
             strings,
         })
-    }
-
-    /// For `train`/`qml.train`, where `nodes` and `cores_per_qpu` have no
-    /// default: the string path still requires both.
-    pub(crate) fn require_allocation(&self, func: &str) -> PyResult<()> {
-        if self.typed.is_none() {
-            require_arg(func, "nodes", self.strings.nodes.as_ref())?;
-            require_arg(func, "cores_per_qpu", self.strings.cores_per_qpu.as_ref())?;
-        }
-        Ok(())
     }
 
     /// Check the CUNQA allocation (defaults where not given), as before
@@ -1158,6 +1169,64 @@ mod tests {
         for (target, (infrastructure, backend)) in cases {
             assert_eq!(target.infrastructure_label(), infrastructure);
             assert_eq!(target.backend_label(), backend);
+        }
+    }
+
+    /// QMIO is the device a QMIO run reports, whatever `backend` string chose
+    /// its program format, and the format is reported apart (#434).
+    #[test]
+    fn a_qmio_run_reports_qmio_and_its_program_format() {
+        for (program_format, name) in [
+            (ProgramFormat::OpenQasm, "openqasm"),
+            (ProgramFormat::QirText, "qir"),
+            (ProgramFormat::QirBitcode, "qir_bitcode"),
+        ] {
+            let target = Target::Qmio {
+                program_format,
+                options: HashMap::new(),
+            };
+            for backend in ["aer", "openqasm", "qir_compiled"] {
+                let manifest = target.manifest(backend);
+                assert_eq!(manifest.backend, "qmio", "{backend}");
+                assert_eq!(manifest.program_format, Some(name), "{backend}");
+            }
+        }
+    }
+
+    /// Any other run reports the `backend` string it was chosen with, and no
+    /// program format.
+    #[test]
+    fn any_other_run_reports_its_backend_and_no_program_format() {
+        let cases = [
+            (
+                Target::Aer {
+                    sim_method: "automatic".into(),
+                    noise_model: None,
+                },
+                "AerSimulator",
+            ),
+            (Target::Native { fusion: None }, "statevector"),
+            (
+                Target::Cunqa {
+                    nodes: 1,
+                    cores_per_qpu: 2,
+                    walltime: None,
+                    sim_method: "automatic".into(),
+                },
+                "aer",
+            ),
+            (
+                Target::Registered {
+                    name: "subprocess".into(),
+                    options: HashMap::new(),
+                },
+                "aer",
+            ),
+        ];
+        for (target, backend) in cases {
+            let manifest = target.manifest(backend);
+            assert_eq!(manifest.backend, backend);
+            assert_eq!(manifest.program_format, None, "{backend}");
         }
     }
 }
