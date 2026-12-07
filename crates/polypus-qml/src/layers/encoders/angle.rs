@@ -47,11 +47,11 @@ impl LayerOps for AngleEncoder {
                 active: ctx.active.len(),
             });
         }
+        // One rotation per feature, after its Hadamard if one is prepended.
         // Encoders reserve no θ: the range stays empty and the cursor unmoved.
-        Ok(LayerAllocation {
-            params: ctx.param_cursor..ctx.param_cursor,
-            active: ctx.active.clone(),
-        })
+        let per_feature = 1 + usize::from(self.prepend_hadamard);
+        let gates = ctx.num_features.checked_mul(per_feature);
+        ctx.allocate(gates, Some(0))
     }
 
     fn emit_traced(
@@ -92,6 +92,7 @@ mod tests {
             num_features,
             param_cursor: 0,
             layers_planned: 0,
+            gate_count: 0,
         }
     }
 

@@ -25,8 +25,9 @@
 #                              the Planner that sizes/runs circuit waves — how a circuit runs (PyO3)
 #   - crates/polypus-orchestration : Flow/Scheduler/Resources policy + optimizer dispatch —
 #                              how a flow is orchestrated (pure Rust, deliberately pyo3-free)
-#   - crates/polypus-evaluation : the oracles (VqcOracle, QmlOracle, variance) and their
-#                              OracleFactory assembly — how a candidate is evaluated (PyO3)
+#   - crates/polypus-evaluation : the oracles (VqcOracle, QmlOracle, PauliSumOracle,
+#                              variance) and their OracleFactory assembly — how a
+#                              candidate is evaluated (PyO3)
 #   - crates/polypus-logger  : pure-Rust logging sink (a `log::Log` implementation) shared by
 #                              the whole workspace; libraries emit via the `log` facade, only
 #                              the app layer installs it (no PyO3)
@@ -44,7 +45,7 @@ resolver = "3"
 
 # Shared package metadata, inherited by member crates via `<key>.workspace = true`.
 [workspace.package]
-version = "0.9.0-dev"
+version = "0.9.0"
 edition = "2021"
 # MSRV, guarded by the `msrv` CI job; the workspace's own code needs far less.
 # The `qmio` feature needs Rust 1.89 (zeromq 0.7), which the same job checks
@@ -61,19 +62,19 @@ license = "EUPL-1.2"
 repository = "https://github.com/Bahia-Software/polypus"
 
 [workspace.dependencies]
-polypus-circuit    = { path = "crates/polypus-circuit", version = "0.9.0-dev" }
-polypus-backend    = { path = "crates/polypus-backend", version = "0.9.0-dev" }
-polypus-backend-conformance = { path = "crates/polypus-backend-conformance", version = "0.9.0-dev" }
-polypus-physics    = { path = "crates/polypus-physics", version = "0.9.0-dev" }
-polypus-sim        = { path = "crates/polypus-sim", version = "0.9.0-dev" }
-polypus-optimizers = { path = "crates/polypus-optimizers", version = "0.9.0-dev" }
-polypus-observable = { path = "crates/polypus-observable", version = "0.9.0-dev" }
-polypus-qml        = { path = "crates/polypus-qml", version = "0.9.0-dev" }
-polypus-subprocess-backend = { path = "crates/polypus-subprocess-backend", version = "0.9.0-dev" }
-polypus-infrastructure = { path = "crates/polypus-infrastructure", version = "0.9.0-dev" }
-polypus-orchestration = { path = "crates/polypus-orchestration", version = "0.9.0-dev" }
-polypus-evaluation = { path = "crates/polypus-evaluation", version = "0.9.0-dev" }
-polypus-logger     = { path = "crates/polypus-logger", version = "0.9.0-dev" }
+polypus-circuit    = { path = "crates/polypus-circuit", version = "0.9.0" }
+polypus-backend    = { path = "crates/polypus-backend", version = "0.9.0" }
+polypus-backend-conformance = { path = "crates/polypus-backend-conformance", version = "0.9.0" }
+polypus-physics    = { path = "crates/polypus-physics", version = "0.9.0" }
+polypus-sim        = { path = "crates/polypus-sim", version = "0.9.0" }
+polypus-optimizers = { path = "crates/polypus-optimizers", version = "0.9.0" }
+polypus-observable = { path = "crates/polypus-observable", version = "0.9.0" }
+polypus-qml        = { path = "crates/polypus-qml", version = "0.9.0" }
+polypus-subprocess-backend = { path = "crates/polypus-subprocess-backend", version = "0.9.0" }
+polypus-infrastructure = { path = "crates/polypus-infrastructure", version = "0.9.0" }
+polypus-orchestration = { path = "crates/polypus-orchestration", version = "0.9.0" }
+polypus-evaluation = { path = "crates/polypus-evaluation", version = "0.9.0" }
+polypus-logger     = { path = "crates/polypus-logger", version = "0.9.0" }
 
 # Shared external dependencies pinned once for the whole workspace.
 # Each requirement is a tested floor: the `rust-minimal-versions` CI job builds
@@ -99,7 +100,7 @@ rand               = "0.10"
 # its own version, so an older `serde` can't share a lock with it.
 serde              = { version = "1.0.221", features = ["derive"] }
 serde_json         = "1.0.127"
-nix                = { version = "0.31", features = ["signal", "process"] }
+nix                = { version = "0.32", features = ["signal", "process"] }
 # PyO3 for the crates that touch Python (`polypus`, `polypus-infrastructure`,
 # `polypus-evaluation`): one pyo3 in the graph. rust-numpy releases are pinned
 # 1:1 to a pyo3 minor, so bump `numpy` together with `pyo3`. Features (e.g.

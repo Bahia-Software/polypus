@@ -2,8 +2,8 @@
 //! (and, optionally, sampled measurement counts).
 
 use crate::error::SimError;
-use crate::rng::SplitMix64;
 use crate::statevector::Statevector;
+use polypus_circuit::rng::SplitMix64;
 use polypus_circuit::{ConcreteCircuit, GateInstruction};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -318,8 +318,29 @@ impl StatevectorSimulator {
         shots: usize,
         seed: u64,
     ) -> Result<HashMap<usize, u64>, SimError> {
+        self.run_and_sample_cancellable(circuit, shots, seed, None)
+    }
+
+    /// [`run_and_sample`](Self::run_and_sample), with the option to stop the
+    /// simulation part-way: `should_cancel` is the hook of
+    /// [`Simulator::run_cancellable`], under the same "periodically" contract.
+    /// The sampling that follows is not a cancellation point. Passing `None` is
+    /// exactly `run_and_sample`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `run_and_sample`, in the same order — so
+    /// [`SimError::ClbitOutOfRange`] still comes before simulating — and
+    /// [`SimError::Cancelled`] if `should_cancel` returned `true`.
+    pub fn run_and_sample_cancellable(
+        &self,
+        circuit: &ConcreteCircuit,
+        shots: usize,
+        seed: u64,
+        should_cancel: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<HashMap<usize, u64>, SimError> {
         check_clbits(circuit)?;
-        let sv = self.run(circuit)?;
+        let sv = self.run_cancellable(circuit, should_cancel)?;
         sample_projected(circuit, &sv, shots, seed)
     }
 }

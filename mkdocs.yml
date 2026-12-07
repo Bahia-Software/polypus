@@ -90,7 +90,10 @@ validation:
     anchors: warn
 
 extra:
-  version: 0.9.0-dev
+  # Workspace version of the commit the site is built from, and the last
+  # release; both are set by the release steps in docs/RELEASING.md.
+  version: 0.9.0
+  released: 0.9.0
   generator: false
   social:
     - icon: fontawesome/brands/github
@@ -137,4 +140,6 @@ nav:
           - adr/0006-declared-classical-registers.md
           - adr/0007-native-qml.md
           - adr/0008-vector-jacobian-product.md
+          - adr/0009-pauli-sum-oracle.md
+          - adr/0010-planner-watches-interrupts-mid-wave.md
   - Changelog: changelog.md

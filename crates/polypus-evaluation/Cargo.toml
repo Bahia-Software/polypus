@@ -25,8 +25,15 @@ polypus-qml = { workspace = true }
 pyo3 = { workspace = true }
 # Count-weighted aggregation in the Python-callback observable fallback.
 rayon = { workspace = true }
+# Library diagnostics through the `log` facade (e.g. a Pauli-sum template
+# without an exact gradient); only the app layer installs a logger.
+log = { workspace = true }
 
 [dev-dependencies]
+# The Pauli-sum oracle's acceptance tests (#531): H2's Hamiltonian and exact
+# energy, and the simulator to check the test ansatz without shots.
+polypus-physics = { workspace = true }
+polypus-sim = { workspace = true }
 # The oracle's tests build a problem whose templates hold gates no layer emits
 # (issue #561); the feature only exists for tests, never for a library build.
 polypus-qml = { workspace = true, features = ["test-support"] }

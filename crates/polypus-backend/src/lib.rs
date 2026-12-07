@@ -60,6 +60,28 @@ pub use registry::{
 pub use seed::{stream_seed, CallSeeds};
 pub use transpiler::{IdentityTranspiler, OptLevel, TranspileOptions, Transpiler};
 
+/// Groups consecutive replicas of `shot_batches` that request the same shot
+/// count, as `(first replica index, shots, replica count)`, in order. A
+/// backend that submits one batch per group, such as the default
+/// [`run_shots_distributed`](QuantumBackend::run_shots_distributed), makes one
+/// call per group; the first index is the group's offset within the replicas,
+/// which CUNQA uses as its QPU and seed offset (contract C-7). A group of zero
+/// shots is listed like any other: whether to submit it is the caller's call.
+pub fn shot_groups(shot_batches: &[u32]) -> Vec<(usize, u32, usize)> {
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < shot_batches.len() {
+        let shots = shot_batches[i];
+        let mut j = i + 1;
+        while j < shot_batches.len() && shot_batches[j] == shots {
+            j += 1;
+        }
+        groups.push((i, shots, j - i));
+        i = j;
+    }
+    groups
+}
+
 /// Wave size a memory-budgeted backend (native/local) should report from
 /// [`capabilities_for`](QuantumBackend::capabilities_for) for a batch of
 /// `batch_len` circuits whose widest is `widest_qubits`, running on `cores`
@@ -160,22 +182,15 @@ pub trait QuantumBackend: Send + Sync {
         params: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
         let mut out: Vec<HashMap<String, u64>> = Vec::with_capacity(shot_batches.len());
-        let mut i = 0;
-        while i < shot_batches.len() {
-            let shots = shot_batches[i];
-            let mut j = i + 1;
-            while j < shot_batches.len() && shot_batches[j] == shots {
-                j += 1;
-            }
+        for (_, shots, len) in shot_groups(shot_batches) {
             if shots > 0 {
-                let qcs: Vec<BoundCircuit> = (i..j).map(|_| qc.duplicate()).collect();
+                let qcs: Vec<BoundCircuit> = (0..len).map(|_| qc.duplicate()).collect();
                 let mut cfg = params.clone();
                 cfg.shots = shots;
                 out.extend(self.run_circuits(&qcs, &cfg)?);
             } else {
-                out.extend((i..j).map(|_| HashMap::new()));
+                out.extend((0..len).map(|_| HashMap::new()));
             }
-            i = j;
         }
         Ok(out)
     }
@@ -183,40 +198,82 @@ pub trait QuantumBackend: Send + Sync {
     /// Release any held resources (SLURM jobs, cloud sessions, QPU reservations, …).
     fn close(&self) {}
 
-    /// **Asynchronously abort an in-flight [`run_circuits`](Self::run_circuits)
-    /// call**, invoked from *another thread* while a call is blocked.
+    /// **Asynchronously abort the in-flight [`run_circuits`](Self::run_circuits)
+    /// and [`run_shots_distributed`](Self::run_shots_distributed) calls**, invoked
+    /// from *another thread* while a call runs or is blocked.
     ///
-    /// The cooperative [`CancelToken`] only takes effect *between* waves (a wave is
-    /// atomic). Once a `run_circuits` call has started, nothing stops it until it
-    /// returns — which is fine for the built-in backends, whose calls are either a
-    /// fast CPU loop (native) or a blocking Python/network call that returns on its
-    /// own. A backend that blocks for a long time on an external resource — the
-    /// subprocess bridge (a worker parked in `recv()`), a cloud session — overrides
-    /// this to signal that resource (e.g. send a signal to the child process) so
-    /// the blocked call unblocks and returns [`BackendError::Unresponsive`] or a
-    /// provider error. Polling a token from inside such a backend cannot work: the
-    /// thread is blocked and never reaches a poll point; hence this out-of-band
-    /// hook.
+    /// Once a call has started, nothing inside it can poll a [`CancelToken`]: the
+    /// thread is computing or blocked and never reaches a poll point; hence this
+    /// out-of-band hook. An override makes the calls in flight return soon,
+    /// typically with [`BackendError::Aborted`]: for example by stopping a
+    /// simulation at its next checkpoint, abandoning a network request, or
+    /// signalling a worker process. A call that starts after `cancel` returns
+    /// is not affected. It acts on every call in flight on this instance,
+    /// whichever run made it.
+    ///
+    /// Two callers exist, each enabled by its own opt-in:
+    /// - the **planner**, when it watches a wave
+    ///   ([`interrupts_mid_wave`](Self::interrupts_mid_wave)), on an interrupt
+    ///   (Ctrl+C at the Polypus edge) or a cooperative cancel of the run's token;
+    /// - the watcher thread of `polypus-orchestration`'s
+    ///   `Scheduler::run_cancellable`
+    ///   ([`wants_cancel_watcher`](Self::wants_cancel_watcher)), on a cooperative
+    ///   cancel only.
     ///
     /// The default is a no-op — correct for every backend whose calls are
-    /// self-terminating. The planner-side watcher thread that calls this when a
-    /// [`CancelToken`] flips mid-wave lives in `polypus-orchestration`'s
-    /// `Scheduler::run_cancellable`, and is spawned only for backends that opt in via
-    /// [`wants_cancel_watcher`](Self::wants_cancel_watcher).
+    /// self-terminating and short.
     fn cancel(&self) {}
 
-    /// Whether a run driving this backend should spawn the mid-wave cancellation
+    /// Whether a run driving this backend should spawn the scheduler's
     /// **watcher thread** that calls [`cancel`](Self::cancel) when the run's
-    /// [`CancelToken`] flips.
+    /// [`CancelToken`] is cancelled.
     ///
-    /// The default is `false`: every built-in backend's `run_circuits` is
-    /// self-terminating (a fast CPU loop, or a blocking Python/network call that
-    /// returns on its own), so a watcher would be a thread spawned per run for a
-    /// no-op `cancel` — pure overhead and no behaviour change. A backend that can
-    /// block for a long time on an external resource and *needs* an out-of-band
-    /// abort — the subprocess bridge, a cloud session — overrides this to `true`,
-    /// and only then does `Scheduler::run_cancellable` spawn the watcher for it.
+    /// The default is `false`. The watcher is a thread for the whole run that
+    /// checks the token every 50 ms and is joined when the run ends, so the run
+    /// can take up to 50 ms longer; it never polls the token's [`Interrupt`]
+    /// guard, so it never sees a Ctrl+C. A backend that blocks for a long
+    /// time on an external resource and is interrupted by other means — the
+    /// subprocess bridge, whose worker gets the terminal's Ctrl+C through its
+    /// process group — overrides this to `true`, and only then does
+    /// `Scheduler::run_cancellable` spawn the watcher for it. A backend that
+    /// wants Ctrl+C to stop a wave in flight opts into
+    /// [`interrupts_mid_wave`](Self::interrupts_mid_wave) instead.
     fn wants_cancel_watcher(&self) -> bool {
+        false
+    }
+
+    /// Whether a [`Planner`] should **watch the wave of `tasks` from the calling
+    /// thread** and call [`cancel`](Self::cancel) if the run is interrupted or
+    /// cancelled while that wave is in flight. Asked once per wave, on the
+    /// calling thread, with the tasks of that wave only.
+    ///
+    /// When `true` and the run's [`CancelToken`] carries an
+    /// [`Interrupt`] guard that can see an interrupt from the calling thread, the
+    /// planner makes the wave's call on a scoped thread and polls the token
+    /// from the calling thread every 25 ms — the thread where the Polypus edge's
+    /// Ctrl+C check works. On an interrupt it calls `cancel` once, waits for the
+    /// call to return and ends the run with the interrupt's error; on a
+    /// cooperative cancel, with [`InfrastructureError::Cancelled`]. The thread is
+    /// created for the wave and joined before the planner moves on, and the
+    /// worker wakes the calling thread as it ends, so a short wave does not wait
+    /// for a poll.
+    ///
+    /// Watching has a fixed cost per wave (a thread created and joined; ADR 0010
+    /// has the measurement), so a backend whose waves can be very short
+    /// answers `true` only for the waves long enough to be worth it, for
+    /// instance from an estimate of the work they do.
+    ///
+    /// The default is `false`: the wave runs on the calling thread and an
+    /// interrupt is seen when it ends. Override it only together with a `cancel`
+    /// that stops a call in flight, and only if `run_circuits` and
+    /// `run_shots_distributed` may run on a thread other than the caller's
+    /// (a backend whose calls must run Python on the caller's thread must not).
+    /// That thread is a new one with the default stack size, and it does not
+    /// inherit the caller's thread-local context: a call made inside a
+    /// `rayon::ThreadPool::install` scope, for instance, sends the rayon work of
+    /// a watched wave to rayon's global pool instead of that pool.
+    fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
+        let _ = tasks;
         false
     }
 
@@ -261,7 +318,7 @@ pub trait QuantumBackend: Send + Sync {
         Ok(self.capabilities())
     }
 
-    /// The sensible default planner for this backend: the atomic-wave
+    /// The sensible default planner for this backend: the wave-by-wave
     /// [`SequentialPlanner`], used by every backend. The `polypus` edge opts into
     /// the [`ShotDistributingPlanner`] for single-circuit shot distribution.
     fn default_planner(&self) -> Arc<dyn Planner> {
@@ -506,14 +563,52 @@ mod default_method_tests {
         assert!(idle.calls.lock().unwrap().is_empty());
     }
 
+    /// Zeros between equal shot counts split them into groups of their own:
+    /// each zero group submits nothing and yields empty maps in its place.
+    #[test]
+    fn run_shots_distributed_keeps_interleaved_zeros_in_place() {
+        let backend = MinimalBackend::default();
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let out = backend
+            .run_shots_distributed(&circuit, &[0, 2, 0, 2, 2, 0], &params())
+            .unwrap();
+        assert_eq!(*backend.calls.lock().unwrap(), vec![(1, 2), (2, 2)]);
+        let sums: Vec<u64> = out.iter().map(|c| c.values().sum()).collect();
+        assert_eq!(sums, vec![0, 2, 0, 2, 2, 0]);
+        assert!(out[0].is_empty() && out[2].is_empty() && out[5].is_empty());
+    }
+
     #[test]
     fn the_optional_hooks_default_to_off() {
         let backend = MinimalBackend::default();
         assert!(!backend.wants_cancel_watcher());
+        assert!(!backend.interrupts_mid_wave(&[]));
         assert_eq!(backend.replica_count(), None);
         assert_eq!(backend.walltime(), None);
         let caps = backend.capabilities();
         assert_eq!(caps.max_concurrency, usize::MAX);
         assert!(caps.supports_shot_distribution);
+    }
+}
+
+#[cfg(test)]
+mod shot_groups_tests {
+    use super::shot_groups;
+
+    #[test]
+    fn shot_groups_give_each_batch_size_its_first_replica_index() {
+        assert_eq!(shot_groups(&[4, 3, 3]), vec![(0, 4, 1), (1, 3, 2)]);
+        assert_eq!(shot_groups(&[1, 1, 0]), vec![(0, 1, 2), (2, 0, 1)]);
+        assert_eq!(shot_groups(&[5, 5]), vec![(0, 5, 2)]);
+        assert!(shot_groups(&[]).is_empty());
+    }
+
+    /// A shot count that comes back after another starts a group of its own.
+    #[test]
+    fn shot_groups_split_a_repeated_count_by_what_lies_between() {
+        assert_eq!(
+            shot_groups(&[0, 2, 0, 2, 2, 0]),
+            vec![(0, 0, 1), (1, 2, 1), (2, 0, 1), (3, 2, 2), (5, 0, 1)]
+        );
     }
 }
