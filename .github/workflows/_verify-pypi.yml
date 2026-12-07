@@ -4,7 +4,10 @@
 # straight from PyPI, assert the dependency closure never pulls ZeroMQ or CUNQA
 # (i.e. the qmio/QMIO feature stayed out of the default build), and run the
 # README Bell example end to end: on the native backend, as the README
-# quickstart does, and separately on Aer.
+# quickstart does, and separately on Aer. Each install step also checks that
+# the version pip resolved is the one asked for: the exact `version` input, or
+# the newest release on PyPI for 'latest'. Otherwise a run could pass the Bell
+# checks against an older release and report green.
 #
 # Called by:
 #   • release.yml         — after publishing, with the exact released version.
@@ -26,6 +29,9 @@ jobs:
   # Wheel path: what a normal `pip install` gets. `--only-binary=:all:` means a
   # self-contained wheel is the ONLY thing that can satisfy the install (no source
   # build), so a green run proves the wheel needs no Rust and no system libs.
+  # With 'latest', that same flag can make pip install an older release when the
+  # newest one has no wheel for this Python, so the install step checks the
+  # installed version against the one asked for and fails if they differ.
   wheel:
     name: wheel (py${{ matrix.python }})
     runs-on: ubuntu-latest
@@ -58,6 +64,61 @@ jobs:
           [ "$ok" = 1 ]
           pip show polypus-quantum | grep -E '^(Name|Version|Requires):'
           pip list | grep -i -E '^(qiskit|qiskit-aer|numpy|scipy) '
+          # The version pip resolved must be the one asked for: the Bell checks below
+          # run against it, so a mismatch stops the job here.
+          python - wheel <<'VERSION_CHECK'
+          import http.client
+          import importlib.metadata
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+
+          leg = sys.argv[1]
+          asked = os.environ["VERSION"]
+          installed = importlib.metadata.version("polypus-quantum")
+          py = ".".join(map(str, sys.version_info[:2]))
+
+          if asked == "latest":
+              # The newest release on PyPI. A failed lookup is a red job, never a skipped check.
+              url = "https://pypi.org/pypi/polypus-quantum/json"
+              newest = None
+              for attempt in range(1, 4):
+                  try:
+                      with urllib.request.urlopen(url, timeout=30) as response:
+                          newest = json.load(response)["info"]["version"]
+                      break
+                  except (OSError, ValueError, KeyError, http.client.HTTPException) as exc:
+                      print(f"attempt {attempt}/3: could not read {url}: {exc!r}")
+                      if attempt < 3:
+                          time.sleep(10)
+              if newest is None:
+                  print(
+                      "::error::could not read the newest polypus-quantum version from PyPI "
+                      "after 3 attempts, so the installed version cannot be checked"
+                  )
+                  sys.exit(1)
+              if installed != newest:
+                  if leg == "wheel":
+                      hint = f"; one possible cause is that {newest} has no wheel for Python {py}"
+                  else:
+                      hint = f" (Python {py})"
+                  print(
+                      f"::error::installed polypus-quantum {installed}, but the newest release "
+                      f"on PyPI is {newest}: pip resolved a different release{hint}"
+                  )
+                  sys.exit(1)
+          elif installed != asked:
+              # Plain string equality: "0.8" or "v0.8.0" fail on purpose, give X.Y.Z.
+              print(
+                  f"::error::asked for polypus-quantum {asked}, but {installed} is installed "
+                  "(the version must be given exactly as X.Y.Z)"
+              )
+              sys.exit(1)
+          kind = "latest" if asked == "latest" else "exact"
+          print(f"polypus-quantum {installed} is the version asked for ({kind})")
+          VERSION_CHECK
           python - <<'PY'
           import importlib.util as u
           assert u.find_spec("zmq") is None, "pyzmq leaked into the install"
@@ -102,7 +163,8 @@ jobs:
   # toolchain (added here via rustup on a full `python:3.11` image, which already
   # ships gcc), but still no ZeroMQ and no CESGA env. `--no-binary polypus-quantum`
   # forces the source build so we prove the DEFAULT feature set compiles without
-  # the qmio/ZeroMQ stack.
+  # the qmio/ZeroMQ stack. The install step runs the same check as the wheel job:
+  # the version pip resolved must be the one asked for.
   sdist:
     name: sdist (Spack/EasyBuild path)
     runs-on: ubuntu-latest
@@ -133,6 +195,61 @@ jobs:
           [ "$ok" = 1 ]
           pip show polypus-quantum | grep -E '^(Name|Version|Requires):'
           pip list | grep -i -E '^(qiskit|qiskit-aer|numpy|scipy) '
+          # The version pip resolved must be the one asked for: the Bell checks below
+          # run against it, so a mismatch stops the job here.
+          python - sdist <<'VERSION_CHECK'
+          import http.client
+          import importlib.metadata
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+
+          leg = sys.argv[1]
+          asked = os.environ["VERSION"]
+          installed = importlib.metadata.version("polypus-quantum")
+          py = ".".join(map(str, sys.version_info[:2]))
+
+          if asked == "latest":
+              # The newest release on PyPI. A failed lookup is a red job, never a skipped check.
+              url = "https://pypi.org/pypi/polypus-quantum/json"
+              newest = None
+              for attempt in range(1, 4):
+                  try:
+                      with urllib.request.urlopen(url, timeout=30) as response:
+                          newest = json.load(response)["info"]["version"]
+                      break
+                  except (OSError, ValueError, KeyError, http.client.HTTPException) as exc:
+                      print(f"attempt {attempt}/3: could not read {url}: {exc!r}")
+                      if attempt < 3:
+                          time.sleep(10)
+              if newest is None:
+                  print(
+                      "::error::could not read the newest polypus-quantum version from PyPI "
+                      "after 3 attempts, so the installed version cannot be checked"
+                  )
+                  sys.exit(1)
+              if installed != newest:
+                  if leg == "wheel":
+                      hint = f"; one possible cause is that {newest} has no wheel for Python {py}"
+                  else:
+                      hint = f" (Python {py})"
+                  print(
+                      f"::error::installed polypus-quantum {installed}, but the newest release "
+                      f"on PyPI is {newest}: pip resolved a different release{hint}"
+                  )
+                  sys.exit(1)
+          elif installed != asked:
+              # Plain string equality: "0.8" or "v0.8.0" fail on purpose, give X.Y.Z.
+              print(
+                  f"::error::asked for polypus-quantum {asked}, but {installed} is installed "
+                  "(the version must be given exactly as X.Y.Z)"
+              )
+              sys.exit(1)
+          kind = "latest" if asked == "latest" else "exact"
+          print(f"polypus-quantum {installed} is the version asked for ({kind})")
+          VERSION_CHECK
           python - <<'PY'
           import importlib.util as u
           assert u.find_spec("zmq") is None, "pyzmq leaked into the sdist build"

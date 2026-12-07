@@ -1632,10 +1632,6 @@ impl Model {
             shots,
             effective_seed,
         );
-        let backend = Infrastructure::create_backend(&config)
-            .map_err(crate::exceptions::backend_error_to_pyerr)?;
-        let scheduler = scheduler_over(backend, config.run_params())
-            .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
         let flow = TrainFlow {
             factory: QmlOracleFactory {
                 source: QmlSource::Native {
@@ -1654,10 +1650,20 @@ impl Model {
             trace: None,
         };
         // GIL released for the run, as in `train`; the interrupt token keeps
-        // Ctrl+C prompt between waves.
+        // Ctrl+C prompt between waves. The backend is created, run, closed and
+        // dropped inside that `detach`, its pairing's error path included
+        // (`scheduler_over` closes it there), as in `train` (#657).
         let token = interruptible_token();
-        let result = py.detach(|| scheduler.run_cancellable(flow, &token));
-        scheduler.close();
+        let result = py
+            .detach(|| -> Result<_, InfrastructureError> {
+                let backend = Infrastructure::create_backend(&config)
+                    .map_err(InfrastructureError::Backend)?;
+                let scheduler = scheduler_over(backend, config.run_params())?;
+                let out = scheduler.run_cancellable(flow, &token);
+                scheduler.close();
+                Ok(out)
+            })
+            .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
         finish_optimization(py, result, effective_seed, effective_id, start)
     }
 }
