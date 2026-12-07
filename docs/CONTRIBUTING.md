@@ -289,20 +289,19 @@ and `polypus-backend`, with every feature: it makes small changes to the code
 (a `+` into a `-`, a function body into a constant) and runs the crate's tests
 against each. A mutant the tests fail on is *caught*; one they pass on is
 *missed*, a behaviour no test checks. One job runs each crate, except the three
-slowest, which are split into round-robin shards so that no job comes near the
-step's 180-minute limit: `polypus-circuit` in two, `polypus-sim` in three and
-`polypus-physics` in six (`--shard K/N --sharding round-robin`, every N-th
-mutant). Each job writes its
-caught, missed, timed-out and unviable mutants and the score, caught / (caught
-+ missed), in its summary, and keeps `missed.txt` and `outcomes.json` as the
-`mutants-<crate>-<K>of<N>` artifact for 30 days. The scheduled run then
-comments one row per crate, its shards added up, on the issue titled
-`mutation: weekly score`, which the workflow creates (or reopens) itself; a
-crate one of whose shards did not run is listed as not run, with the reason.
-It is report-only: missed mutants fail nothing, but cargo-mutants failing to
-run (the unmutated tests failing, the step timing out) fails its job. A manual
-run (`workflow_dispatch`) reports in the summaries only, unless its `comment`
-input is set.
+slowest, which are split into round-robin shards sized to keep each job well
+under the step's 180-minute limit: `polypus-circuit` in two, `polypus-sim` in
+three and `polypus-physics` in six (`--shard K/N --sharding round-robin`, every
+N-th mutant). Each job writes its caught, missed, timed-out and unviable
+mutants and the score, caught / (caught + missed), in its summary, and keeps
+`missed.txt` and `outcomes.json` as the `mutants-<crate>-<K>of<N>` artifact for
+30 days. The scheduled run then comments one row per crate, its shards added
+up, on the issue titled `mutation: weekly score`, which the workflow creates
+(or reopens) itself; a crate one of whose shards did not run is listed as not
+run, with the reason. It is report-only: missed mutants fail nothing, but
+cargo-mutants failing to run (the unmutated tests failing, the step timing out)
+fails its job. A manual run (`workflow_dispatch`) reports in the summaries
+only, unless its `comment` input is set.
 
 Every test process runs with a 6 GiB address-space cap (`prlimit --as`,
 through cargo's target runner), because some mutants turn a loop into one that
