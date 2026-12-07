@@ -143,7 +143,9 @@ boundary stays out-of-process and explicit; see
   whole `optimize()` call, and the `Planner` runs a **host-interrupt check**
   between execution waves (inside `execute`) — the one place that boundary now
   lives, so both the VQC and QML oracles stay interruptible without their own
-  signal loop.
+  signal loop. For a backend that can stop a call in flight (native, QMIO) the
+  planner also runs it *during* a long enough wave, from the calling thread
+  (below).
   - **The `Planner` itself no longer names `py.check_signals()` — it moved to the
     edge.** The planner and all its types now live in the pyo3-free
     `polypus-backend` crate, so between waves it calls a small injected guard, the
@@ -160,6 +162,28 @@ boundary stays out-of-process and explicit; see
     token (`Scheduler::run`) and the check is a no-op — which is why `run` is
     documented as **not** interruptible and is never used on a Python-facing
     path.
+  - **Inside a wave, the planner watches from the calling thread (issue #438,
+    ADR 0010).** While a wave runs, the calling thread — the one
+    `check_signals` serves — is blocked inside the backend's call (the native
+    simulation runs on rayon's threads; QMIO's request is driven by `block_on`
+    until its reply or timeout), so it never reaches a poll. For a wave the
+    backend asks to be watched
+    (`QuantumBackend::interrupts_mid_wave`, asked per wave with its tasks: every
+    QMIO wave, and a native one whose estimated work makes the cost of watching
+    it negligible; never Aer or CUNQA, whose Python must stay on the
+    calling thread to process signals), the
+    planner makes the wave's call on a scoped thread (`std::thread::scope`,
+    joined before it moves on; a panic is resumed on the caller) and polls the
+    token from the calling thread every 25 ms. On a Ctrl+C it calls
+    `QuantumBackend::cancel()` — the native backend stops its simulations at
+    their next checkpoint, QMIO abandons its request without resending it — and
+    raises the consumed `KeyboardInterrupt`, never the backend's error; on a
+    cooperative cancel, `Cancelled`. The worker unparks the calling thread as it
+    ends, so a short wave does not wait for a poll. It watches only where the
+    guard can see a signal: `Interrupt::can_observe_on_current_thread`, which
+    `SignalInterrupt` answers `true` on Python's main thread only (recorded at
+    module initialisation). A run on another thread makes no attach during a
+    wave, as before; the between-wave poll is unchanged everywhere.
   The resulting `PyErr` — a `KeyboardInterrupt`, or an error raised by the user
   `expectation_function` / variance callback / `polypus.External` optimizer's
   `ask()` or `tell()` (which also call `py.check_signals()` before the user's
@@ -231,7 +255,8 @@ boundary stays out-of-process and explicit; see
 - The same discipline applies to `run_quantum_circuit`: it releases the GIL
   around the whole `scheduler.run_cancellable(flow, &token)` call, where `token`
   carries the edge's `SignalInterrupt` guard; the `Planner` runs that guard between
-  execution waves (in `execute`), and the counts are converted to a Python object
+  execution waves (in `execute`) and, from the main thread, during a QMIO wave
+  or a long enough native one, and the counts are converted to a Python object
   back at the edge — GIL re-acquired — only after the run returns. A pending Ctrl+C surfaces there as a `KeyboardInterrupt`
   propagated verbatim through the function's `Result`, never swallowed or retyped.
 - `statevector` follows the same rule at a smaller scale: it releases the GIL
@@ -645,7 +670,8 @@ and CUNQA `run_circuits`, `LocalBackend::capabilities_for`, CUNQA's `raise_qpus`
 parameter binding, `PyCallbackObservable`, the supervised objectives,
 `PyVarianceOracle`, the External bridge (`PyAskTell`), the training callback
 (`PyTrainObserver`, which calls `py.check_signals()` before the user's code, as
-`PyAskTell` does) and the planner's between-wave guard (`SignalInterrupt`). The
+`PyAskTell` does) and the planner's interrupt guard (`SignalInterrupt`, polled
+between waves and, from the main thread, during a watched one). The
 `attach_or` "unavailable" branch of each of these sites returns
 `polypus_infrastructure::InterpreterUnavailable` (in `attach.rs`), an error that
 holds nothing from Python and so can be formatted, logged or dropped anywhere.

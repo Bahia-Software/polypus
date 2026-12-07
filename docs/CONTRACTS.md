@@ -189,7 +189,8 @@ The Rust orchestration layer now returns a typed `Result` on every path:
   `dispatch_optimizer` returns the recorded error instead of the bridge's, so
   the edge re-raises the original exception with its class,
   `KeyboardInterrupt` included. Once the slot holds an error (that call's, a
-  backend failure, a Ctrl+C caught between waves), neither method calls
+  backend failure, a Ctrl+C the planner caught between waves or during a wave
+  it watches (QMIO, or a long enough native one), neither method calls
   Python again, so the library is never told a failed batch's values. With the
   interpreter unavailable, either call records `InterpreterUnavailable`
   without calling Python.
@@ -348,6 +349,12 @@ An external optimizer: `an_exception_is_recorded_with_its_class`,
 `tests/python/test_external.py`, and
 `test_external_training_responds_to_sigint_promptly` in
 `tests/python/test_interrupt.py`.
+A Ctrl+C during a wave the planner watches (ADR 0010):
+`test_run_quantum_circuit_single_stops_mid_wave` and
+`test_run_quantum_circuit_distributed_stops_mid_wave` in
+`tests/python/test_interrupt.py`, and
+`the_guard_watches_waves_on_the_python_main_thread_only` in
+`crates/polypus/src/bindings/interrupt.rs`.
 The local `run_qcs` kwarg set, with `max_memory_mb` present for a known budget,
 is pinned by `test_local_run_qcs_kwargs_*` in the same file.
 `InsufficientMemoryError` is pinned by `tests/python/test_memory_budget.py` (the
@@ -1141,7 +1148,8 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     `OracleErrorSlot` as `EvaluationError::Python`, the run stops at once (no
     further call, no oracle call, no `final_shots` batch) and returns no
     result (C-1 "Failure modes"). Once the slot holds any failure (an oracle,
-    a backend, a Ctrl+C caught between waves), the run stops at the end of
+    a backend, a Ctrl+C the planner caught between waves or during a wave it
+    watches (QMIO, or a long enough native one)), the run stops at the end of
     that iteration without calling the callback. With the interpreter
     unavailable, the call records `InterpreterUnavailable`, raised as
     `KeyboardInterrupt`, without calling Python.
@@ -1181,7 +1189,9 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     `TypeError` for other return values; a callback that never stops leaves
     a seeded result unchanged, also replayed in a fresh interpreter), and the
     SIGINT-with-a-callback tests in `tests/python/test_interrupt.py` (`train`
-    and `Model.fit`). `tests/python/test_determinism_baseline.py` and the
+    and `Model.fit`), and `test_native_training_stops_mid_wave` there (a
+    Ctrl+C inside a long native wave of `train`, ADR 0010).
+    `tests/python/test_determinism_baseline.py` and the
     pinned `"rand1bin"` outcome are unchanged.
 - **DE early stopping — fitness stagnation.** DE stops early on *best-fitness
   stagnation*, not on population-spread collapse. With `fitness_history[g]` the
@@ -3167,7 +3177,10 @@ Python, for a training loop of the caller's own:
   waves, and, during an exact block's adjoint runs, inside the block: the
   calling thread, the one a Ctrl+C can be seen on, polls the run's interrupt
   guard while they run on rayon's threads and stops them, with the same
-  `KeyboardInterrupt`. The result does not depend on the blocks: rows come back in row
+  `KeyboardInterrupt`. With shots on the native backend the planner does the
+  same inside a wave long enough to be watched (ADR 0010), so Ctrl+C also
+  stops such a wave in flight. The
+  result does not depend on the blocks: rows come back in row
   order, and a call on some rows equals the concatenation of calls on chunks
   of them (for `vjp`'s `"params"`, which sums over the rows, their sum, to
   rounding: the rows are summed in row order whatever the blocks).
@@ -3228,7 +3241,9 @@ seed=None, exact=False)` exposes (h) to Python:
   `qraise` on CUNQA — closed on every way out, errors and Ctrl+C included. The
   pairs run in sequential blocks sized like `qml.expval`'s rows
   (`candidate_window_size`, one circuit per pair), with the GIL released for
-  the whole loop; Ctrl+C raises `KeyboardInterrupt` between blocks and waves.
+  the whole loop; Ctrl+C raises `KeyboardInterrupt` between blocks and waves
+  and, with shots on the native backend, inside a wave long enough to be
+  watched, which the planner stops in flight (ADR 0010).
   The exact kernel is one call that bounds its own memory (no blocks), on
   either of its routes, watched from the calling thread like an exact
   `qml.jacobian` block, so Ctrl+C stops it in flight with the same
@@ -3473,7 +3488,9 @@ reads, a JSON file shared with the `polypus-qml` crate's `TrainedModel`:
   native QML cases of `test_interrupt.py` (Ctrl+C during `fit`, with and
   without a `callback`, during `qml.jacobian` and `qml.vjp`, exact and
   sampled, and inside one long exact block, and during `qml.kernel_matrix`,
-  exact and sampled; the minibatch rescore runs with the GIL released),
+  exact and sampled; `test_qml_expval_with_shots_stops_mid_wave`: inside a
+  long sampled wave on the native backend; the minibatch rescore runs with
+  the GIL released),
   `test_qml_adjoint.py` (the adjoint and the parameter-shift fallback give the
   same `qml.jacobian`, `qml.vjp` and `fit` with Adam, the fallback logged, and
   no memory for one statevector the exact path's error; the same comparison
