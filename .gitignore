@@ -22,6 +22,7 @@ benchmarks/fusion_*.json
 benchmarks/fusion_*.out
 benchmarks/adjoint_*
 benchmarks/vjp_*
+benchmarks/kernels_*
 
 # Experiment outputs
 qaoa_results.csv
