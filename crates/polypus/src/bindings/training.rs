@@ -19,6 +19,7 @@ use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
 use super::{call_trace, python_log, python_version};
 use crate::evaluation::{CircuitSource, OracleErrorSlot, VqcOracleFactory};
 use crate::infrastructure::execution_config::random_seed;
+use crate::infrastructure::InfrastructureError;
 use crate::orchestration::trace::{TraceFlow, TraceHeader};
 use crate::orchestration::TrainFlow;
 
@@ -306,11 +307,6 @@ pub fn train<'py>(
         seed: Some(effective_seed),
     };
     let tracer = py.detach(|| call_trace::open(trace, header));
-    // Pair the backend with its default planner (the wave-by-wave SequentialPlanner)
-    // and validate the pairing up front.
-    let scheduler = prepare::scheduler(&config, None)
-        .map_err(crate::exceptions::infrastructure_error_to_pyerr)
-        .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     let flow = TrainFlow {
         factory: VqcOracleFactory {
             circuit: circuit_source,
@@ -333,9 +329,23 @@ pub fn train<'py>(
     // calls between waves and, from the main thread, every 25 ms during a
     // QMIO wave or a native one long enough to be watched, so Ctrl+C stops
     // even a long wave.
+    // The backend lives entirely inside that `detach`, created, run, closed and
+    // dropped there, as in `run_quantum_circuit`: its `close` or `Drop` may wait
+    // for a thread that attaches or logs, and with `polypus.log_to_python()`
+    // logging attaches, so holding the GIL there would deadlock (#657).
     let token = interruptible_token();
-    let result = py.detach(|| scheduler.run_cancellable(flow, &token));
-    scheduler.close();
+    let result = py.detach(|| -> Result<_, InfrastructureError> {
+        // Pair the backend with its default planner (the wave-by-wave
+        // SequentialPlanner) and validate the pairing up front.
+        let scheduler = prepare::scheduler(&config, None)?;
+        let out = scheduler.run_cancellable(flow, &token);
+        scheduler.close();
+        Ok(out)
+    });
+    // A backend that could not be created closes the trace as an error (C-12).
+    let result = result
+        .map_err(crate::exceptions::infrastructure_error_to_pyerr)
+        .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     let out = finish_optimization(py, result, effective_seed, effective_id, start);
     call_trace::close(py, tracer.as_ref(), &out);
     out
