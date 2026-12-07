@@ -160,13 +160,19 @@ fn an_undecodable_reply_to_a_run_fails_fast_and_the_worker_is_killed() {
         BridgeError::Protocol(m) => assert!(m.starts_with("undecodable frame: "), "{m}"),
         other => panic!("expected BridgeError::Protocol, got {other:?}"),
     }
-    // The worker was killed, so a later call fails at once instead of waiting on it.
-    match run(&backend) {
-        Err(BackendError::Unresponsive(m)) => {
-            assert_eq!(m, "worker process ended: worker already marked dead")
-        }
-        other => panic!("expected BackendError::Unresponsive, got {other:?}"),
+    // The worker was killed, so a later call starts a replacement (a new
+    // handshake) instead of waiting on it; this one answers just as badly.
+    let killed = backend.worker_pid();
+    let err = run(&backend).expect_err("the replacement's reply has no counts either");
+    match bridge_error(&err) {
+        BridgeError::Protocol(m) => assert!(m.starts_with("undecodable frame: "), "{m}"),
+        other => panic!("expected BridgeError::Protocol, got {other:?}"),
     }
+    assert_ne!(
+        backend.worker_pid(),
+        killed,
+        "the killed worker was not replaced"
+    );
 }
 
 #[test]
