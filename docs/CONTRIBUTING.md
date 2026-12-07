@@ -288,10 +288,11 @@ change. `.github/workflows/mutation.yml` runs
 and `polypus-backend`, with every feature: it makes small changes to the code
 (a `+` into a `-`, a function body into a constant) and runs the crate's tests
 against each. A mutant the tests fail on is *caught*; one they pass on is
-*missed*, a behaviour no test checks. One job runs each crate, except the two
+*missed*, a behaviour no test checks. One job runs each crate, except the three
 slowest, which are split into round-robin shards so that no job comes near the
-runner's 6 h limit: `polypus-circuit` in two and `polypus-sim` in three
-(`--shard K/N --sharding round-robin`, every N-th mutant). Each job writes its
+step's 180-minute limit: `polypus-circuit` in two, `polypus-sim` in three and
+`polypus-physics` in six (`--shard K/N --sharding round-robin`, every N-th
+mutant). Each job writes its
 caught, missed, timed-out and unviable mutants and the score, caught / (caught
 + missed), in its summary, and keeps `missed.txt` and `outcomes.json` as the
 `mutants-<crate>-<K>of<N>` artifact for 30 days. The scheduled run then
