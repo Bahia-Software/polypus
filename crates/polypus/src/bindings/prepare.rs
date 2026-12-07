@@ -298,14 +298,37 @@ pub(super) fn execution_config(
 /// Create the backend `config` selects and a single-run scheduler over it,
 /// with `planner`, or the backend's default planner when `None`, paired and
 /// checked up front. Creating the backend is what requests a CUNQA
-/// allocation, so every argument check comes before this.
+/// allocation, so every argument check comes before this. In tests, each
+/// call counts as one attempt to build a backend on its thread, failed ones
+/// included, which `take_backend_builds` reads.
 pub(super) fn scheduler(
     config: &ExecutionConfig,
     planner: Option<Arc<dyn Planner>>,
 ) -> Result<Scheduler, InfrastructureError> {
+    #[cfg(test)]
+    BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
     let backend = Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?;
     let resources = Resources::new(backend, planner, Arc::new(config.run_params()))?;
     Ok(Scheduler::ephemeral(resources))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The backends [`scheduler`] has tried to build on this thread, counted
+    /// before each attempt, so a backend that fails to build (the sentinel of
+    /// the entry-point tests) counts too. The sentinel counts only its own
+    /// builds, so this count is what shows that a rejection on the native
+    /// backend or QMIO came before any backend. Thread-local, so tests
+    /// running in parallel do not see each other's builds; `py.detach` runs
+    /// its closure on the calling thread.
+    static BACKEND_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The backends [`scheduler`] has tried to build on this thread since the
+/// last call, which resets the count.
+#[cfg(test)]
+pub(super) fn take_backend_builds() -> usize {
+    BACKEND_BUILDS.replace(0)
 }
 
 #[cfg(test)]

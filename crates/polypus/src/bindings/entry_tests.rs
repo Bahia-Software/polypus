@@ -6,7 +6,12 @@
 //! cannot change one without a test failing. A circuit that is accepted is
 //! sent to a registered sentinel backend, whose creation fails with a known
 //! message, or stopped by the next check, so nothing here needs Qiskit, Aer,
-//! CUNQA or a QPU.
+//! CUNQA or a QPU. A rejection on the native backend or QMIO builds no
+//! sentinel, so the rejection tests on those two also count, with
+//! `prepare::take_backend_builds`, every backend the entry point tried to
+//! build on the test's thread. On QMIO that count proves the order only with
+//! `--features qmio` (`just test-qmio`): without it QMIO cannot be built at
+//! all, and a check moved behind the backend changes the message instead.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use pyo3::types::PyString;
 
 use super::extract::UnsignedArg;
+use super::prepare::take_backend_builds;
 use super::test_support::{
     de, fake_qml_circuits, qml_train_on, qml_train_with, register_sentinel_backend, train_on,
     train_with,
@@ -263,6 +269,7 @@ const QML_QMIO: &str = "the 'qmio' infrastructure runs entirely in Rust (GIL-fre
 fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
     static BUILDS: AtomicUsize = AtomicUsize::new(0);
     register_sentinel_backend("sentinel-rule-run", &BUILDS);
+    take_backend_builds();
     Python::initialize();
     Python::attach(|py| {
         let qasm = PyString::new(py, "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\ncreg c[1];\nx q[0];\nmeasure q -> c;\n").into_any();
@@ -273,6 +280,7 @@ fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
             run_case(qiskit_circuit(py), 8, "local", "polypus", Some(1)),
             RUN_NATIVE,
         );
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
         for native in [bound_native_circuit(py), qasm.clone()] {
             let result = run_case(native, 8, "local", "polypus", Some(1))
                 .expect("a native circuit runs on the native backend");
@@ -283,6 +291,7 @@ fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
                 .extract::<HashMap<String, u64>>()
                 .unwrap();
             assert_eq!(counts, HashMap::from([("1".to_string(), 8)]));
+            assert_eq!(take_backend_builds(), 1, "one native backend per run");
         }
 
         // QMIO: a native circuit passes the rule and is stopped by the seed
@@ -292,12 +301,14 @@ fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
             run_case(qiskit_circuit(py), 8, "qmio", "openqasm", None),
             RUN_QMIO,
         );
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
         for native in [bound_native_circuit(py), qasm.clone()] {
             assert_rejected(
                 py,
                 run_case(native, 8, "qmio", "openqasm", Some(1)),
                 "seed is not supported for the 'qmio' infrastructure (real quantum hardware)",
             );
+            assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
         }
 
         // Any other backend: every circuit reaches it, once.
@@ -305,6 +316,7 @@ fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
             assert_reached_backend(py, run_case(qc, 8, "sentinel-rule-run", "aer", Some(1)));
         }
         assert_eq!(BUILDS.load(Ordering::SeqCst), 3);
+        assert_eq!(take_backend_builds(), 3);
     });
 }
 
@@ -312,6 +324,7 @@ fn run_quantum_circuit_refuses_a_qiskit_circuit_on_native_and_qmio() {
 /// circuit is bound, QMIO, the native backend, and last the QMIO seed.
 #[test]
 fn run_quantum_circuit_checks_in_a_fixed_order() {
+    take_backend_builds();
     Python::initialize();
     Python::attach(|py| {
         assert_rejected(
@@ -340,6 +353,7 @@ fn run_quantum_circuit_checks_in_a_fixed_order() {
             run_case(qiskit_circuit(py), 8, "qmio", "openqasm", Some(1)),
             RUN_QMIO,
         );
+        assert_eq!(take_backend_builds(), 0, "a refused call built a backend");
     });
 }
 
@@ -350,6 +364,7 @@ fn run_quantum_circuit_checks_in_a_fixed_order() {
 fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
     static BUILDS: AtomicUsize = AtomicUsize::new(0);
     register_sentinel_backend("sentinel-rule-train", &BUILDS);
+    take_backend_builds();
     Python::initialize();
     Python::attach(|py| {
         for (infrastructure, backend, message) in [
@@ -369,6 +384,11 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
                 ),
                 message,
             );
+            assert_eq!(
+                take_backend_builds(),
+                0,
+                "{infrastructure}: refused, then built a backend"
+            );
             // A native circuit passes the rule and is stopped by the
             // Rotosolve check right after it, before anything is built.
             let (class, text) = failure(
@@ -385,6 +405,11 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
             );
             assert_eq!(class, "ConfigurationError", "{text}");
             assert!(text.starts_with(ROTOSOLVE_REFUSED), "{text}");
+            assert_eq!(
+                take_backend_builds(),
+                0,
+                "{infrastructure}: refused, then built a backend"
+            );
         }
         for qc in [qiskit_circuit(py), rotosolve_refused_circuit(py)] {
             assert_reached_backend(
@@ -393,6 +418,7 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
             );
         }
         assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
+        assert_eq!(take_backend_builds(), 2);
     });
 }
 
@@ -400,6 +426,7 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
 /// `callback`, QMIO and the native backend.
 #[test]
 fn train_checks_in_a_fixed_order() {
+    take_backend_builds();
     Python::initialize();
     Python::attach(|py| {
         let not_callable = py.eval(c"'checkpoint.json'", None, None).unwrap();
@@ -460,6 +487,7 @@ fn train_checks_in_a_fixed_order() {
             ),
             TRAIN_QMIO,
         );
+        assert_eq!(take_backend_builds(), 0, "a refused call built a backend");
     });
 }
 
@@ -469,6 +497,7 @@ fn train_checks_in_a_fixed_order() {
 fn qml_entry_points_refuse_native_and_qmio() {
     static BUILDS: AtomicUsize = AtomicUsize::new(0);
     register_sentinel_backend("sentinel-rule-qml", &BUILDS);
+    take_backend_builds();
     Python::initialize();
     Python::attach(|py| {
         assert_rejected(
@@ -476,32 +505,38 @@ fn qml_entry_points_refuse_native_and_qmio() {
             qml_train_case(py, de(py, 4), 16, 1, "local", "polypus"),
             QML_TRAIN_NATIVE,
         );
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
         assert_rejected(
             py,
             qml_train_case(py, de(py, 4), 16, 1, "qmio", "openqasm"),
             QML_QMIO,
         );
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
         assert_reached_backend(
             py,
             qml_train_case(py, de(py, 4), 16, 1, "sentinel-rule-qml", "aer"),
         );
         assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+        assert_eq!(take_backend_builds(), 1);
 
         assert_rejected(
             py,
             qml_predict_case(py, vec![0.5], 16, "local", "polypus"),
             QML_PREDICT_NATIVE,
         );
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
         assert_rejected(
             py,
             qml_predict_case(py, vec![0.5], 16, "qmio", "openqasm"),
             QML_QMIO,
         );
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
         assert_reached_backend(
             py,
             qml_predict_case(py, vec![0.5], 16, "sentinel-rule-qml", "aer"),
         );
         assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
+        assert_eq!(take_backend_builds(), 1);
     });
 }
 
@@ -510,6 +545,7 @@ fn qml_entry_points_refuse_native_and_qmio() {
 /// `params`.
 #[test]
 fn qml_entry_points_check_in_a_fixed_order() {
+    take_backend_builds();
     Python::initialize();
     Python::attach(|py| {
         assert_rejected(
@@ -545,6 +581,7 @@ fn qml_entry_points_check_in_a_fixed_order() {
             qml_predict_case(py, vec![0.5, 0.5], 16, "qmio", "polypus"),
             QML_QMIO,
         );
+        assert_eq!(take_backend_builds(), 0, "a refused call built a backend");
     });
 }
 
@@ -702,6 +739,7 @@ fn training_checks_the_configuration_before_creating_the_backend() {
 /// read the model, which QMIO could not serialize.
 #[test]
 fn qml_rejects_qmio_before_reading_the_model() {
+    take_backend_builds();
     Python::initialize();
     Python::attach(|py| {
         let none = || py.None().into_bound(py);
@@ -756,5 +794,6 @@ fn qml_rejects_qmio_before_reading_the_model() {
                 "cannot serialize the Qiskit circuits of a QML model",
             );
         }
+        assert_eq!(take_backend_builds(), 0, "a refused call built a backend");
     });
 }
