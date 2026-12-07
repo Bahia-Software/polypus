@@ -31,7 +31,7 @@ Every argument after `method` is keyword-only. `shots`, `expectation_function` a
 | `nodes`, `cores_per_qpu` | SLURM allocation, used by `"cunqa"` only (defaults 1 and 2; must be `>= 1` there) |
 | `walltime` | Optional SLURM walltime of the QPUs as `HH:MM:SS` (default `"10:00:00"`), used by `"cunqa"` only |
 | `id` | Run name prefix: `[A-Za-z0-9._-]`, at most 64 characters. A UUID is appended for uniqueness. |
-| `backend` | `"aer"` (default) or `"polypus"` for `infrastructure="local"` |
+| `backend` | `"aer"` (default), `"polypus"` for `infrastructure="local"`, or `"auto"`: the native simulator for a `polypus.Circuit` on `"local"`, Aer otherwise (see [Choosing a local backend](running.md#choosing-a-local-backend)) |
 | `seed` | Optional RNG seed. Without one, a seed is drawn from OS entropy and reported in the result. |
 | `initial_point` | Optional point to start the search from, such as an earlier run's `best_params`: `dimensions` finite numbers. See [Starting point](#starting-point). |
 | `final_shots` | Optional shots per circuit for one last batch that re-evaluates the best candidates after the optimizer stops: an integer `>= 1`. See [Final re-evaluation](#final-re-evaluation). |

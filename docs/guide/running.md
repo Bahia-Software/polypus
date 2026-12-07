@@ -85,6 +85,8 @@ result = polypus.run_quantum_circuit(
 
 A circuit without measurements is read out on all its qubits by both backends.
 
+`backend="auto"` lets Polypus choose: on `"local"` it runs a `polypus.Circuit` on the native simulator, unless the call passes a `noise_model` or a `sim_method` other than `"automatic"`, and anything else (a Qiskit `QuantumCircuit`, an OpenQASM string) on Aer. On every other infrastructure it is the default, `"aer"`. `RunResult.backend` reports the choice. It does not check what `backend_compatibility` checks: a `polypus.Circuit` with a gate the native simulator rejects is still sent there. `"auto"` is a string option only, so with `target=` it is a conflict like any other `backend`.
+
 ## Typed targets
 
 Instead of the `infrastructure`/`backend` strings and their provider arguments, `target=` takes one object that says where the run goes. Each class checks its own fields when it is built, except `sim_method`, which Aer checks when the run starts.

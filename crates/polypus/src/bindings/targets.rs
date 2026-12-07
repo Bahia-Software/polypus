@@ -28,6 +28,12 @@ pub(crate) const DEFAULT_SIM_METHOD: &str = "automatic";
 pub(crate) const DEFAULT_NODES: u32 = 1;
 pub(crate) const DEFAULT_CORES_PER_QPU: u32 = 2;
 
+/// The `backend` that leaves the device to the entry point, chosen by the
+/// circuit ([`Selection::choose_auto`]).
+pub(crate) const AUTO_BACKEND: &str = "auto";
+/// The `backend` string of the native simulator.
+const NATIVE_BACKEND: &str = "polypus";
+
 /// The program representation submitted to the QMIO QPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProgramFormat {
@@ -202,7 +208,7 @@ impl Target {
     /// result's manifest echoes).
     pub(crate) fn backend_label(&self) -> String {
         match self {
-            Self::Native { .. } => "polypus".to_owned(),
+            Self::Native { .. } => NATIVE_BACKEND.to_owned(),
             Self::Qmio { program_format, .. } => program_format.public_name().to_owned(),
             Self::Aer { .. } | Self::Cunqa { .. } | Self::Registered { .. } => {
                 DEFAULT_BACKEND.to_owned()
@@ -689,6 +695,28 @@ impl Selection {
         })
     }
 
+    /// Resolve `backend="auto"` once the circuit is known: on `local`, the
+    /// native simulator for a `native_circuit` unless the call asks for what
+    /// only Aer does (a `noise_model`, a `sim_method` other than
+    /// `"automatic"`), Aer otherwise; on every other infrastructure the
+    /// default, `"aer"` (OpenQASM on `qmio`). Any other `backend`, and a
+    /// `target=` (next to which `"auto"` is a conflict), is left as it is.
+    pub(crate) fn choose_auto(&mut self, native_circuit: bool) {
+        if self.typed.is_some() || self.backend != AUTO_BACKEND {
+            return;
+        }
+        let native = self.infrastructure == DEFAULT_INFRASTRUCTURE
+            && native_circuit
+            && self.strings.noise_model.is_none()
+            && self.strings.sim_method == DEFAULT_SIM_METHOD;
+        self.backend = if native {
+            NATIVE_BACKEND
+        } else {
+            DEFAULT_BACKEND
+        }
+        .to_owned();
+    }
+
     /// Whether the selection names the native simulator: a `Native` target,
     /// or on the string path a native device name in `backend`, whatever the
     /// infrastructure. It does not say whether the run goes to the native
@@ -1170,6 +1198,53 @@ mod tests {
             assert_eq!(target.infrastructure_label(), infrastructure);
             assert_eq!(target.backend_label(), backend);
         }
+    }
+
+    /// `backend="auto"` picks the native simulator only on `local`, for a
+    /// native circuit, when the call asks for nothing only Aer does; Aer
+    /// otherwise. Any other `backend` is left as given (#434).
+    #[test]
+    fn auto_chooses_the_native_simulator_only_where_it_can_run() {
+        Python::initialize();
+        Python::attach(|py| {
+            let chosen = |infrastructure: &str,
+                          backend: &str,
+                          sim_method: &str,
+                          noisy: bool,
+                          native_circuit: bool| {
+                let noise_model = noisy.then(|| py.None().into_bound(py));
+                let mut selection = Selection::new(
+                    None,
+                    Some(infrastructure.to_owned()),
+                    backend,
+                    sim_method,
+                    noise_model,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                selection.choose_auto(native_circuit);
+                selection.backend
+            };
+            assert_eq!(chosen("local", "auto", "automatic", false, true), "polypus");
+            assert_eq!(chosen("local", "auto", "automatic", false, false), "aer");
+            assert_eq!(chosen("local", "auto", "statevector", false, true), "aer");
+            assert_eq!(chosen("local", "auto", "automatic", true, true), "aer");
+            for infrastructure in ["cunqa", "qmio", "subprocess"] {
+                assert_eq!(
+                    chosen(infrastructure, "auto", "automatic", false, true),
+                    "aer",
+                    "{infrastructure}"
+                );
+            }
+            assert_eq!(
+                chosen("local", "polypus", "automatic", false, false),
+                "polypus"
+            );
+            assert_eq!(chosen("local", "aer", "automatic", false, true), "aer");
+        });
     }
 
     /// QMIO is the device a QMIO run reports, whatever `backend` string chose

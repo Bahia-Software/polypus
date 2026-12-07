@@ -2120,9 +2120,9 @@ reference worker receives) and the `CallSeeds` tests in
   replica, length `n_qpus`), `merged_counts` (`dict`, the key-by-key sum of
   `counts` over all `shots`; see C-3), `id` (str), `seed` (`int | None`; the effective seed used, or
   `None` only for the `qmio` infrastructure), `backend` (str, the device the
-  run went to: `"qmio"` on QMIO, whatever `backend` string or `Qmio` target
-  chose the program format), `program_format` (`str | None`: on QMIO the
-  format the circuit was sent in, `"openqasm"`, `"qir"` or `"qir_bitcode"`;
+  run went to: with `backend="auto"` the one it chose, and `"qmio"` on QMIO,
+  whatever `backend` string or `Qmio` target chose the program format),
+  `program_format` (`str | None`: on QMIO the format the circuit was sent in, `"openqasm"`, `"qir"` or `"qir_bitcode"`;
   `None` elsewhere), `infrastructure` (str). The call trace's header (C-12)
   and the start log record carry the same `backend`.
 - `qml.predict` returns the same **`RunResult`**, but `counts` is always a

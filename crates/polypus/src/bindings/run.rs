@@ -10,7 +10,7 @@ use super::backend_config::checked_seed;
 use super::extract::{extract_bound_circuit, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::options::OptionsArg;
-use super::prepare::{self, Entry, TargetArgs};
+use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{counts_to_pydict, counts_to_pylist, RunResult};
 use super::seeds::{seed_or_entropy, unique_id};
 use super::{call_trace, python_log, python_version};
@@ -25,9 +25,14 @@ use crate::orchestration::RunCircuitFlow;
 /// Function to run a quantum circuit called from Python.
 ///
 /// `qc` may be a Qiskit `QuantumCircuit`, a `polypus.Circuit` (fully bound),
-/// or an OpenQASM 2.0 string. The meaning of `backend` depends on
-/// `infrastructure`: for `"local"` it selects the device — `"aer"` (default)
-/// or the pure-Rust `"polypus"` statevector simulator; for `"qmio"` it
+/// or an OpenQASM 2.0 string. Every argument after `qc` is keyword-only, and
+/// only `shots` is required: without the others the run is local, on one QPU,
+/// with Aer. The meaning of `backend` depends on `infrastructure`: for
+/// `"local"` it selects the device — `"aer"` (default), the pure-Rust
+/// `"polypus"` statevector simulator, or `"auto"`, the native simulator for a
+/// `polypus.Circuit` unless a `noise_model` or a `sim_method` other than
+/// `"automatic"` is given, Aer otherwise (on any other infrastructure
+/// `"auto"` is the default, `"aer"`); for `"qmio"` it
 /// instead selects the program format submitted to the QPU (`"openqasm"`
 /// (default), `"qir"`, or `"qir_bitcode"`); for `"cunqa"`, whose QPUs run Aer,
 /// it must be `"aer"` (default) or `"AerSimulator"`. Any other value, or a
@@ -116,7 +121,7 @@ use crate::orchestration::RunCircuitFlow;
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` given at
 /// all, or `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` is required.
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to `"local"`.
 // `infrastructure`/`nodes`/`cores_per_qpu` are `None` at runtime so an
 // explicit value next to `target=` is seen; `text_signature` shows their
 // defaults (`"local"`, 1, 2) and must name the same parameters, in order.
@@ -141,7 +146,7 @@ pub fn run_quantum_circuit<'py>(
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
     let start = Instant::now();
-    let selection = prepare::select(TargetArgs {
+    let mut selection = prepare::select(TargetArgs {
         target: target.as_ref(),
         infrastructure,
         backend,
@@ -162,10 +167,10 @@ pub fn run_quantum_circuit<'py>(
     let checked = prepare::check_arguments(Entry::Run, &selection, &shots, &n_qpus, None)?;
     let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     let bound_qc = extract_bound_circuit(&qc)?;
-    // The native backend and the QMIO path read circuits in Rust (GIL-free) and
-    // cannot read a Qiskit QuantumCircuit, whose gates are only accessible via
-    // Python.
-    prepare::reject_foreign_circuit(Entry::Run, &selection, bound_qc.is_foreign())?;
+    // `backend="auto"` is chosen by the circuit; then the native backend and the
+    // QMIO path, which read circuits in Rust (GIL-free), refuse a Qiskit
+    // QuantumCircuit, whose gates are only accessible via Python.
+    prepare::place_circuit(Entry::Run, &mut selection, CircuitKind::of_bound(&bound_qc))?;
     // An explicit seed within a `u64` (C-11), checked before `qmio` refuses one.
     let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Resolve the shot-sampling seed. Every simulated backend (native, Aer,

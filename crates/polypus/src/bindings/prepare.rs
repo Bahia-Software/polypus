@@ -21,9 +21,11 @@ use super::extract::UnsignedArg;
 use super::options::OptionsArg;
 use super::seeds::check_seed_for_backend;
 use super::targets::{Allocation, Manifest, Selection};
+use crate::evaluation::CircuitSource;
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{
-    BackendConfig, ExecutionConfig, Infrastructure, InfrastructureError, OptLevel, Planner,
+    BackendConfig, BoundCircuit, ExecutionConfig, Infrastructure, InfrastructureError, OptLevel,
+    Planner,
 };
 use crate::orchestration::{Resources, Scheduler};
 
@@ -198,6 +200,48 @@ pub(super) fn check_arguments(
     }
 }
 
+/// What an entry point runs, as far as where it can run is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CircuitKind {
+    /// A `polypus.Circuit`.
+    Native,
+    /// An OpenQASM 2.0 string.
+    Qasm,
+    /// A Qiskit `QuantumCircuit`.
+    Qiskit,
+}
+
+impl CircuitKind {
+    /// The kind of a bound circuit `run_quantum_circuit` runs.
+    pub(super) fn of_bound(circuit: &BoundCircuit) -> Self {
+        match circuit {
+            BoundCircuit::Native(_) => Self::Native,
+            BoundCircuit::Qasm2(_) => Self::Qasm,
+            BoundCircuit::Foreign(_) => Self::Qiskit,
+        }
+    }
+
+    /// The kind of a template `train` binds.
+    pub(super) fn of_source(source: &CircuitSource) -> Self {
+        match source {
+            CircuitSource::Native(_) => Self::Native,
+            CircuitSource::Qiskit(_) => Self::Qiskit,
+        }
+    }
+}
+
+/// Where the `circuit` runs, once its kind is known: `backend="auto"` is
+/// chosen first ([`Selection::choose_auto`]), then [`reject_foreign_circuit`]
+/// applies to the chosen device.
+pub(super) fn place_circuit(
+    entry: Entry,
+    selection: &mut Selection,
+    circuit: CircuitKind,
+) -> PyResult<()> {
+    selection.choose_auto(circuit == CircuitKind::Native);
+    reject_foreign_circuit(entry, selection, circuit == CircuitKind::Qiskit)
+}
+
 /// The one rule on where a circuit can run: a Qiskit circuit (`foreign`) runs
 /// on neither the native backend nor QMIO, which read circuits in Rust,
 /// without the interpreter. Each entry point raises its own message, QMIO's
@@ -208,11 +252,7 @@ pub(super) fn check_arguments(
 /// native message; on `cunqa` and the registered backends, which refuse that
 /// name later in `resolve`, its advice is the one they need. `qml.train` and
 /// `qml.predict` always pass `foreign`, since a QML model is a Qiskit circuit.
-pub(super) fn reject_foreign_circuit(
-    entry: Entry,
-    selection: &Selection,
-    foreign: bool,
-) -> PyResult<()> {
+fn reject_foreign_circuit(entry: Entry, selection: &Selection, foreign: bool) -> PyResult<()> {
     if !foreign {
         return Ok(());
     }
@@ -332,6 +372,30 @@ mod tests {
             walltime: None,
         })
         .expect("a valid selection")
+    }
+
+    /// `backend="auto"` is chosen before the circuit rule: a Qiskit circuit
+    /// goes to Aer, not to the native backend's refusal, and a native one to
+    /// the native simulator (#434).
+    #[test]
+    fn auto_is_chosen_before_the_circuit_rule() {
+        Python::initialize();
+        Python::attach(|_| {
+            for (circuit, device) in [
+                (CircuitKind::Native, "polypus"),
+                (CircuitKind::Qasm, "aer"),
+                (CircuitKind::Qiskit, "aer"),
+            ] {
+                for entry in [Entry::Run, Entry::Train] {
+                    let mut auto = selection(None, Some("local"), "auto");
+                    place_circuit(entry, &mut auto, circuit).expect("auto runs every circuit");
+                    assert_eq!(auto.backend, device);
+                }
+            }
+            let mut native = selection(None, Some("local"), "polypus");
+            let err = place_circuit(Entry::Run, &mut native, CircuitKind::Qiskit).unwrap_err();
+            assert!(err.to_string().contains(NATIVE_REJECTS_QISKIT), "{err}");
+        });
     }
 
     /// The circuit rule over every entry point, every kind of destination and
