@@ -2200,8 +2200,12 @@ upfront too.
   way. Each row's width is checked first, then its complex values, then its
   non-finite ones; every row is checked before any is bound (#638). Any other
   value (a `bool`, an `int`, a NumPy real scalar) is handed to Qiskit as it is,
-  and a value that does not read as a float is left to Qiskit's binding, as
-  before.
+  and a value that does not read as a float (`float()` raises `TypeError`,
+  `ValueError` or `OverflowError`: a `str`, an unbound `ParameterExpression`, an
+  `int` too large for a float) is left to Qiskit's binding, as before. Any other
+  exception a value's `__float__` raises (a `LookupError`, a
+  `KeyboardInterrupt`) propagates unchanged, as an `__index__`'s does for the
+  integer arguments.
 - **Dimensions.** `dimensions` must be **exactly `len(ansatz.parameters)`**. This
   mirrors `train`, which validates `dimensions` against the circuit's free
   parameter count (`circuit_source.num_params()`); that symmetry was documented
@@ -2252,7 +2256,9 @@ label checks, a complex label included), `tests/python/test_qml_supervised.py`
 `tests/python/test_qml_predict.py` (the inference agreements, the complex and
 non-finite values of `x` and a row whose `__len__` disagrees with its values,
 an endless one included), `tests/python/test_qml_error_propagation.py`
-(no row bound before every row is checked, for both entry points) and
+(no row bound before every row is checked, a value that does not read as a
+float left to Qiskit, and any other exception from a `__float__` propagated
+unchanged, for both entry points) and
 `tests/python/test_qml_native.py` (native pieces rejected by both).
 
 ---

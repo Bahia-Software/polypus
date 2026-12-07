@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict};
 
@@ -65,8 +66,10 @@ fn compose_qml_template<'py>(
 /// `ValueError` naming it the same way. `rows` is iterated once and each row's
 /// values are read once, so what is checked is what is bound, and a generator
 /// of rows is fine. The values reach Qiskit as they are: one that does not read
-/// as a float (a `str`, an unbound `ParameterExpression`) is left to Qiskit. A
-/// Qiskit exception from binding a row (a value a gate refuses) is raised as
+/// as a float (a `str`, an unbound `ParameterExpression`, an `int` too large for
+/// one: `float()` raises `TypeError`, `ValueError` or `OverflowError`) is left to
+/// Qiskit, and any other exception its `__float__` raises propagates unchanged.
+/// A Qiskit exception from binding a row (a value a gate refuses) is raised as
 /// `polypus.EvaluationError`, chaining the original (issue #218).
 fn bind_feature_rows<'py>(
     template: &Bound<'py, PyAny>,
@@ -109,14 +112,18 @@ fn bind_feature_rows<'py>(
             reader.refuse_complex(value, || format!("{rows_name}[{row_idx}][{col}]"))?;
         }
         for (col, value) in values.iter().enumerate() {
-            // A value that does not read as a float is Qiskit's to judge.
-            if let Ok(number) = value.extract::<f64>() {
-                if !number.is_finite() {
-                    return Err(crate::exceptions::configuration_error(format!(
-                        "{rows_name}[{row_idx}][{col}] is {number}; every feature must be a \
-                         finite number"
-                    )));
-                }
+            let number = match value.extract::<f64>() {
+                Ok(number) => number,
+                // A value that does not read as a float is Qiskit's to judge.
+                Err(err) if is_not_a_float(py, &err) => continue,
+                // Anything else a custom `__float__` raises is the caller's.
+                Err(err) => return Err(err),
+            };
+            if !number.is_finite() {
+                return Err(crate::exceptions::configuration_error(format!(
+                    "{rows_name}[{row_idx}][{col}] is {number}; every feature must be a \
+                     finite number"
+                )));
             }
         }
         checked_rows.push(values);
@@ -135,6 +142,15 @@ fn bind_feature_rows<'py>(
                 .unbind())
         })
         .collect()
+}
+
+/// Whether `err`, raised by `float()` on a feature value, means only that the
+/// value is not a float: `TypeError` (no `__float__`, or an unbound
+/// `ParameterExpression`), `ValueError` or `OverflowError` (an `int` too large).
+fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
+    err.is_instance_of::<PyTypeError>(py)
+        || err.is_instance_of::<PyValueError>(py)
+        || err.is_instance_of::<PyOverflowError>(py)
 }
 
 /// QML entry point: train a data-encoding VQC where `feature_map` encodes each
