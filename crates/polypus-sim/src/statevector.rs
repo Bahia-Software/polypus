@@ -204,7 +204,7 @@ fn dense_matrix_1q(gate: &GateInstruction) -> Result<[[C64; 2]; 2], SimError> {
 
 /// The 4×4 matrix of a dense two-qubit gate over the component's qubits
 /// `(qa, qb)` (`qa < qb`), in the `(bit_qb << 1) | bit_qa` basis that
-/// [`kernels::apply_2q`] / [`kernels::two_qubit_indices`] use.
+/// [`kernels::apply_2q`] uses.
 ///
 /// `Swap` and `Rxx` are symmetric in their operands, so their gate matrices are
 /// already correct regardless of which operand is `qa`; only `Cx` needs its

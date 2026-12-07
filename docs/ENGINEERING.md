@@ -396,12 +396,16 @@ boundary stays out-of-process and explicit; see
 ## 5. `unsafe` policy
 
 - `unsafe` is allowed **only** in the `polypus-sim` kernels
-  (`crates/polypus-sim/src/kernels.rs`), where raw-pointer access to the
-  statevector is performance-critical, and in the one **signed-off exception**
-  below.
+  (`crates/polypus-sim/src/kernels.rs`), the one place where raw-pointer access
+  to the statevector could be worth it for performance, and in the one
+  **signed-off exception** below. The kernels hold no `unsafe` today: since
+  #427 they walk the buffer through disjoint slices. Bringing it back there
+  takes what any new site takes: a benchmark that justifies it
+  (`benchmarks/bench_kernels.py` times the dense kernels), the `// SAFETY:`
+  comment and explicit maintainer sign-off.
 - **Every** `unsafe` block keeps its `// SAFETY: ...` comment justifying the
-  invariants (indices `< 2^n = data.len()`; the amplitude pair does not
-  alias). Do not weaken those invariants.
+  invariants (for a kernel: indices `< 2^n = data.len()`, and no two tasks
+  touching the same amplitude). Do not weaken those invariants.
 - Adding `unsafe` anywhere else requires a benchmark that justifies it, the
   same `// SAFETY:` documentation, and explicit maintainer sign-off in the PR.
 - **Signed-off exception — `polypus-subprocess-backend`'s `pre_exec`.** The
@@ -432,13 +436,12 @@ boundary stays out-of-process and explicit; see
   sign-off.
 - **Enforcement.** The root `Cargo.toml` denies `unsafe_code` and
   `clippy::undocumented_unsafe_blocks` for every crate (`[workspace.lints]`).
-  Each authorised site carries its own block-scoped `#[allow(unsafe_code)]`:
-  the two blocks in `kernels.rs` (`apply_pairs`, shared by the dense and the
-  controlled 1-qubit kernels, and `apply_2q`) and the `pre_exec` above. So the
-  repository has exactly three of them, and any other `unsafe`, even a third
-  one in `kernels.rs`, fails to compile. A new site still needs the benchmark,
-  the `// SAFETY:` comment and the sign-off above. Its `allow` goes on that one
-  block, never on a module or a crate.
+  Each authorised site carries its own block-scoped `#[allow(unsafe_code)]`;
+  today there is one, the `pre_exec` above (the two blocks `kernels.rs` had
+  went with #427). So any other `unsafe`, in `kernels.rs` too, fails to
+  compile. A new site still needs the benchmark, the `// SAFETY:` comment and
+  the sign-off above. Its `allow` goes on that one block, never on a module or
+  a crate.
   The order is fixed: `#[allow(unsafe_code)]`, then the `// SAFETY:` comment,
   then the block. With the attribute between the comment and the block,
   `undocumented_unsafe_blocks` no longer sees the comment and reports the block
@@ -761,9 +764,10 @@ the §2 `pyo3` bans.
 - [ ] If it touches the simulator: statevector normalized, gates unitary, and
       parallel == sequential with tests? (§4)
 - [ ] Deterministic given a seed? (§4)
-- [ ] Any new `unsafe`? Only in `sim/kernels.rs` (with `// SAFETY:` and a
-      benchmark) or the signed-off `pre_exec` exception in
-      `polypus-subprocess-backend`; anything else needs the same sign-off. (§5)
+- [ ] Any new `unsafe`? Only in `sim/kernels.rs` (with `// SAFETY:`, a
+      benchmark and maintainer sign-off; it has none today) or the signed-off
+      `pre_exec` exception in `polypus-subprocess-backend`; anything else needs
+      the same sign-off. (§5)
 - [ ] If it touches circuits: byte-identical round-trip and Qiskit
       compatibility preserved? (§7, contract C-2)
 - [ ] Heavy dependencies behind an opt-in feature? Default build lean? (§6)

@@ -128,10 +128,10 @@ proptest           = { version = "1.11", default-features = false, features = ["
 # see "Lint policy" in docs/CONTRIBUTING.md). CI also runs clippy with `-D warnings`.
 #
 # `unsafe_code = "deny"` enforces docs/ENGINEERING.md §5: the only authorised `unsafe`
-# sites are the two blocks of `polypus-sim/src/kernels.rs` and the signed-off
-# `pre_exec` of `polypus-subprocess-backend`, each with its own block-scoped
-# `#[allow(unsafe_code)]`. A new `unsafe` anywhere else fails to compile until it gets
-# the same benchmark, `// SAFETY:` comment and maintainer sign-off.
+# site is the signed-off `pre_exec` of `polypus-subprocess-backend`, with its own
+# block-scoped `#[allow(unsafe_code)]` (`polypus-sim/src/kernels.rs`, the one place a
+# performance `unsafe` may go, has none since #427). A new `unsafe` anywhere fails to
+# compile until it gets the benchmark, `// SAFETY:` comment and maintainer sign-off.
 # `undocumented_unsafe_blocks` makes the `// SAFETY:` comment mandatory on those sites.
 #
 # `missing_docs` is deliberately NOT here: since CI denies warnings, a workspace-wide
@@ -153,8 +153,11 @@ undocumented_unsafe_blocks = "deny"
 # kernels — never by `debug_assert!`s — so `debug-assertions` stays off in
 # release, keeping those hot kernels at full speed. `overflow-checks`
 # is turned ON: shot-count and index arithmetic must trap on overflow rather than
-# silently wrap, in release as well as debug (the kernels' index math is bitwise,
-# so this does not touch their inner loops).
+# silently wrap, in release as well as debug. The dense kernels walk the buffer
+# through slices, with no index math per amplitude; the one checked `+` left in an
+# inner loop, the fused diagonal run's tile index, stays checked on purpose because
+# the unchecked form measured slower (`block_diagonal_1q` in
+# `polypus-sim/src/kernels.rs`, #427).
 [profile.release]
 overflow-checks = true
 debug-assertions = false
