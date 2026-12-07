@@ -978,6 +978,11 @@ fn measure_qubits(
                 "n={n} shots={shots}: SequentialPlanner::evaluate does not give the checked \
                  fitness"
             );
+            // The timed calls reuse this backend, whose seed stream has moved
+            // past the first call's block: they sample other draws of the same
+            // distributions than the checked reference and the two copies
+            // below. The distinct keys per call, and so the work, vary around
+            // the same mean; the medians are comparable.
             let real = time(
                 r,
                 m,

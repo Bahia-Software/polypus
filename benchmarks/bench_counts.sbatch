@@ -40,12 +40,13 @@ THREADS="${THREADS:-${SLURM_CPUS_PER_TASK:-${SLURM_CPUS_ON_NODE:-$(nproc)}}}"
 OUT="${OUT:-benchmarks/bench_counts_${SLURM_JOB_ID:-local}}"
 LABEL="${LABEL:-before}"
 PYTHON="${PYTHON:-python}"
-CONDA_PREFIX_DIR="${CONDA_PREFIX_DIR:-$HOME/miniconda3}"
 
 # ---- environment ------------------------------------------------------------
-export CONDA_PREFIX="${CONDA_PREFIX:-$CONDA_PREFIX_DIR}"
-# The example links libpython, like the crate's tests.
-export LD_LIBRARY_PATH="$CONDA_PREFIX_DIR/lib:${LD_LIBRARY_PATH:-}"
+# The example links libpython, like the crate's tests: put the library
+# directory of PYTHON's installation on the loader path (or set LIBPYTHON_DIR),
+# and build with that same interpreter (its environment active, or PYO3_PYTHON).
+LIBPYTHON_DIR="${LIBPYTHON_DIR:-$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')}"
+export LD_LIBRARY_PATH="$LIBPYTHON_DIR:${LD_LIBRARY_PATH:-}"
 # The example's batch pool and the extension's pool: every CPU of the job. The
 # example times its phases in a pool of its own, one thread by default.
 export RAYON_NUM_THREADS="$THREADS"
