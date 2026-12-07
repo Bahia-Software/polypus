@@ -76,8 +76,9 @@ Two facts constrain the design:
    not yet started is not started, no further memory window runs, and the call
    returns `BackendError::Aborted`. A call that starts after the `cancel()` is
    not affected (an epoch, not a latch). Results do not change: the sampled
-   path is still `run_and_sample`'s three steps (classical-bit check,
-   simulation, `sample_projected`), in the same order, with the same seeds.
+   path is `polypus-sim`'s `run_and_sample_cancellable`, which is
+   `run_and_sample` with the hook (classical-bit check, simulation,
+   `sample_projected`, in the same order, with the same seeds).
    The exact paths (`run_circuits_exact*`) do not take part.
 4. **QMIO** (asks for every wave: a request lasts far longer than a thread
    costs). `cancel()` advances an epoch and

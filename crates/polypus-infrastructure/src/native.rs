@@ -238,29 +238,17 @@ impl NativeStatevectorBackend {
             parallel_threshold,
             fusion: self.simulator.fusion,
         };
-        // `run_and_sample`, with a cancellation hook on the simulation and the
-        // same errors in the same order: its classical-bit check comes before
-        // the simulation (`sample_projected` repeats it after), so it is made
-        // here first. `native_source` already refused such a bit; a transpiler
-        // that adds one would otherwise be caught only after simulating.
-        let failed = |e: SimError| {
-            log::error!("native statevector simulation failed: {e}");
-            simulation_failed(&e)
-        };
-        if let Some(cbit) = clbit_beyond_counts_key(&source.circuit) {
-            return Err(failed(SimError::ClbitOutOfRange {
-                cbit,
-                max: MAX_CLBITS,
-            }));
-        }
+        // `run_and_sample`, with a cancellation hook on the simulation.
         let mut hook = || self.cancelled_since(epoch);
-        let sv = simulator
-            .run_cancellable(&source.circuit, Some(&mut hook))
+        let raw = simulator
+            .run_and_sample_cancellable(&source.circuit, shots as usize, seed, Some(&mut hook))
             .map_err(|e| match e {
                 SimError::Cancelled => native_run_cancelled(),
-                e => failed(e),
+                e => {
+                    log::error!("native statevector simulation failed: {e}");
+                    simulation_failed(&e)
+                }
             })?;
-        let raw = sample_projected(&source.circuit, &sv, shots as usize, seed).map_err(failed)?;
         Ok(format_counts(&source.circuit, source.declared_clbits, raw))
     }
 
@@ -1693,16 +1681,6 @@ const GATE_OVERHEAD_UNITS: u64 = 128;
 /// The error of a sampled call [`cancel`](QuantumBackend::cancel) stopped.
 fn native_run_cancelled() -> BackendError {
     BackendError::Aborted("the native simulation was cancelled".to_string())
-}
-
-/// The first measurement, in program order, into a classical bit the counts
-/// key cannot hold ([`MAX_CLBITS`]): the check `run_and_sample` makes before
-/// simulating, with the same answer.
-fn clbit_beyond_counts_key(circuit: &ConcreteCircuit) -> Option<usize> {
-    circuit.gates().iter().find_map(|gate| match gate {
-        GateInstruction::Measure { cbit, .. } if *cbit >= MAX_CLBITS => Some(*cbit),
-        _ => None,
-    })
 }
 
 /// The ceiling error for a `num_qubits`-qubit statevector that the simulator
