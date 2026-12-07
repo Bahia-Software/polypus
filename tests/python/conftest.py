@@ -1,6 +1,7 @@
 """Shared pytest fixtures for polypus tests."""
 
 import os
+import sys
 
 # Auto-calibration (issue #176) runs once per process, on the first native
 # statevector run (#351). In the test-runner process that would measure and write
@@ -62,6 +63,22 @@ def pytest_configure(config):
     )
     if LOG_TO_PYTHON:
         _install_log_to_python()
+
+
+@pytest.fixture(autouse=True)
+def _private_cunqa_family_registry(monkeypatch, tmp_path_factory):
+    """Every test gets its own registry of live CUNQA families (#437), so none
+    reads or reaps the user's real one, and the families a test raised through
+    the seal and left behind (a stub ``qraise`` with no drop, a family the
+    handler released) are forgotten, with the SIGTERM handler, before the next
+    test."""
+    runtime = tmp_path_factory.mktemp("xdg-runtime")
+    runtime.chmod(0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    yield
+    families = sys.modules.get("polypus_python.cunqa_families")
+    if families is not None:
+        families.forget_all()
 
 
 @pytest.fixture
