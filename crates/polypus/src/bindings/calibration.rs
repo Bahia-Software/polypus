@@ -37,9 +37,12 @@
 //! is measured on the runtime hardware, once per machine (#176). It used to run
 //! at `import polypus`, which cost CPU and a cache write on every cold import,
 //! even in processes that never simulate (#351). It now runs on the first call
-//! that resolves the threshold — `polypus.statevector`, and `run_quantum_circuit`
-//! or `train` on the native backend — just before the simulator reads the cache.
-//! `import polypus` measures nothing and writes nothing.
+//! that resolves the threshold — `polypus.statevector`, `run_quantum_circuit`
+//! or `train` on the native backend, and the native QML API on it (`Model.fit`,
+//! `TrainedModel.predict` and `run`, `qml.expval`, `qml.jacobian`, `qml.vjp`
+//! and `qml.kernel_matrix`, `exact=True` included, #615) — just before the
+//! simulator reads the cache. `import polypus` measures nothing and writes
+//! nothing.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
@@ -134,7 +137,8 @@ pub(crate) fn prepare_native_threshold(py: Python<'_>) -> PyResult<()> {
 ///
 /// Called through [`prepare_native_threshold`] at the entry points that actually
 /// run the native statevector backend (`polypus.statevector`, and
-/// `run_quantum_circuit`/`train` only when they select the native backend). No-op — and cheap — when the threshold came from a valid
+/// `run_quantum_circuit`, `train` and the native QML API only when they select
+/// the native backend). No-op — and cheap — when the threshold came from a valid
 /// cache, or after the first warning in a process. The message is actionable: it
 /// names `polypus.calibrate_parallel_threshold()` so a user can fix it, matching
 /// the `log` records `polypus-sim` emits for the same conditions.

@@ -8,8 +8,10 @@ Shor's algorithm end to end.
 
 Importing it has no CPU or disk side effects (issue #351). The native
 simulator's gate-parallel threshold is calibrated for this machine on the first
-native statevector run of a process instead (``polypus.statevector``, or
-``run_quantum_circuit``/``train`` with ``backend="polypus"``); see
+native statevector run of a process instead (``polypus.statevector``,
+``run_quantum_circuit``/``train`` with ``backend="polypus"``, or the native QML
+API, ``Model.fit``, ``TrainedModel.predict``/``run`` and ``qml.expval``,
+``jacobian``, ``vjp`` and ``kernel_matrix``, on the native simulator); see
 ``polypus.calibrate_parallel_threshold`` and ``POLYPUS_NO_AUTOCALIBRATE``.
 """
 

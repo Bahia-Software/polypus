@@ -38,6 +38,7 @@ use polypus_qml::{
 use super::backend_config::{
     checked_allocation, checked_seed, checked_shots_and_qpus, config_from_strings, validate_id,
 };
+use super::calibration;
 use super::callback::validate_callback;
 use super::circuit::Circuit;
 use super::extract::{extract_labels, extract_unsigned, OutOfRangeCount, RealReader, UnsignedArg};
@@ -56,8 +57,9 @@ use crate::evaluation::{
 use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::{
-    AdjointTask, BackendError, BoundCircuit, CancelToken, Counts, ExecutionConfig, Infrastructure,
-    InfrastructureError, NativeStatevectorBackend, OptLevel, QuantumBackend, RunParams,
+    AdjointTask, BackendConfig, BackendError, BoundCircuit, CancelToken, Counts, ExecutionConfig,
+    Infrastructure, InfrastructureError, NativeStatevectorBackend, OptLevel, QuantumBackend,
+    RunParams,
 };
 use crate::orchestration::{Resources, RunCircuitFlow, Scheduler, TrainFlow};
 
@@ -1391,8 +1393,6 @@ impl Model {
             }
             None => None,
         };
-        let exact = exact.then(|| Arc::new(NativeStatevectorBackend::new(effective_seed)));
-
         // Native circuits never ask for fusion here: `None` keeps the backend's
         // default.
         let backend_config = config_from_strings(
@@ -1407,6 +1407,14 @@ impl Model {
             options.map(OptionsArg::into_inner),
         )?;
         check_seed_for_backend(Some(effective_seed), &backend_config)?;
+        // The native simulator's gate-parallel threshold, calibrated before
+        // its backend exists, as `run_quantum_circuit` and `train` do (#615).
+        if matches!(backend_config, BackendConfig::LocalNative { .. }) {
+            calibration::prepare_native_threshold(py)?;
+        }
+        // Built only now: building a simulator fixes the process's threshold,
+        // so the exact path runs with the one just calibrated (#615).
+        let exact = exact.then(|| Arc::new(NativeStatevectorBackend::new(effective_seed)));
         let effective_id = unique_id(id)?;
         let config = Arc::new(ExecutionConfig {
             id: effective_id.clone(),
@@ -1675,9 +1683,12 @@ impl<'a> Execution<'a, '_> {
     /// with an `id` of `id_prefix` plus a UUID and the seed: an explicit one
     /// outside a `u64` is a `polypus.ConfigurationError`; then `None` on
     /// `qmio`, where an explicit one is a `polypus.ConfigurationError`, else
-    /// the explicit one or one drawn from OS entropy (C-7).
+    /// the explicit one or one drawn from OS entropy (C-7). When the run goes
+    /// to the native simulator, exact runs included, its gate-parallel
+    /// threshold is calibrated here, as `run_quantum_circuit` does (#615).
     fn into_config(
         self,
+        py: Python<'_>,
         checked: CheckedExecution<'_>,
         id_prefix: &str,
     ) -> PyResult<ExecutionConfig> {
@@ -1706,6 +1717,9 @@ impl<'a> Execution<'a, '_> {
             self.options.map(OptionsArg::into_inner),
         )?;
         check_seed_for_backend(seed, &backend_config)?;
+        if matches!(backend_config, BackendConfig::LocalNative { .. }) {
+            calibration::prepare_native_threshold(py)?;
+        }
         Ok(ExecutionConfig {
             id: unique_id(id_prefix)?,
             shots: checked.shots,
@@ -1852,7 +1866,7 @@ impl TrainedModel {
             checked.shots,
             exec.exact,
         );
-        let config = exec.into_config(checked, &format!("qml_{n_qpus}_{infrastructure}"))?;
+        let config = exec.into_config(py, checked, &format!("qml_{n_qpus}_{infrastructure}"))?;
         let (id, seed) = (config.id.clone(), config.seed);
         log::info!(
             "qml inference {id} starting: rows={}, infrastructure={infrastructure}, \
@@ -3246,7 +3260,11 @@ fn run_primitive<P: Primitive + Send>(
         checked.shots,
         exec.exact,
     );
-    let config = exec.into_config(checked, &format!("qml_{entry}_{n_qpus}_{infrastructure}"))?;
+    let config = exec.into_config(
+        py,
+        checked,
+        &format!("qml_{entry}_{n_qpus}_{infrastructure}"),
+    )?;
     let (id, seed) = (config.id.clone(), config.seed);
     let circuits_per_sample = primitive.circuits_per_sample();
     log::info!(
