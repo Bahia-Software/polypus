@@ -543,7 +543,8 @@ A frame that passes both checks but whose payload is no message of the protocol 
 JSON, an unknown `op`, a field of the wrong type) is refused too.
 
 In each case the call fails at once with a `polypus.BackendError` (a protocol error,
-not the `Unresponsive` timeout), the worker is killed, and a later call fails fast.
+not the `Unresponsive` timeout), the worker is killed, and the next call starts a
+replacement (see [A dead worker is replaced](#a-dead-worker-is-replaced)).
 The fix on the worker side is to keep stdout for frames: send logs and prints to
 stderr, and make sure the SDK does not print to stdout on import.
 
@@ -563,6 +564,23 @@ an infinite block.
 > even while the SDK blocks on a mute QPU, so it would *not* detect that failure,
 > whereas the timeout does.)
 
+### A dead worker is replaced
+
+A worker the bridge finds dead (it crashed, or was killed after a timeout or a
+protocol error) fails the call it was serving, and the next call first starts a
+replacement from the same configuration, with a new handshake, and logs one `warn`
+naming both pids; a worker that ended between calls (OOM-killed while idle, say)
+is replaced before the call, which then runs normally. One fault therefore fails
+the call it hit, not every later call on the backend. If the replacement does not
+start, that call fails with the reason ("starting a replacement worker: ...") and
+the next call tries again. The replacement is started as the first worker was: a
+relative `command` path, or an omitted `cwd`, resolves against the process's
+working directory at that moment. The calls keep their seed numbering across the
+replacement (contract C-7), a cancel that arrives while the replacement starts
+aborts the call, and a closed backend starts no worker (its calls fail with "the
+backend is closed"). `SubprocessBackend::worker_pid` returns the current worker's
+pid.
+
 ### Orphans, and the `PR_SET_PDEATHSIG` caveat
 
 The worker is spawned with `PR_SET_PDEATHSIG` armed, so the kernel kills it if the
@@ -575,9 +593,9 @@ whole process does. Forking the worker from whichever thread called the construc
 would therefore kill a healthy worker the moment that thread ended — a thread-pool
 task or a Python `threading.Thread` that builds the backend and returns. The bridge
 avoids this by forking the worker from its own dedicated, long-lived thread
-(`polypus-subprocess-spawner`), which stays parked for as long as the backend lives
-and is released when the backend is dropped (after the worker has been killed and
-reaped). You can therefore build a backend from any thread, however short-lived.
+(`polypus-subprocess-spawner`), which stays parked for as long as its worker lives
+and is released when the backend is dropped or the worker replaced (after the worker
+has been killed and reaped). You can therefore build a backend from any thread, however short-lived.
 
 **Parent already dead.** The kernel only arms the signal from the moment of the
 `prctl` call; if the parent died just before it, the child has been reparented and

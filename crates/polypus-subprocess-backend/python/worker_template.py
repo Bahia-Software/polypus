@@ -133,6 +133,17 @@ def execute_circuits(circuits, shots, seed):
     return out
 
 
+def _first_time(marker):
+    """True, creating `marker`, when `marker` is set and does not exist yet."""
+    if marker is None:
+        return False
+    try:
+        with open(marker, "x"):
+            return True
+    except FileExistsError:
+        return False
+
+
 def _run(req, stdout):
     global _ABORT
     _ABORT = False
@@ -149,6 +160,15 @@ def _run(req, stdout):
         # One line per run with the seed it received, for the seed-stream test.
         with open(seed_log, "a") as fh:
             fh.write(f"{req.get('seed')}\n")
+    # After the seed log, so a failed call still logs its seed. The
+    # *_ONCE_FILE hooks fire only while their marker file does not exist,
+    # creating it, so a replacement worker started by the bridge runs normally.
+    if _first_time(os.environ.get("WORKER_CRASH_ONCE_FILE")):
+        _log("self-crashing once (os._exit) for the respawn test")
+        os._exit(137)
+    if _first_time(os.environ.get("WORKER_HANG_ONCE_FILE")):
+        _log("hanging once for the respawn test")
+        time.sleep(10)
     # ----------------------------------------------------------------------
     if hang is not None:
         # Simulate a wedged SDK: sleep long, ignoring abort, so the bridge's read
@@ -196,6 +216,15 @@ def main() -> None:
     banner = os.environ.get("WORKER_STDOUT_BANNER")
     if banner is not None:
         print(banner, flush=True)
+    refuse = os.environ.get("WORKER_REFUSE_START_FILE")
+    if refuse is not None and os.path.exists(refuse):
+        # Test-only hook: fail to start, before the handshake, while the file exists.
+        _log("refusing to start for the respawn test")
+        sys.exit(3)
+    slow = os.environ.get("WORKER_SLOW_START_FILE")
+    if slow is not None and os.path.exists(slow):
+        # Test-only hook: start slowly (before the handshake) while the file exists.
+        time.sleep(2)
     _log("started")
     while True:
         req = _read_frame(stdin)

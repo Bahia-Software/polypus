@@ -2085,7 +2085,10 @@ share shot noise, and the same seed replays the whole sequence:
   backend sequentially. Every `run_circuits` call counts, and so does a
   `run_shots_distributed` call on CUNQA, which overrides it; Aer and the
   bridge use the trait's default, one `run_circuits` call per shot group, so
-  an uneven shot split is several calls there. CUNQA runs QPU 0 with its
+  an uneven shot split is several calls there. On the bridge a call that
+  reaches no worker (the backend is closed, or a replacement worker does not
+  start) takes no index, and a replacement worker continues the numbering
+  (#436). CUNQA runs QPU 0 with its
   call's seed and derives the other QPUs' from it (`qpu_seed`, above). A run
   of one call, such as a `run_quantum_circuit` with `n_qpus=1` or an even
   split, therefore seeds Aer exactly as Aer's own `seed_simulator=s` does,
@@ -2109,7 +2112,9 @@ tests:** `tests/python/test_seed_streams.py`
 those every QPU of the fake CUNQA runs with, read off its `run` calls, and
 their replay), `consecutive_calls_get_their_own_streams`
 in `crates/polypus-infrastructure/src/native.rs`,
-`crates/polypus-subprocess-backend/tests/seed_streams.rs` (the seeds the
+`crates/polypus-subprocess-backend/tests/seed_streams.rs` and
+`seeds_keep_their_numbering_across_a_replacement` in
+`crates/polypus-subprocess-backend/tests/respawn.rs` (the seeds the
 reference worker receives) and the `CallSeeds` tests in
 `crates/polypus-backend/src/seed.rs`.
 
