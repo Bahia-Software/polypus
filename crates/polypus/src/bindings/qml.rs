@@ -1446,6 +1446,8 @@ impl Model {
             final_shots,
             observer: training_observer(callback, &errors, &effective_id),
             trace: None,
+            stop: None,
+            minimize: false,
         };
         // GIL released for the run, as in `train`; the interrupt token keeps
         // Ctrl+C prompt between waves. The backend is created, run, closed and

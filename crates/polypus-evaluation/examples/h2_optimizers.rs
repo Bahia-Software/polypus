@@ -496,6 +496,8 @@ fn training_flow<F: OracleFactory>(
         observer: Some(observer),
         errors: OracleErrorSlot::new(),
         trace: None,
+        stop: None,
+        minimize: false,
     }
 }
 

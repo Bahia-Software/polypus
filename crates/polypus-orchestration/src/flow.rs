@@ -18,6 +18,8 @@ use crate::dispatch::{dispatch_optimizer_observed, Method, OracleError, OracleEr
 use crate::final_batch::{final_batch, EliteRecorder};
 use crate::progress::{counted, TrainObserver};
 use crate::scheduler::Resources;
+use crate::sign::{final_in_caller_sign, negated, outcome_in_caller_sign, CallerSign};
+use crate::stop::{StopCriteria, StopWatch};
 use crate::trace::{CallTracer, TracingObserver, TracingPlanner, TracingVariance};
 use crate::walltime::{watched, SystemClock};
 
@@ -198,6 +200,22 @@ pub struct TrainFlow<F: OracleFactory> {
     /// The flow does not close the trace: whoever created the tracer calls
     /// [`CallTracer::finish`] once the run returns.
     pub trace: Option<Arc<CallTracer>>,
+    /// Criteria that stop the run on top of its optimizer's own rule
+    /// (contract C-5), checked at the end of every iteration after
+    /// [`observer`](Self::observer), whose stop wins. A run they stop returns
+    /// what it reached, with the criterion as its `stop_reason` and
+    /// `converged` set for a tolerance, and still sends the final batch of
+    /// [`final_shots`](Self::final_shots). `None` runs exactly as before.
+    pub stop: Option<StopCriteria>,
+    /// Minimise the fitness instead of maximising it (contract C-5): the
+    /// optimizer, which always maximises, is handed the negated fitness and
+    /// gradient, and every value the run reports is in the caller's sign: the
+    /// outcome's `best_fitness` and `fitness_history`, the final batch, what
+    /// [`observer`](Self::observer) is shown and what the
+    /// [`trace`](Self::trace) writes. [`stop`](Self::stop) sees the negated
+    /// fitness, so its fitness tolerance means the same either way. `false`
+    /// runs exactly as before.
+    pub minimize: bool,
 }
 
 /// What a [`TrainFlow`] run produces.
@@ -223,9 +241,10 @@ pub struct TrainOutcome {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FinalEvaluation {
-    /// The candidate with the highest re-evaluated value; between equal
-    /// values the earlier one, so `best_params` wins a tie. A `NaN` never wins
-    /// over a number; if every value is `NaN`, it is `best_params`.
+    /// The candidate with the best re-evaluated value, the highest or, under
+    /// [`minimize`](TrainFlow::minimize), the lowest; between equal values the
+    /// earlier one, so `best_params` wins a tie. A `NaN` never wins over a
+    /// number; if every value is `NaN`, it is `best_params`.
     pub params: Vec<f64>,
     /// The value of [`params`](Self::params) in the final batch.
     pub fitness: f64,
@@ -261,7 +280,7 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
         // each call, and records each iteration before its own observer, if it
         // has one, sees it. The walltime watch below reads the run's own
         // backend either way. An untraced run installs none of them.
-        let (oracles, method, mut observer) = match &self.trace {
+        let (oracles, method, observer) = match &self.trace {
             None => (
                 self.factory.build(resources, cancel, &self.errors),
                 self.method,
@@ -308,8 +327,31 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
         // Counting changes no call, value or RNG draw of the run (C-7).
         let evaluations = Arc::new(AtomicU64::new(0));
         let oracles = counted(oracles, &evaluations);
+        let minimize = self.minimize;
+        // A minimising run hands the optimizer, which maximises, the negated
+        // fitness, and shows its observer and its trace the caller's sign.
+        let (oracles, observer) = if minimize {
+            let in_caller_sign =
+                observer.map(|o| -> Box<dyn TrainObserver> { Box::new(CallerSign(o)) });
+            (negated(oracles), in_caller_sign)
+        } else {
+            (oracles, observer)
+        };
+        // The stop criteria see the optimizer's sign, after the observer.
+        let (mut observer, mut watch) = match self.stop {
+            Some(criteria) => (None, Some(StopWatch::new(criteria, observer))),
+            None => (observer, None),
+        };
+        let settle = |optimization: &mut OptimizationOutcome, watch: Option<StopWatch>| {
+            if let Some(watch) = watch {
+                watch.settle(optimization);
+            }
+            if minimize {
+                outcome_in_caller_sign(optimization);
+            }
+        };
         let Some(final_shots) = self.final_shots else {
-            let optimization = dispatch_optimizer_observed(
+            let mut optimization = dispatch_optimizer_observed(
                 method,
                 oracles,
                 self.dimensions,
@@ -317,8 +359,9 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
                 self.seed,
                 self.initial_point,
                 self.bounds,
-                observer.as_deref_mut().map(|o| o as &mut dyn TrainObserver),
+                shown(&mut observer, &mut watch),
             )?;
+            settle(&mut optimization, watch);
             return Ok(TrainOutcome {
                 optimization,
                 final_evaluation: None,
@@ -339,8 +382,9 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
         let evaluation: Arc<dyn EvaluationOracle> = Arc::from(evaluation);
         let elite = Arc::new(EliteRecorder::new(Arc::clone(&evaluation), count));
         // An optimizer error, an interrupt or a failure the observer recorded
-        // returns here: no final batch. A stop the observer asked for does not.
-        let optimization = dispatch_optimizer_observed(
+        // returns here: no final batch. A stop the observer or the stop criteria
+        // asked for does not.
+        let mut optimization = dispatch_optimizer_observed(
             method,
             Oracles {
                 evaluation: Box::new(Arc::clone(&elite)),
@@ -352,8 +396,9 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
             self.seed,
             self.initial_point,
             self.bounds,
-            observer.as_deref_mut().map(|o| o as &mut dyn TrainObserver),
+            shown(&mut observer, &mut watch),
         )?;
+        settle(&mut optimization, watch);
         let n_evaluations = evaluations.load(Ordering::Relaxed);
         // A failure or an interrupt in the final batch is the run's error, and
         // the optimizer's result is not returned: log it first, at full
@@ -368,7 +413,7 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
             optimization.best_params
         );
         let candidates = elite.final_candidates(&optimization.best_params, count);
-        let final_evaluation = final_batch(
+        let mut final_evaluation = final_batch(
             evaluation.as_ref(),
             candidates,
             final_shots,
@@ -383,6 +428,9 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
                 optimization.best_params
             );
         })?;
+        if minimize {
+            final_in_caller_sign(&mut final_evaluation);
+        }
         Ok(TrainOutcome {
             optimization,
             final_evaluation: Some(final_evaluation),
@@ -390,6 +438,21 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
         })
     }
 }
+
+/// What a run shows each iteration: the watch of its stop criteria, which
+/// shows it to the run's observer first, or that observer alone.
+fn shown<'a>(
+    observer: &'a mut Option<Box<dyn TrainObserver>>,
+    watch: &'a mut Option<StopWatch>,
+) -> Option<&'a mut dyn TrainObserver> {
+    match watch {
+        Some(watch) => Some(watch),
+        None => observer.as_deref_mut().map(|o| o as &mut dyn TrainObserver),
+    }
+}
+
+#[cfg(test)]
+mod stop_tests;
 
 #[cfg(test)]
 mod trace_tests;
@@ -610,6 +673,8 @@ mod tests {
             observer: None,
             errors: OracleErrorSlot::new(),
             trace: None,
+            stop: None,
+            minimize: false,
         };
         // `OracleError` does not implement `Debug`, so match rather than
         // `.expect`.
@@ -698,6 +763,8 @@ mod tests {
             observer: None,
             errors: OracleErrorSlot::new(),
             trace: None,
+            stop: None,
+            minimize: false,
         };
         assert!(scheduler.run(flow).is_ok(), "the train flow must run");
         scheduler.close();
@@ -1057,6 +1124,8 @@ mod tests {
             observer,
             errors,
             trace: None,
+            stop: None,
+            minimize: false,
         });
         scheduler.close();
         result

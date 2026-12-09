@@ -37,6 +37,8 @@ mod final_batch;
 pub mod flow;
 pub mod progress;
 pub mod scheduler;
+mod sign;
+mod stop;
 #[cfg(test)]
 mod test_log;
 pub mod trace;
@@ -50,3 +52,4 @@ pub use dispatch::{
 pub use flow::{FinalEvaluation, Flow, OracleFactory, RunCircuitFlow, TrainFlow, TrainOutcome};
 pub use progress::{TrainObserver, TrainProgress};
 pub use scheduler::{Resources, Scheduler};
+pub use stop::{StopCriteria, DEFAULT_PATIENCE};

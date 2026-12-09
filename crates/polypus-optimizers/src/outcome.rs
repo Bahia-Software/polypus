@@ -7,8 +7,8 @@ use crate::observer::{IterationObserver, Unobserved};
 
 /// Why a run stopped: what ended the optimizer's loop.
 ///
-/// [`OptimizationOutcome::converged`] is `true` exactly for the optimizer's
-/// own stopping tests ([`FitnessTolerance`](Self::FitnessTolerance),
+/// [`OptimizationOutcome::converged`] is `true` exactly for the stopping
+/// tests ([`FitnessTolerance`](Self::FitnessTolerance),
 /// [`ParameterTolerance`](Self::ParameterTolerance),
 /// [`Degenerate`](Self::Degenerate) and
 /// [`OptimizerFinished`](Self::OptimizerFinished)). The optimizers in this
@@ -20,14 +20,19 @@ use crate::observer::{IterationObserver, Unobserved};
 pub enum StopReason {
     /// The best fitness improved by less than `tolerance` over the last
     /// `patience` iterations (DE, SHADE, L-SHADE, CMA-ES, Adam; Rotosolve over
-    /// whole sweeps).
+    /// whole sweeps), or by less than the `fitness_tolerance` of a training
+    /// run's `StopCriteria` (`polypus-orchestration`).
     FitnessTolerance,
-    /// The population's spread fell below `tolerance` in every dimension (PSO).
+    /// The population's spread fell below `tolerance` in every dimension
+    /// (PSO), or every coordinate of a training run's best parameters stayed
+    /// within a range narrower than its `StopCriteria`'s
+    /// `parameter_tolerance`.
     ParameterTolerance,
     /// The iteration budget (`generations`, `max_iters`, `sweeps`) ran out.
     IterationBudget,
-    /// The evaluation budget ran out: L-SHADE's schedule, or `External`'s
-    /// `max_evaluations` (spent, or too small for the next batch).
+    /// The evaluation budget ran out: L-SHADE's schedule, `External`'s
+    /// `max_evaluations` (spent, or too small for the next batch), or the
+    /// `max_evaluations` of a training run's `StopCriteria`.
     EvaluationBudget,
     /// An [`IterationObserver`] stopped the run; this wins over any stopping
     /// test that fired on the same iteration.

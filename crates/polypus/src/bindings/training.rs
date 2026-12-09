@@ -363,6 +363,8 @@ pub fn train<'py>(
         observer: training_observer(callback, &errors, &effective_id),
         errors: errors.clone(),
         trace: tracer.clone(),
+        stop: None,
+        minimize: false,
     };
     // Release the GIL for the whole optimization: parameter binding and native
     // simulation are GIL-free, so holding it would stall every other Python

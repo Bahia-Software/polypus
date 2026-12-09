@@ -494,6 +494,8 @@ pub fn qml_train<'py>(
         observer: training_observer(callback, &errors, &effective_id),
         errors: errors.clone(),
         trace: None,
+        stop: None,
+        minimize: false,
     };
     // Release the GIL for the optimization (see `train` and docs/ENGINEERING.md
     // §3): the Qiskit binding + Aer calls re-acquire it, and the run token's
