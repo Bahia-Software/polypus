@@ -22,7 +22,7 @@ Every argument after the circuit is keyword-only, and only `shots` is required: 
 | `merged_counts` | `dict[str, int]` summing all of them: the circuit's counts over every shot. |
 | `seed` | The effective seed. `None` only for `"qmio"`, which is real hardware. |
 | `id`, `backend`, `infrastructure` | The run manifest, for logging and replay. `backend` is the device: on QMIO it is `"qmio"`, whatever `backend` string chose the program format. |
-| `program_format` | On QMIO, the format the circuit was sent in: `"openqasm"`, `"qir"` or `"qir_bitcode"`. `None` elsewhere. |
+| `program_format` | On QMIO, the format the circuit was sent in: `"openqasm"`, `"qir"` or `"qir_bitcode"`; pass it as `backend` to send the same format again. `None` elsewhere. |
 
 Pass `seed=...` for reproducible shot noise on every simulated backend (native, Aer and CUNQA's simulated QPUs). Aer and CUNQA take a seed below `2**63`; a larger one is a `polypus.ConfigurationError`. `"qmio"` rejects an explicit seed, and also a `noise_model` or a `sim_method` other than `"automatic"`: both apply only to Aer.
 

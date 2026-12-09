@@ -204,8 +204,8 @@ impl Target {
         }
     }
 
-    /// The `backend` string the equivalent string call passes (and the
-    /// result's manifest echoes).
+    /// The `backend` string the equivalent string call passes; the result
+    /// reports [`manifest`](Self::manifest), which on QMIO differs.
     pub(crate) fn backend_label(&self) -> String {
         match self {
             Self::Native { .. } => NATIVE_BACKEND.to_owned(),
@@ -576,8 +576,10 @@ fn with_options(target: Target, options: Option<HashMap<String, OptionValue>>) -
 
 /// The target an entry point runs on, chosen by `target=` or by the strings.
 pub(crate) struct Selection {
-    /// The infrastructure and backend strings of the manifest: the caller's on
-    /// the string path, those of the equivalent string call with `target=`.
+    /// The infrastructure and backend strings: the caller's on the string
+    /// path (`backend="auto"` until [`choose_auto`](Self::choose_auto)), those
+    /// of the equivalent string call with `target=`. The run reports
+    /// [`Target::manifest`] of them.
     pub(crate) infrastructure: String,
     pub(crate) backend: String,
     typed: Option<Target>,

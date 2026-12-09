@@ -146,3 +146,18 @@ def test_a_qc_without_parameters_is_a_type_error_before_any_backend(monkeypatch)
     ):
         _train(7, infrastructure="cunqa")
     assert fake.calls == []
+
+
+def test_an_error_reading_the_parameters_propagates_as_itself(monkeypatch):
+    """Only a missing `parameters` makes `qc` the wrong type; an error the
+    attribute raises is the caller's to see."""
+
+    class Broken:
+        @property
+        def parameters(self):
+            raise RuntimeError("broken parameters")
+
+    fake = FakeCunqa().install(monkeypatch)
+    with pytest.raises(RuntimeError, match="^broken parameters$"):
+        _train(Broken(), infrastructure="cunqa")
+    assert fake.calls == []

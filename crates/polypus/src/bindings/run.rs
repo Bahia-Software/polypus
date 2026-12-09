@@ -11,7 +11,7 @@ use super::extract::{extract_bound_circuit, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::options::OptionsArg;
 use super::prepare::{self, CircuitKind, Entry, TargetArgs};
-use super::results::{counts_to_pydict, counts_to_pylist, RunResult};
+use super::results::{counts_to_pydict, counts_to_pylist, program_format_field, RunResult};
 use super::seeds::{seed_or_entropy, unique_id};
 use super::{call_trace, python_log, python_version};
 use crate::exceptions::configuration_error;
@@ -73,7 +73,10 @@ use crate::orchestration::RunCircuitFlow;
 /// Returns a [`RunResult`] carrying the counts — `counts`, always a
 /// `list[dict]` with one dict per QPU replica, and `merged_counts`, their total as
 /// one `dict` — plus a manifest (`id`, effective `seed`, `backend`,
-/// `infrastructure`) for logging and replay.
+/// `program_format`, `infrastructure`) for logging and replay. `backend` is the
+/// device: the one `"auto"` chose, or `"qmio"` on QMIO, where
+/// `program_format` is the format sent (`None` elsewhere); a QMIO run is
+/// replayed with `backend=program_format`.
 ///
 /// `fusion` applies only to `backend="polypus"`, the one backend that fuses
 /// gates. Omit it (the default) and each backend does its own thing — the
@@ -211,7 +214,7 @@ pub fn run_quantum_circuit<'py>(
     )?;
     // From here `backend` is the device the run reports (C-7): `"qmio"` on
     // QMIO, whose program format goes in `program_format`.
-    let backend = manifest.backend;
+    let (backend, program_format) = (manifest.backend, manifest.program_format);
     let config = prepare::execution_config(
         id.clone(),
         shots,
@@ -224,8 +227,9 @@ pub fn run_quantum_circuit<'py>(
     // (the circuit itself stays in the `debug!` above): enough to see what ran
     // where, and with which seed to replay it.
     log::info!(
-        "run {id} starting: infrastructure={infrastructure}, backend={backend}, \
-         n_qpus={n_qpus}, shots={shots}, seed={effective_seed:?}"
+        "run {id} starting: infrastructure={infrastructure}, backend={backend}{}, \
+         n_qpus={n_qpus}, shots={shots}, seed={effective_seed:?}",
+        program_format_field(program_format),
     );
     // The call trace (contract C-12), if `trace` names a path or
     // `POLYPUS_CALL_TRACE` a directory (where the file is named after `id`,
@@ -310,7 +314,7 @@ pub fn run_quantum_circuit<'py>(
                 id,
                 seed: effective_seed,
                 backend,
-                program_format: manifest.program_format.map(str::to_owned),
+                program_format: program_format.map(str::to_owned),
                 infrastructure,
             },
         )
@@ -523,6 +527,10 @@ mod tests {
                     .collect())
             }
         }
+        // The built-in names first, so a later `register_builtin_backends`
+        // (every `create_backend` calls it) finds `"qmio"` taken and keeps
+        // the stand-in.
+        crate::infrastructure::register_builtin_backends();
         register_backend("qmio", |_ctx: &BackendBuildContext| {
             Ok(Arc::new(AllZeros) as Arc<dyn QuantumBackend>)
         });

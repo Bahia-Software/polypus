@@ -36,8 +36,7 @@ use polypus_qml::{
 };
 
 use super::backend_config::{
-    build_backend_config, checked_allocation, checked_seed, checked_shots_and_qpus,
-    config_from_strings, validate_id,
+    build_backend_config, checked_allocation, checked_seed, checked_shots_and_qpus, validate_id,
 };
 use super::callback::validate_callback;
 use super::circuit::Circuit;
@@ -47,7 +46,9 @@ use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
-use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
+use super::results::{
+    counts_to_pylist, finish_optimization, log_training_start, program_format_field, RunResult,
+};
 use super::seeds::{
     check_seed_for_backend, method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id,
 };
@@ -1397,7 +1398,7 @@ impl Model {
 
         // Native circuits never ask for fusion here: `None` keeps the backend's
         // default.
-        let backend_config = config_from_strings(
+        let target = target_from_strings(
             infrastructure,
             backend,
             sim_method,
@@ -1408,6 +1409,10 @@ impl Model {
             None,
             options.map(OptionsArg::into_inner),
         )?;
+        // What the start record reports: `"qmio"` and the program format on
+        // QMIO, as in `run_quantum_circuit`.
+        let manifest = target.manifest(backend);
+        let backend_config = build_backend_config(target)?;
         check_seed_for_backend(Some(effective_seed), &backend_config)?;
         let effective_id = unique_id(id)?;
         let config = Arc::new(ExecutionConfig {
@@ -1426,7 +1431,8 @@ impl Model {
         log_training_start(
             &effective_id,
             infrastructure,
-            backend,
+            &manifest.backend,
+            manifest.program_format,
             n_qpus,
             shots,
             effective_seed,
@@ -1867,8 +1873,9 @@ impl TrainedModel {
         let (id, seed) = (config.id.clone(), config.seed);
         log::info!(
             "qml inference {id} starting: rows={}, infrastructure={infrastructure}, \
-             backend={backend}, n_qpus={n_qpus}, shots={shots}, exact={exact}, seed={seed:?}",
+             backend={backend}{}, n_qpus={n_qpus}, shots={shots}, exact={exact}, seed={seed:?}",
             circuits.len(),
+            program_format_field(manifest.program_format),
         );
         let results = if exact {
             let native = NativeStatevectorBackend::new(seed.unwrap_or_default());

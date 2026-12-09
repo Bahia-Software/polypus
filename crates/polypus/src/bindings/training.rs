@@ -301,6 +301,7 @@ pub fn train<'py>(
         &effective_id,
         &infrastructure,
         &backend,
+        manifest.program_format,
         n_qpus,
         shots,
         effective_seed,

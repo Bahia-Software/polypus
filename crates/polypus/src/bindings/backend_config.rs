@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 
 use super::extract::UnsignedArg;
-use super::targets::{target_from_strings, ProgramFormat, Target};
+use super::targets::{ProgramFormat, Target};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{validate_walltime, BackendConfig, OptionValue, DEFAULT_WALLTIME};
 
@@ -47,8 +47,10 @@ pub(super) fn build_backend_config(target: Target) -> PyResult<BackendConfig> {
 }
 
 /// The [`BackendConfig`] the `infrastructure`/`backend` strings select:
-/// [`target_from_strings`], then [`build_backend_config`]. For callers that
-/// take only the strings (the native QML model).
+/// [`target_from_strings`](super::targets::target_from_strings), then
+/// [`build_backend_config`]. The entry points keep the [`Target`] to report
+/// its manifest, so only the tests take this shortcut.
+#[cfg(test)]
 pub(super) fn config_from_strings(
     infrastructure: &str,
     backend: &str,
@@ -60,7 +62,7 @@ pub(super) fn config_from_strings(
     fusion: Option<bool>,
     options: Option<HashMap<String, OptionValue>>,
 ) -> PyResult<BackendConfig> {
-    let target = target_from_strings(
+    let target = super::targets::target_from_strings(
         infrastructure,
         backend,
         sim_method,
@@ -180,7 +182,8 @@ pub(super) fn validate_shots_and_qpus(shots: u32, n_qpus: u32) -> PyResult<()> {
 /// Validate the CUNQA allocation parameters at the Python-facing boundary. Only
 /// the `"cunqa"` infrastructure consumes `nodes`/`cores_per_qpu`/`walltime` (they
 /// flow to SLURM's `qraise` as the C-1 kwargs `n_nodes`/`cores_per_qpu`/`t` via
-/// `CunqaBackend`); the `local` and `qmio` arms of [`target_from_strings`]
+/// `CunqaBackend`); the `local` and `qmio` arms of
+/// [`target_from_strings`](super::targets::target_from_strings)
 /// ignore them, so validating unconditionally would reject harmless non-cunqa
 /// calls. A zero for either count has no sane meaning once it reaches SLURM, and
 /// a `walltime` that is not `HH:MM:SS` would only fail inside `qraise`, so

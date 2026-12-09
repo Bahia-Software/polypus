@@ -2982,10 +2982,9 @@ the counts, at the entry point:
   arguments are read, before any check of the call; an object with
   `__index__` (a NumPy integer) is the integer it returns, which an
   out-of-range message shows. `None` is a valid `seed` everywhere, and a
-  valid `nodes` or `cores_per_qpu` of `run_quantum_circuit` and `qml.predict`
-  (not given: 1 and 2); in `train` and `qml.train`, without `target=`, a
-  `nodes` or `cores_per_qpu` of `None` is still the missing argument's
-  `TypeError`;
+  valid `nodes` or `cores_per_qpu` of the four entry points (not given: 1
+  and 2), as is `dimensions` in `train` and `qml.train` (not given: counted
+  from the circuit or the ansatz, C-8);
 - each range is checked at its place in the order of the checks, one
   argument after the other: `shots`'s range then its `>= 1`, then `n_qpus`'s
   range then its `>= 1`; `nodes`'s range then, on `cunqa`, its `>= 1`, then
@@ -2996,20 +2995,21 @@ the counts, at the entry point:
   (below `2**63`, C-7 **Seed range**) is checked later, once the backend's
   configuration is built;
 - on the Qiskit entry points each range takes the place of the same check:
-  - `run_quantum_circuit`: `target=`'s conflicts and the required
-    `infrastructure`, then `shots`, `n_qpus`, `nodes`, `cores_per_qpu` and
-    `walltime` as above, then the circuit (and the rule that keeps a Qiskit
-    one off the native backend and QMIO), then `seed`'s range, then a `seed`
-    on `qmio` refused;
-  - `train`: `target=`'s conflicts and the required `infrastructure`,
-    `nodes` and `cores_per_qpu`, then `id` given, then `shots` to
-    `walltime` as above, then `id`'s charset (C-9), then `seed`'s range
-    before the optimizer seed is resolved, then `dimensions`'s range right
-    before it is compared with the native circuit's parameters, then the
-    optimizer (C-5), `final_shots` and `callback`;
+  - `run_quantum_circuit`: `target=`'s conflicts, then `shots`, `n_qpus`,
+    `nodes`, `cores_per_qpu` and `walltime` as above, then the circuit
+    (`backend="auto"` chosen by it, then the rule that keeps a Qiskit one
+    off the native backend and QMIO), then `seed`'s range, then a `seed` on
+    `qmio` refused;
+  - `train`: `target=`'s conflicts, then `shots` to `walltime` as above,
+    then `id`'s charset (C-9), then `seed`'s range before the optimizer seed
+    is resolved, then a given `dimensions`'s range right before it is
+    compared with the circuit's free parameters (a `polypus.Circuit`'s or a
+    Qiskit circuit's), then the optimizer (C-5), `final_shots` and
+    `callback`, then `backend="auto"` and the rule on the native backend
+    and QMIO;
   - `qml.train`: the same selection and `shots` to `id`'s charset, then the
     native QML pieces refused, then `seed`'s range before the optimizer seed
-    is resolved, then the rule on the native backend and QMIO, then
+    is resolved, then the rule on the native backend and QMIO, then a given
     `dimensions`'s range right before it is compared with the ansatz's
     parameters, then the optimizer, `final_shots` and `callback`;
   - `qml.predict`: the selection, `shots` to `walltime`, the native QML
