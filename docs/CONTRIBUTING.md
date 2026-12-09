@@ -291,8 +291,8 @@ against each. A mutant the tests fail on is *caught*; one they pass on is
 *missed*, a behaviour no test checks. One job runs each crate, except the three
 slowest, which are split into round-robin shards sized to keep each job well
 under the step's 180-minute limit: `polypus-circuit` in two, `polypus-sim` in
-three and `polypus-physics` in six (`--shard K/N --sharding round-robin`, every
-N-th mutant). Each job writes its caught, missed, timed-out and unviable
+three and `polypus-physics` in eight (`--shard K/N --sharding round-robin`,
+every N-th mutant). Each job writes its caught, missed, timed-out and unviable
 mutants and the score, caught / (caught + missed), in its summary, and keeps
 `missed.txt` and `outcomes.json` as the `mutants-<crate>-<K>of<N>` artifact for
 30 days. The scheduled run then comments one row per crate, its shards added

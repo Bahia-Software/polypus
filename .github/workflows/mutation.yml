@@ -49,9 +49,12 @@ jobs:
   # ~65 s), physics ~70 min, optimizers ~55 min, backend ~8 min, observable
   # ~3 min. The crates have grown since. Physics no longer fit in one job: the
   # run of 6 December 2026 had 2462 physics mutants and tested 1123 of them in
-  # 180 minutes (#606), hence six shards. The step stops cargo-mutants at 180
-  # minutes, leaving the job 15 more to summarise and upload what it got. Keep
-  # `CRATES` in `report` in step with this matrix.
+  # 180 minutes (#606). Runner speed varies: in a six-shard trial the same
+  # unmutated tests took 12 s on some runners and 24 s on others, and the
+  # shards took 47 to 91 minutes. Physics is sized for the slow runners, hence
+  # eight shards. The step stops cargo-mutants at 180 minutes, leaving the job
+  # 15 more to summarise and upload what it got. Keep `CRATES` in `report` in
+  # step with this matrix.
   mutants:
     name: cargo-mutants (${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-latest
@@ -65,12 +68,14 @@ jobs:
           - { crate: polypus-sim, shard: 0, shards: 3 }
           - { crate: polypus-sim, shard: 1, shards: 3 }
           - { crate: polypus-sim, shard: 2, shards: 3 }
-          - { crate: polypus-physics, shard: 0, shards: 6 }
-          - { crate: polypus-physics, shard: 1, shards: 6 }
-          - { crate: polypus-physics, shard: 2, shards: 6 }
-          - { crate: polypus-physics, shard: 3, shards: 6 }
-          - { crate: polypus-physics, shard: 4, shards: 6 }
-          - { crate: polypus-physics, shard: 5, shards: 6 }
+          - { crate: polypus-physics, shard: 0, shards: 8 }
+          - { crate: polypus-physics, shard: 1, shards: 8 }
+          - { crate: polypus-physics, shard: 2, shards: 8 }
+          - { crate: polypus-physics, shard: 3, shards: 8 }
+          - { crate: polypus-physics, shard: 4, shards: 8 }
+          - { crate: polypus-physics, shard: 5, shards: 8 }
+          - { crate: polypus-physics, shard: 6, shards: 8 }
+          - { crate: polypus-physics, shard: 7, shards: 8 }
           - { crate: polypus-optimizers, shard: 0, shards: 1 }
           - { crate: polypus-observable, shard: 0, shards: 1 }
           - { crate: polypus-backend, shard: 0, shards: 1 }
@@ -171,7 +176,7 @@ jobs:
       TITLE: "mutation: weekly score"
       # Every crate of the matrix, with its number of shards.
       CRATES: >-
-        polypus-circuit:2 polypus-sim:3 polypus-physics:6 polypus-optimizers
+        polypus-circuit:2 polypus-sim:3 polypus-physics:8 polypus-optimizers
         polypus-observable polypus-backend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
