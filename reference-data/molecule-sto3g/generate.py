@@ -5,12 +5,11 @@ multiplicity and writes ``fci_energies.csv`` next to this script: the FCI
 energy of the ``(n_up, n_down)`` sector the charge and multiplicity fix
 (``n_up - n_down = multiplicity - 1``), in hartree.
 
-Each energy is computed three ways that must agree within 1e-10: PySCF's
-Davidson solver over ROHF orbitals, a dense diagonalization of the whole
-sector over the same orbitals (Davidson can converge to an excited root), and
-Davidson over Löwdin orbitals (``lo.orth_ao(mol, "lowdin")``), the basis
-``Molecule`` uses. The FCI energy of a sector does not depend on the
-orthonormal basis.
+Each energy is computed four ways that must agree within 1e-10: PySCF's
+Davidson solver and a dense diagonalization of the whole sector (Davidson can
+converge to an excited root), each over ROHF orbitals and over Löwdin orbitals
+(``lo.orth_ao(mol, "lowdin")``), the basis ``Molecule`` uses. The FCI energy
+of a sector does not depend on the orthonormal basis.
 
 Coordinates are converted to bohr with polypus-physics's Bohr radius
 (CODATA 2018), so both sides place the nuclei identically.
@@ -23,6 +22,7 @@ Usage (pinned versions in ``requirements.txt``):
 """
 
 import csv
+import math
 import pathlib
 
 import numpy as np
@@ -34,6 +34,14 @@ CONV_TOL = 1e-12
 AGREEMENT = 1e-10
 
 HERE = pathlib.Path(__file__).resolve().parent
+
+
+def h_atom(_r):
+    return [("H", (0.0, 0.0, 0.0))]
+
+
+def he_atom(_r):
+    return [("He", (0.0, 0.0, 0.0))]
 
 
 def h2(r):
@@ -49,13 +57,24 @@ def h3_linear(r):
     return [("H", (0.0, 0.0, -r)), ("H", (0.0, 0.0, 0.0)), ("H", (0.0, 0.0, r))]
 
 
+def h3_triangle(r):
+    """Equilateral H3 with sides of length r, in the xy plane."""
+    return [
+        ("H", (0.0, 0.0, 0.0)),
+        ("H", (r, 0.0, 0.0)),
+        ("H", (r / 2, r * math.sqrt(3) / 2, 0.0)),
+    ]
+
+
 # (system, builder, geometry in angstrom as written in the CSV, charge,
-# multiplicity).
+# multiplicity). A single atom has no geometry; its row says 0.
 SYSTEMS = (
-    [("h2", h2, r, 1, 2) for r in ["0.5", "0.75", "1.0", "1.5", "2.0", "3.0"]]
+    [("h", h_atom, "0", 0, 2), ("he", he_atom, "0", 0, 1)]
+    + [("h2", h2, r, 1, 2) for r in ["0.5", "0.75", "1.0", "1.5", "2.0", "3.0"]]
     + [("h2", h2, r, 0, 3) for r in ["0.7414", "1.5", "3.0"]]
     + [("heh", heh, r, 1, 1) for r in ["0.772", "1.5"]]
     + [("h3_linear", h3_linear, r, 1, 1) for r in ["0.8", "1.2"]]
+    + [("h3_triangle", h3_triangle, r, 1, 1) for r in ["0.87", "1.2"]]
 )
 
 

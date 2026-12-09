@@ -115,7 +115,8 @@ pub enum PhysicsError {
         message: String,
     },
     /// A molecule's geometry is unusable: no atoms, a coordinate that is not
-    /// finite, or two nuclei at the same position.
+    /// finite, two nuclei at the same position, or two so close that their
+    /// repulsion is not finite.
     InvalidMolecule {
         /// Human-readable description of the problem.
         message: String,

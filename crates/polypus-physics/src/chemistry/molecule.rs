@@ -23,21 +23,23 @@
 //!
 //! # Orbitals
 //!
-//! Löwdin orbital `p` is the orthonormal orbital closest, in the least-squares
-//! sense, to the 1s orbital of atom `p`, so the orbitals follow the order of
-//! the atoms. They are not symmetry adapted: a point-group operation permutes
-//! them instead of giving each a sign, and is not a Pauli string of `Z`. The
-//! Z-type tapering of [`Molecule::tapered`] therefore finds the two spin
-//! parities only, and removes 2 qubits (H₂ keeps 2 of its 4, where `σ`/`σ*`
-//! orbitals would leave 1). Energies are unaffected. [`super::H2Molecule`]
-//! builds H₂ over `σ, σ*` instead.
+//! The Löwdin orbitals are, as a set, the orthonormal orbitals closest in the
+//! least-squares sense to the atomic 1s orbitals; orbital `p` belongs to atom
+//! `p`, in the order given. They are not symmetry adapted: a point-group
+//! operation permutes them instead of giving each a sign, and is not a Pauli
+//! string of `Z`. [`Molecule::tapered`] therefore removes the two spin
+//! parities only, 2 qubits (H₂ keeps 2 of its 4, where `σ`/`σ*` orbitals
+//! would leave 1). Energies are unaffected. [`super::H2Molecule`] builds H₂
+//! over `σ, σ*` instead.
 
 use super::sto3g::{
     electron_repulsion, kinetic, nuclear_attraction, overlap, ContractedGaussian, Nucleus,
 };
 use crate::constants::BOHR_RADIUS_ANGSTROM;
 use crate::error::PhysicsError;
-use crate::hamiltonians::{FermionHamiltonian, PauliSum, QubitMapping, Tapering};
+use crate::hamiltonians::{
+    FermionHamiltonian, PauliAxis, PauliString, PauliSum, QubitMapping, Tapering,
+};
 use crate::interactions::photon::mass_attenuation_coefficients::z_for_symbol;
 
 /// The most atoms [`Molecule::new`] accepts: one orbital each, so the `2K`
@@ -47,9 +49,11 @@ use crate::interactions::photon::mass_attenuation_coefficients::z_for_symbol;
 pub const MAX_MOLECULE_ATOMS: usize = 32;
 
 /// Below this smallest eigenvalue of the overlap matrix the atomic orbitals
-/// are too close to linearly dependent for `S^{-1/2}` (for H₂, `1 − S`:
-/// `R ≲ 1e-4` Å).
-const MIN_OVERLAP_EIGENVALUE: f64 = 1e-10;
+/// are too close to linearly dependent for `S^{-1/2}`. For H₂ it is `1 − S`,
+/// which crosses `1e-5` near `R = 3e-3` Å; at `1e-3` Å (`1 − S ≈ 1e-6`)
+/// rounding in the transformed integrals already breaks their permutation
+/// symmetry.
+const MIN_OVERLAP_EIGENVALUE: f64 = 1e-5;
 
 /// Sweeps of the Jacobi eigenvalue method before giving up; it converges
 /// quadratically, in well under 20 sweeps for the matrices here.
@@ -78,7 +82,11 @@ impl Atom {
 /// A molecule of H and He atoms in STO-3G, with a charge and a spin
 /// multiplicity (see the [module docs](self)).
 ///
-/// Everything is computed on construction.
+/// The integrals and the [`FermionHamiltonian`] are computed on
+/// construction; [`ground_energy`](Self::ground_energy) diagonalizes the
+/// sector on each call, up to
+/// [`MAX_SECTOR_DIMENSION`](crate::hamiltonians::MAX_SECTOR_DIMENSION)
+/// determinants.
 ///
 /// ```
 /// use polypus_physics::chemistry::{Atom, Molecule};
@@ -116,7 +124,7 @@ impl Molecule {
     ///   and He (they enter through FCIDUMP, [`super::Fcidump`]), more than
     ///   [`MAX_MOLECULE_ATOMS`] atoms, or atoms so close that their orbitals
     ///   are nearly linearly dependent (smallest overlap eigenvalue below
-    ///   `1e-10`).
+    ///   `1e-5`).
     /// - [`PhysicsError::InvalidSector`] if the charge leaves a negative
     ///   number of electrons, the multiplicity is 0, has the wrong parity for
     ///   the electron count or exceeds `N + 1`, or more electrons of one spin
@@ -128,6 +136,11 @@ impl Molecule {
     /// As [`new`](Self::new), over the orthonormal orbitals
     /// `orbitals(S, K)` returns from the overlap matrix `S` (row-major,
     /// `C[μ·K + p]` as the `orbitals` field) instead of Löwdin's.
+    ///
+    /// # Errors
+    /// As [`new`](Self::new), the errors of `orbitals`, and
+    /// [`PhysicsError::InvalidIntegrals`] if it returns other than `K²`
+    /// coefficients.
     pub(crate) fn with_orbitals(
         atoms: Vec<Atom>,
         charge: i32,
@@ -162,6 +175,15 @@ impl Molecule {
             }
         }
         let orbitals = orbitals(&s, k)?;
+        if orbitals.len() != k * k {
+            return Err(PhysicsError::InvalidIntegrals {
+                message: format!(
+                    "{} orbital coefficients for {k} orbitals, expected {}",
+                    orbitals.len(),
+                    k * k
+                ),
+            });
+        }
         let nuclear_repulsion = nuclear_repulsion(&nuclei)?;
         let (one_body, two_body) =
             transform(k, &h, &electron_repulsion_integrals(&basis), &orbitals);
@@ -225,17 +247,38 @@ impl Molecule {
             .without_residues()
     }
 
-    /// The qubit Hamiltonian in `mapping`, tapered by its Z-type symmetries
-    /// with the values of this molecule's sector ([`Tapering::for_sector`]).
-    /// With Löwdin orbitals those are the two spin parities, so `2K − 2`
-    /// qubits remain (see the [module docs](self)). The tapered space holds
-    /// every sector with the same parities; the molecule's own determinants
-    /// are [`Tapering::sector_basis`].
+    /// [`qubit_hamiltonian`](Self::qubit_hamiltonian) in `mapping`, tapered by
+    /// the two spin parities `(−1)^{N↑}` and `(−1)^{N↓}` with this molecule's
+    /// values, so `2K − 2` qubits remain (see the [module docs](self)). The
+    /// tapered space holds every sector with the same parities; the
+    /// molecule's own determinants are [`Tapering::sector_basis`].
+    ///
+    /// No other Z-type symmetry is tapered: with Löwdin orbitals the point
+    /// group gives none, and those that appear where hopping terms round away
+    /// (H₂ beyond about 10 Å) would take their values from a reference
+    /// determinant that is not the ground state.
     ///
     /// # Errors
-    /// As [`Tapering::for_sector`].
+    /// As [`qubit_hamiltonian`](Self::qubit_hamiltonian),
+    /// [`Tapering::with_values`] and [`Tapering::apply`].
     pub fn tapered(&self, mapping: QubitMapping) -> Result<(Tapering, PauliSum), PhysicsError> {
-        Tapering::for_sector(&self.fermion, mapping, self.n_up, self.n_down)
+        let k = self.fermion.num_spatial_orbitals();
+        // Spin-up modes are 0..K and spin-down K..2K. In the parity mapping
+        // qubit j holds the parity of modes 0..=j.
+        let (up, down): (Vec<usize>, Vec<usize>) = match mapping {
+            QubitMapping::JordanWigner => ((0..k).collect(), (k..2 * k).collect()),
+            QubitMapping::Parity => (vec![k - 1], vec![k - 1, 2 * k - 1]),
+        };
+        let z =
+            |qubits: Vec<usize>| PauliString::new(qubits.into_iter().map(|q| (q, PauliAxis::Z)));
+        let sign = |n: usize| if n % 2 == 0 { 1 } else { -1 };
+        let tapering = Tapering::with_values(
+            2 * k,
+            &[z(up)?, z(down)?],
+            &[sign(self.n_up), sign(self.n_down)],
+        )?;
+        let tapered = tapering.apply(&self.qubit_hamiltonian(mapping)?)?;
+        Ok((tapering, tapered))
     }
 
     /// The exact (FCI) energy of the molecule: the lowest eigenvalue of its
@@ -389,7 +432,9 @@ fn electron_repulsion_integrals(basis: &[ContractedGaussian]) -> Vec<f64> {
 /// are the Löwdin orbitals.
 fn lowdin(s: &[f64], k: usize) -> Result<Vec<f64>, PhysicsError> {
     let (values, vectors) = symmetric_eigen(s, k)?;
-    let smallest = values.iter().copied().fold(f64::INFINITY, f64::min);
+    // `f64::min` would skip a NaN; this keeps it.
+    let min_or_nan = |a: f64, b: f64| if b.is_nan() || b < a { b } else { a };
+    let smallest = values.iter().copied().fold(f64::INFINITY, min_or_nan);
     if smallest.is_nan() || smallest < MIN_OVERLAP_EIGENVALUE {
         return Err(PhysicsError::UnsupportedOperation {
             message: format!(
@@ -419,15 +464,16 @@ fn symmetric_eigen(a: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), PhysicsE
         v[i * k + i] = 1.0;
     }
     let norm = a.iter().map(|x| x * x).sum::<f64>().sqrt();
-    for _ in 0..MAX_JACOBI_SWEEPS {
+    let converged = |a: &[f64]| {
         let off: f64 = (0..k)
             .flat_map(|p| (p + 1..k).map(move |q| (p, q)))
             .map(|(p, q)| a[p * k + q].powi(2))
-            .sum::<f64>()
-            .sqrt();
-        if off <= f64::EPSILON * norm {
-            let values = (0..k).map(|i| a[i * k + i]).collect();
-            return Ok((values, v));
+            .sum();
+        off.sqrt() <= f64::EPSILON * norm
+    };
+    for _ in 0..MAX_JACOBI_SWEEPS {
+        if converged(&a) {
+            break;
         }
         for p in 0..k {
             for q in p + 1..k {
@@ -450,6 +496,9 @@ fn symmetric_eigen(a: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), PhysicsE
                     a[p * k + r] = c * apr - s * aqr;
                     a[q * k + r] = s * apr + c * aqr;
                 }
+                // Zero by construction; set so rounding does not keep it.
+                a[p * k + q] = 0.0;
+                a[q * k + p] = 0.0;
                 for r in 0..k {
                     let (vrp, vrq) = (v[r * k + p], v[r * k + q]);
                     v[r * k + p] = c * vrp - s * vrq;
@@ -458,11 +507,15 @@ fn symmetric_eigen(a: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), PhysicsE
             }
         }
     }
-    Err(PhysicsError::SimulationError {
-        message: format!(
-            "the Jacobi eigenvalue method did not converge in {MAX_JACOBI_SWEEPS} sweeps"
-        ),
-    })
+    if !converged(&a) {
+        return Err(PhysicsError::SimulationError {
+            message: format!(
+                "the Jacobi eigenvalue method did not converge in {MAX_JACOBI_SWEEPS} sweeps"
+            ),
+        });
+    }
+    let values = (0..k).map(|i| a[i * k + i]).collect();
+    Ok((values, v))
 }
 
 /// Integrals over the orbitals `Σ_μ c[μ·K + p] φ_μ`: `Cᵀ h C`, and
@@ -517,6 +570,34 @@ mod tests {
         ]
     }
 
+    /// Clusters whose overlap matrices have degenerate eigenvalues, with a
+    /// charge and multiplicity each: equilateral H₃⁺ (a pair), tetrahedral
+    /// H₄ (a triple) and hexagonal H₆ (two pairs).
+    fn symmetric_clusters() -> [(Vec<Atom>, i32, u32); 3] {
+        let ring = |n: u32, radius: f64| -> Vec<Atom> {
+            (0..n)
+                .map(|i| {
+                    let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                    Atom::new("H", [radius * angle.cos(), radius * angle.sin(), 0.0])
+                })
+                .collect()
+        };
+        let a = 0.9 / 8f64.sqrt();
+        let tetrahedron = [
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ]
+        .map(|x: [f64; 3]| Atom::new("H", x.map(|c| a * c)))
+        .to_vec();
+        [
+            (ring(3, 0.87 / 3f64.sqrt()), 1, 1),
+            (tetrahedron, 0, 1),
+            (ring(6, 1.0), 0, 1),
+        ]
+    }
+
     fn assert_close(a: f64, b: f64, tolerance: f64, what: &str) {
         assert!((a - b).abs() <= tolerance, "{what}: {a} vs {b}");
     }
@@ -568,7 +649,8 @@ mod tests {
 
     #[test]
     fn orbitals_are_orthonormal() {
-        for atoms in [h3_triangle(), heh()] {
+        let systems = [(h3_triangle(), 1, 1), (heh(), 1, 1)];
+        for (atoms, charge, multiplicity) in systems.into_iter().chain(symmetric_clusters()) {
             let k = atoms.len();
             let basis: Vec<ContractedGaussian> = atoms
                 .iter()
@@ -581,7 +663,7 @@ mod tests {
                     .unwrap()
                 })
                 .collect();
-            let m = Molecule::new(atoms, 1, 1).unwrap();
+            let m = Molecule::new(atoms, charge, multiplicity).unwrap();
             let c = |mu: usize, p: usize| m.orbitals[mu * k + p];
             for p in 0..k {
                 for q in 0..k {
@@ -594,6 +676,41 @@ mod tests {
                     let want = if p == q { 1.0 } else { 0.0 };
                     assert_close(value, want, 1e-12, &format!("<{p}|{q}>"));
                 }
+            }
+        }
+    }
+
+    /// The overlap matrix of a regular hexagon has two degenerate pairs of
+    /// eigenvalues; Jacobi still returns an orthonormal eigenbasis.
+    #[test]
+    fn jacobi_handles_degenerate_eigenvalues() {
+        let k = 6;
+        let ring = &symmetric_clusters()[2].0;
+        let basis: Vec<ContractedGaussian> = ring
+            .iter()
+            .map(|atom| {
+                ContractedGaussian::sto3g_hydrogen_1s(
+                    atom.position.map(|x| x / BOHR_RADIUS_ANGSTROM),
+                )
+                .unwrap()
+            })
+            .collect();
+        let s: Vec<f64> = (0..k * k)
+            .map(|i| overlap(&basis[i / k], &basis[i % k]))
+            .collect();
+        let (values, v) = symmetric_eigen(&s, k).unwrap();
+        for p in 0..k {
+            for q in 0..k {
+                let vtv: f64 = (0..k).map(|r| v[r * k + p] * v[r * k + q]).sum();
+                let want = if p == q { 1.0 } else { 0.0 };
+                assert_close(vtv, want, 1e-14, &format!("(VᵀV)[{p}][{q}]"));
+                let av: f64 = (0..k).map(|r| s[p * k + r] * v[r * k + q]).sum();
+                assert_close(
+                    av,
+                    v[p * k + q] * values[q],
+                    1e-14,
+                    &format!("(SV)[{p}][{q}]"),
+                );
             }
         }
     }
@@ -662,11 +779,27 @@ mod tests {
                 "same position",
             ),
             (
+                vec![h(0.0), h(1e-3)],
+                0,
+                1,
+                unsupported,
+                "linearly dependent",
+            ),
+            (
                 vec![h(0.0), h(1e-7)],
                 0,
                 1,
                 unsupported,
                 "linearly dependent",
+            ),
+            // He and H orbitals differ, so only the nuclei tell these apart:
+            // the squared distance underflows to 0.
+            (
+                vec![Atom::new("He", [0.0; 3]), h(1e-200)],
+                1,
+                1,
+                invalid_molecule,
+                "nuclear repulsion",
             ),
             (far_apart, 1, 1, unsupported, "32"),
             // Negative electron count: two protons, charge +3.
@@ -688,6 +821,20 @@ mod tests {
             assert!(check(&error), "{what}: {error:?}");
             assert!(error.to_string().contains(fact), "{what}: {error}");
         }
+    }
+
+    #[test]
+    fn orbitals_of_the_wrong_size_are_rejected() {
+        let atoms = vec![Atom::new("H", [0.0; 3]), Atom::new("H", [0.0, 0.0, 0.74])];
+        let error = Molecule::with_orbitals(atoms, 0, 1, |_, _| Ok(vec![1.0; 3])).unwrap_err();
+        assert!(
+            matches!(error, PhysicsError::InvalidIntegrals { .. }),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("3 orbital coefficients"),
+            "{error}"
+        );
     }
 
     const ROTATION_TO_SIGMA: [f64; 4] = [
@@ -791,6 +938,24 @@ mod tests {
         }
     }
 
+    /// At 0.01 Å, `1 − S ≈ 9e-5`, just above the overlap threshold, the two
+    /// constructions still give the same FCI energy. Their integrals over
+    /// `σ*` agree to about 1e-8 only: its coefficients, `1/√(2(1 − S)) ≈ 74`,
+    /// enter a two-electron integral four times and amplify rounding as much.
+    #[test]
+    fn h2_near_the_overlap_threshold_keeps_its_energy() {
+        let r = 0.01;
+        let energy = h2(r, 0, 1).unwrap().ground_energy().unwrap();
+        for encoding in [H2Encoding::JordanWigner, H2Encoding::ParityTapered] {
+            let want = H2Molecule::new(r, encoding)
+                .unwrap()
+                .to_pauli_sum()
+                .ground_energy()
+                .unwrap();
+            assert_close(energy, want, 1e-10, &format!("{encoding:?}"));
+        }
+    }
+
     /// The full-space minimum of an ion's Hamiltonian is another number of
     /// electrons: for H₂⁺ it is neutral H₂.
     #[test]
@@ -809,16 +974,27 @@ mod tests {
         assert_close(energy, -0.581_666_968_964_868_6, 1e-10, "H2+");
     }
 
-    /// Tapering takes the molecule's sector; with Löwdin orbitals only the
-    /// two spin parities are Z-type symmetries, so `2K − 2` qubits remain.
+    /// Tapering removes the two spin parities with the molecule's values, so
+    /// `2K − 2` qubits remain and hold the sector energy. At 12 Å the H₂
+    /// hopping terms round away and more Z-type symmetries appear; tapering
+    /// them with the values of a reference determinant would drop the ground
+    /// state.
     #[test]
     fn tapered_hamiltonian_holds_the_sector_energy() {
+        let (equilateral, charge, multiplicity) = symmetric_clusters()[0].clone();
         let systems = [
             (h2(1.0, 1, 2).unwrap(), "H2+"),
             (h2(1.5, 0, 3).unwrap(), "H2 triplet"),
             (h2(0.7414, 0, 1).unwrap(), "H2"),
+            (h2(12.0, 0, 1).unwrap(), "H2 at 12 Å"),
+            (h2(12.0, 1, 2).unwrap(), "H2+ at 12 Å"),
+            (h2(12.0, 0, 3).unwrap(), "H2 triplet at 12 Å"),
             (Molecule::new(heh(), 1, 1).unwrap(), "HeH+"),
             (Molecule::new(h3_triangle(), 1, 1).unwrap(), "H3+"),
+            (
+                Molecule::new(equilateral, charge, multiplicity).unwrap(),
+                "equilateral H3+",
+            ),
         ];
         for (m, name) in systems {
             let (n_up, n_down) = m.sector();
@@ -871,7 +1047,7 @@ mod tests {
                 3,
             ),
         ];
-        for (atoms, charge, multiplicity) in systems {
+        for (atoms, charge, multiplicity) in systems.into_iter().chain(symmetric_clusters()) {
             let what = format!("{atoms:?} charge {charge} multiplicity {multiplicity}");
             let energy = |atoms: Vec<Atom>| {
                 Molecule::new(atoms, charge, multiplicity)

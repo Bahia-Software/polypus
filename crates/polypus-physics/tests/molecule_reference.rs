@@ -1,8 +1,8 @@
 //! Acceptance tests of issue #640 against the PySCF reference data in
 //! `reference-data/molecule-sto3g/` (see its README): the sector energy of
-//! `Molecule` for H₂⁺ over a range of bond lengths, the H₂ triplet, HeH⁺ and
-//! linear H₃⁺ equals PySCF's FCI, and for H₂⁺ it is not the minimum of the
-//! whole Fock space.
+//! `Molecule` for H₂⁺ over a range of bond lengths, the H₂ triplet, HeH⁺,
+//! linear and equilateral H₃⁺ and the H and He atoms equals PySCF's FCI, and
+//! for H₂⁺ it is not the minimum of the whole Fock space.
 //!
 //! The file is read at runtime, never embedded: jobs that check the crate
 //! without `reference-data/` must still compile it.
@@ -46,12 +46,19 @@ fn rows() -> Vec<Row> {
 /// The geometries of `generate.py`, in ångström.
 fn atoms(system: &str, r: f64) -> Vec<Atom> {
     match system {
+        "h" => vec![Atom::new("H", [0.0; 3])],
+        "he" => vec![Atom::new("He", [0.0; 3])],
         "h2" => vec![Atom::new("H", [0.0; 3]), Atom::new("H", [0.0, 0.0, r])],
         "heh" => vec![Atom::new("He", [0.0; 3]), Atom::new("H", [0.0, 0.0, r])],
         "h3_linear" => vec![
             Atom::new("H", [0.0, 0.0, -r]),
             Atom::new("H", [0.0; 3]),
             Atom::new("H", [0.0, 0.0, r]),
+        ],
+        "h3_triangle" => vec![
+            Atom::new("H", [0.0; 3]),
+            Atom::new("H", [r, 0.0, 0.0]),
+            Atom::new("H", [r / 2.0, r * 3f64.sqrt() / 2.0, 0.0]),
         ],
         other => panic!("unknown system {other} in the reference CSV"),
     }
@@ -62,9 +69,9 @@ fn molecule(row: &Row) -> Molecule {
     Molecule::new(atoms(&row.system, r), row.charge, row.multiplicity).expect("a valid molecule")
 }
 
-/// H₂⁺, the H₂ triplet, HeH⁺ and linear H₃⁺: the sector derived from charge
-/// and multiplicity is PySCF's, and its energy is PySCF's FCI (the issue
-/// asks for 1e-6; the two agree to rounding).
+/// H₂⁺, the H₂ triplet, HeH⁺, linear and equilateral H₃⁺ and the two atoms:
+/// the sector derived from charge and multiplicity is PySCF's, and its energy
+/// is PySCF's FCI (the issue asks for 1e-6; the two agree to rounding).
 #[test]
 fn sector_energies_match_pyscf_fci() {
     let rows = rows();
@@ -76,7 +83,13 @@ fn sector_energies_match_pyscf_fci() {
     assert_eq!(count("h2", 1, 2), 6, "H2+ bond lengths");
     assert_eq!(count("h2", 0, 3), 3, "H2 triplet bond lengths");
     assert_eq!(count("heh", 1, 1), 2, "HeH+ bond lengths");
-    assert_eq!(count("h3_linear", 1, 1), 2, "H3+ bond lengths");
+    assert_eq!(count("h3_linear", 1, 1), 2, "linear H3+ bond lengths");
+    assert_eq!(
+        count("h3_triangle", 1, 1),
+        2,
+        "equilateral H3+ bond lengths"
+    );
+    assert_eq!(count("h", 0, 2) + count("he", 0, 1), 2, "H and He atoms");
     for row in &rows {
         let what = format!(
             "{} at {} Å, charge {}, multiplicity {}",

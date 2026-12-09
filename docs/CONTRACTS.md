@@ -3912,12 +3912,13 @@ them changes every energy or qubit layout downstream.
   two atoms at the same position, a nuclear repulsion that is not finite.
   `UnknownElement`: a symbol that is not an element. `UnsupportedOperation`:
   an element other than H and He, more than `MAX_MOLECULE_ATOMS` (32) atoms,
-  or an overlap matrix whose smallest eigenvalue is below `1e-10`.
+  or an overlap matrix whose smallest eigenvalue is below `1e-5`.
 - **(d) Orbitals and qubits.** Löwdin orbitals (`S^{-1/2}`), orbital `p` on
   atom `p` in the order given. Spin-orbitals in block order: `p↑` is mode
   `p`, `p↓` mode `p + K`; in Jordan–Wigner, qubit `q` is mode `q`. The
-  orbitals are not symmetry adapted, so `Molecule::tapered` finds the two
-  spin parities only and leaves `2K − 2` qubits.
+  orbitals are not symmetry adapted, so `Molecule::tapered` removes the two
+  spin parities only, with the values `(−1)^{N↑}` and `(−1)^{N↓}`, and
+  leaves `2K − 2` qubits.
 - **(e) Energy.** `Molecule::ground_energy` is the lowest eigenvalue of the
   sector (b): a state of total spin `S' ≥ S`. The lowest eigenvalue of
   `Molecule::qubit_hamiltonian` spans every electron number and is not the
@@ -3925,23 +3926,26 @@ them changes every energy or qubit layout downstream.
 - **(f) `H2Molecule`.** It is the `Molecule` of two H atoms, neutral singlet,
   over `σ = (L₁ + L₂)/√2` and `σ* = (L₁ − L₂)/√2` instead of the Löwdin
   orbitals `L₁, L₂`; its integrals and qubit Hamiltonians are those it had
-  before `Molecule`.
+  before `Molecule`, to rounding.
 
 Enforcing tests:
 
 - `crates/polypus-physics/tests/molecule_reference.rs`:
   `sector_energies_match_pyscf_fci` (a, b, e: H₂⁺ at six bond lengths, the
-  H₂ triplet, HeH⁺ and linear H₃⁺ against PySCF's FCI in
-  `reference-data/molecule-sto3g/`) and
+  H₂ triplet, HeH⁺, linear and equilateral H₃⁺ and the H and He atoms
+  against PySCF's FCI in `reference-data/molecule-sto3g/`) and
   `h2_cation_returns_the_sector_energy_not_the_full_space_minimum` (e);
 - `crates/polypus-physics/src/chemistry/molecule.rs`:
   `sector_follows_charge_and_multiplicity` (b),
-  `invalid_input_is_rejected_with_a_clear_error` (c),
-  `lowdin_orbitals_of_h2_have_the_closed_form`, `orbitals_are_orthonormal`
-  and `tapered_hamiltonian_holds_the_sector_energy` (d),
+  `invalid_input_is_rejected_with_a_clear_error` and
+  `orbitals_of_the_wrong_size_are_rejected` (c),
+  `lowdin_orbitals_of_h2_have_the_closed_form`, `orbitals_are_orthonormal`,
+  `jacobi_handles_degenerate_eigenvalues` and
+  `tapered_hamiltonian_holds_the_sector_energy` (d),
   `single_atoms_match_pyscf`, `positions_are_kept_in_angstrom` and
   `energies_are_invariant_under_rigid_motion_and_atom_order` (a, e),
-  `h2_through_molecule_equals_h2_molecule` (f);
+  `h2_through_molecule_equals_h2_molecule` and
+  `h2_near_the_overlap_threshold_keeps_its_energy` (f);
 - `crates/polypus-physics/src/chemistry/h2.rs`: its OpenFermion and PySCF
   reference tests and
   `short_bond_lengths_keep_only_the_symmetry_allowed_terms` (f).

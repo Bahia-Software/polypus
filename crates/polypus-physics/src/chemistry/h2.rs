@@ -37,7 +37,7 @@ use crate::hamiltonians::{
 pub const H2_ROUNDING_TOLERANCE: f64 = 1e-14;
 
 /// Below this value of `1 − S` the atoms are so close that `σ*` cannot be
-/// normalized reliably (`R ≲ 1e-4` Å).
+/// normalized reliably (`R ≲ 1e-5` Å).
 const MIN_ONE_MINUS_OVERLAP: f64 = 1e-10;
 
 /// Qubit encoding of the H₂ Hamiltonian.
@@ -79,7 +79,7 @@ impl H2Molecule {
     /// - [`PhysicsError::InvalidIntegrals`] if the bond length is not finite
     ///   and positive.
     /// - [`PhysicsError::UnsupportedOperation`] if the atoms are so close
-    ///   that `1 − S < 1e-10` (`R ≲ 1e-4` Å).
+    ///   that `1 − S < 1e-10` (`R ≲ 1e-5` Å).
     pub fn new(bond_length_angstrom: f64, encoding: H2Encoding) -> Result<Self, PhysicsError> {
         if !(bond_length_angstrom.is_finite() && bond_length_angstrom > 0.0) {
             return Err(PhysicsError::InvalidIntegrals {
