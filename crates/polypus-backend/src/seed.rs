@@ -53,6 +53,14 @@ impl CallSeeds {
         Self::default()
     }
 
+    /// Number the next call `0` again: a backend shared by several runs (a
+    /// `polypus.Scheduler`) calls this when one starts
+    /// ([`QuantumBackend::begin_run`](crate::QuantumBackend::begin_run)), so
+    /// each run is seeded as on a fresh backend (C-7, #437).
+    pub fn restart(&self) {
+        self.calls.store(0, Ordering::Relaxed);
+    }
+
     /// Count a call and return its seed: `None` for `None`, `base` for the
     /// first call, `stream_seed(base, n)` for call `n`.
     pub fn next(&self, base: Option<u64>) -> Option<u64> {
@@ -75,6 +83,16 @@ mod tests {
         assert_eq!(stream_seed(0, 0), 0xE220_A839_7B1D_CDAF);
         let seeds: HashSet<u64> = (0..1000).map(|k| stream_seed(7, k)).collect();
         assert_eq!(seeds.len(), 1000);
+    }
+
+    /// #437: a backend shared by several runs numbers each run's calls from 0.
+    #[test]
+    fn restart_numbers_the_calls_from_zero_again() {
+        let seeds = CallSeeds::new();
+        let first: Vec<_> = (0..3).map(|_| seeds.next(Some(42))).collect();
+        seeds.restart();
+        let again: Vec<_> = (0..3).map(|_| seeds.next(Some(42))).collect();
+        assert_eq!(first, again);
     }
 
     #[test]

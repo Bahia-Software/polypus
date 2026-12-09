@@ -198,6 +198,16 @@ pub trait QuantumBackend: Send + Sync {
     /// Release any held resources (SLURM jobs, cloud sessions, QPU reservations, …).
     fn close(&self) {}
 
+    /// A run starts on this backend, with `params` (its seed among them). A
+    /// backend built for one run sees this once, before its first call; one
+    /// shared by several runs (a `polypus.Scheduler`, #437) sees it at the
+    /// start of each. A backend that keeps per-run state, such as the call
+    /// numbering of [`CallSeeds`], restarts it here, so a run is seeded as on
+    /// a fresh backend (contract C-7). The default does nothing.
+    fn begin_run(&self, params: &RunParams) {
+        let _ = params;
+    }
+
     /// **Asynchronously abort the in-flight [`run_circuits`](Self::run_circuits)
     /// and [`run_shots_distributed`](Self::run_shots_distributed) calls**, invoked
     /// from *another thread* while a call runs or is blocked.

@@ -2098,6 +2098,11 @@ share shot noise, and the same seed replays the whole sequence:
 - A third-party backend receives the base seed in `RunParams::seed` on every
   call and gives each call its own stream, with `CallSeeds` or its own
   derivation (`docs/backends.md`).
+- Calls are numbered per run: `QuantumBackend::begin_run` starts each run, and
+  a backend shared by several runs (a `polypus.Scheduler`, #437) restarts its
+  numbering there (`CallSeeds::restart`; the native backend restarts its
+  circuit index and takes the run's seed). A run is then seeded as on a fresh
+  backend.
 
 Until #411, Aer, CUNQA and the bridge received the base seed on every call,
 so batch slot `i` was sampled with the same random numbers in every

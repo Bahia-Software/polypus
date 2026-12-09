@@ -53,7 +53,9 @@ fn circuit_seed(base_seed: u64, index: u64) -> u64 {
 pub struct NativeStatevectorBackend {
     simulator: StatevectorSimulator,
     transpiler: Box<dyn Transpiler>,
-    base_seed: u64,
+    /// The run's seed: the one built with, or the one
+    /// [`QuantumBackend::begin_run`] set.
+    base_seed: AtomicU64,
     counter: AtomicU64,
     /// Whether this backend has logged that an adjoint gradient fell back to
     /// the parameter shift ([`adjoint_fits`](Self::adjoint_fits)): it says so
@@ -86,7 +88,7 @@ impl NativeStatevectorBackend {
         NativeStatevectorBackend {
             simulator: StatevectorSimulator::new(),
             transpiler,
-            base_seed: seed,
+            base_seed: AtomicU64::new(seed),
             counter: AtomicU64::new(0),
             shift_fallback_logged: AtomicBool::new(false),
             fidelity_fallback_logged: AtomicBool::new(false),
@@ -362,11 +364,12 @@ impl NativeStatevectorBackend {
         parallel_threshold: usize,
         epoch: u64,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        let base_seed = self.base_seed.load(Ordering::Relaxed);
         window
             .par_iter()
             .enumerate()
             .map(|(i, qc)| {
-                let seed = circuit_seed(self.base_seed, global_start.wrapping_add(i as u64));
+                let seed = circuit_seed(base_seed, global_start.wrapping_add(i as u64));
                 self.simulate_one(qc, shots, seed, opts, parallel_threshold, epoch)
             })
             .collect()
@@ -1828,6 +1831,15 @@ fn bitstring(state: usize, width: usize) -> String {
 }
 
 impl QuantumBackend for NativeStatevectorBackend {
+    /// Restarts the sampling stream from the run's seed, when it has one, at
+    /// circuit 0 (C-7, #437).
+    fn begin_run(&self, params: &RunParams) {
+        if let Some(seed) = params.seed {
+            self.base_seed.store(seed, Ordering::Relaxed);
+        }
+        self.counter.store(0, Ordering::Relaxed);
+    }
+
     fn run_circuits(
         &self,
         qcs: &[BoundCircuit],
@@ -1934,11 +1946,12 @@ impl QuantumBackend for NativeStatevectorBackend {
         let start = self
             .counter
             .fetch_add(shot_batches.len() as u64, Ordering::Relaxed);
+        let base_seed = self.base_seed.load(Ordering::Relaxed);
         shot_batches
             .iter()
             .enumerate()
             .map(|(i, &shots)| {
-                let seed = circuit_seed(self.base_seed, start.wrapping_add(i as u64));
+                let seed = circuit_seed(base_seed, start.wrapping_add(i as u64));
                 let raw = sample_projected(concrete, &sv, shots as usize, seed).map_err(|e| {
                     log::error!("native statevector sampling failed: {e}");
                     BackendError::NativeCircuit(format!("native statevector sampling failed: {e}"))
@@ -2713,6 +2726,28 @@ mod tests {
         assert_ne!(first, second);
         let b = NativeStatevectorBackend::new(2024);
         assert_eq!((run(&b), run(&b)), (first, second));
+    }
+
+    /// #437: a backend shared by several runs (a `polypus.Scheduler`) starts
+    /// each where a fresh backend would: `begin_run` restarts the stream from
+    /// the run's seed.
+    #[test]
+    fn begin_run_replays_a_fresh_backend_with_the_runs_seed() {
+        let cfg = config_with(OptLevel::default());
+        let batch = vec![BoundCircuit::Native(uniform3())];
+        let run = |backend: &NativeStatevectorBackend, params: &RunParams| {
+            backend.run_circuits(&batch, params).unwrap()
+        };
+        let mut params = cfg.run_params();
+        let shared = NativeStatevectorBackend::new(1);
+        run(&shared, &params);
+        params.seed = Some(2024);
+        shared.begin_run(&params);
+        let fresh = NativeStatevectorBackend::new(2024);
+        assert_eq!(
+            (run(&shared, &params), run(&shared, &params)),
+            (run(&fresh, &params), run(&fresh, &params))
+        );
     }
 
     /// Issue #348: neighbouring base seeds must not share sampling streams

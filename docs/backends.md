@@ -123,6 +123,11 @@ call: batch slot `i` would then get the same random numbers in every
 generation. The subprocess bridge does this for its worker, which receives
 each call's seed in the `run` request.
 
+A backend can serve several runs: a `polypus.Scheduler` builds it once and
+calls `QuantumBackend::begin_run(params)` at the start of each run. Restart
+your per-run state there (`self.seeds.restart()`), so each run is seeded as on
+a fresh backend. The default `begin_run` does nothing.
+
 ### Reporting failure: `BackendError`
 
 Never panic across the boundary — return a `BackendError`:

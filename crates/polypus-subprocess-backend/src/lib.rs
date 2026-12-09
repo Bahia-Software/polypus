@@ -907,6 +907,11 @@ impl QuantumBackend for SubprocessBackend {
         true
     }
 
+    /// Numbers the run's calls from 0 (C-7, #437).
+    fn begin_run(&self, _params: &RunParams) {
+        self.seeds.restart();
+    }
+
     fn close(&self) {
         let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
         if !worker.dead {

@@ -37,6 +37,11 @@ impl LocalBackend {
 }
 
 impl QuantumBackend for LocalBackend {
+    /// Numbers the run's calls from 0 (C-7, #437).
+    fn begin_run(&self, _params: &RunParams) {
+        self.seeds.restart();
+    }
+
     fn run_circuits(
         &self,
         qcs: &[BoundCircuit],
