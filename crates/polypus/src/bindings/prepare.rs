@@ -347,8 +347,8 @@ pub(super) fn execution_config(
     }
 }
 
-/// Create the backend `config` selects, or with `lease` start a run of
-/// `config` on the scheduler's, and a single-run scheduler over it, with
+/// Create the backend `config` selects, or with `lease` take the scheduler's,
+/// start a run of `config` on it, and build a single-run scheduler over it, with
 /// `planner`, or the backend's default planner when `None`, paired and
 /// checked up front. Creating the backend is what requests a CUNQA
 /// allocation, so every argument check comes before this. A leased backend is
@@ -365,7 +365,10 @@ pub(super) fn scheduler(
         None => {
             #[cfg(test)]
             BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
-            Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?
+            let backend =
+                Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?;
+            backend.begin_run(&config.run_params());
+            backend
         }
     };
     let resources = Resources::new(backend, planner, Arc::new(config.run_params()))?;

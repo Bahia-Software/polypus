@@ -51,6 +51,8 @@ struct Lifecycle {
     builds: AtomicUsize,
     /// `run_circuits` calls.
     runs: AtomicUsize,
+    /// `begin_run` calls.
+    begins: AtomicUsize,
     /// `close` calls.
     closes: AtomicUsize,
     /// Backends dropped.
@@ -65,6 +67,7 @@ impl Lifecycle {
         Lifecycle {
             builds: AtomicUsize::new(0),
             runs: AtomicUsize::new(0),
+            begins: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             drops: AtomicUsize::new(0),
             blocked: AtomicUsize::new(0),
@@ -121,6 +124,10 @@ impl QuantumBackend for ProbedBackend {
         self.life.closes.fetch_add(1, Ordering::SeqCst);
         probe(self.life);
     }
+
+    fn begin_run(&self, _params: &RunParams) {
+        self.life.begins.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for ProbedBackend {
@@ -164,6 +171,11 @@ fn assert_detached_lifecycle(what: &str, life: &Lifecycle) {
         "{what}: the backend never ran a circuit, so this case checks nothing"
     );
     assert!(life.closes.load(Ordering::SeqCst) >= 1, "{what}: closes");
+    assert_eq!(
+        life.begins.load(Ordering::SeqCst),
+        1,
+        "{what}: a backend built for one run sees begin_run once"
+    );
     assert_eq!(
         life.drops.load(Ordering::SeqCst),
         1,
