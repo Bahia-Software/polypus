@@ -1482,19 +1482,27 @@ def test_statevector_responds_to_sigint_promptly():
 # would only prove the call returned before a hang guard. Without a mid-run
 # checkpoint the ratio is ~1.0 (the interrupt lands when the run ends); with one
 # it is the SIGINT delay plus one ~25ms checkpoint over the full run's duration
-# (measured with the #427 kernels on a 16-core x86-64 node: 0.31s against 1.13s
-# completed, ratio 0.27, i.e. ~1.8x inside the 0.5 threshold).
+# (measured with the #427 kernels on a 16-core x86-64 node: 0.31s against 3.3s
+# completed, ratio 0.095, i.e. ~5x inside the 0.5 threshold). The interrupted
+# side is the fixed SIGINT delay, so a faster runner only shrinks the completed
+# side: the test fails once a full run drops under ~0.63s, which is why the
+# circuit is sized to seconds rather than to just above that.
 #
 # Sizing, the inverse of the test above: 20 qubits (`2^20` amplitudes = 16 MiB,
-# so `Statevector::new`'s allocation is noise) with 1580 gates, which puts *all*
-# the ~1.1s single-threaded run time in the gate loop — the one place a hook can
-# live. `_SINGLE_THREADED_ENV` keeps that duration core-count independent, as for
-# the run_quantum_circuit children; 20 qubits is above polypus-sim's
-# `parallel_threshold`, so without it the run time would vary with the runner's
-# core count. Building the circuit is free by comparison (<1ms measured), which
-# is what makes the elapsed comparison a statement about simulation alone.
+# so `Statevector::new`'s allocation is noise) with 3140 gates, which puts *all*
+# the seconds of single-threaded run time in the gate loop — the one place a
+# hook can live. `_SINGLE_THREADED_ENV` keeps that duration core-count
+# independent, as for the run_quantum_circuit children; 20 qubits is above
+# polypus-sim's `parallel_threshold`, so without it the run time would vary with
+# the runner's core count. Building the circuit is free by comparison (<1ms
+# measured), which is what makes the elapsed comparison a statement about
+# simulation alone. The run time depends on which of the node's (hybrid) cores
+# it lands on: 3.26s against 1.65s for reps=40 on the same cores, and reps=40
+# took 1.13s on the fastest ones. It was reps=40 until #427 made the dense
+# kernels faster and cut the margin to a ratio of 0.27 there, ~1.8x inside the
+# threshold.
 _SV_MID_RUN_N = 20
-_SV_MID_RUN_REPS = 40
+_SV_MID_RUN_REPS = 80
 _SV_MID_RUN_DELAY_BEFORE_SIGINT_S = 0.3
 _SV_MID_RUN_MAX_FRACTION = 0.5
 
