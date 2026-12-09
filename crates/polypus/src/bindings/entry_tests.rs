@@ -1,6 +1,9 @@
 //! What the four Python entry points (`run_quantum_circuit`, `train`,
 //! `qml.train`, `qml.predict`) raise when a circuit cannot run where it is
-//! sent, and in which order their checks fail.
+//! sent, and in which order their checks fail; and the order in which the
+//! native QML entry points (`Model.fit`, `TrainedModel.predict` and `run`,
+//! `qml.expval`, `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`) check
+//! their arguments, every one before the backend exists.
 //!
 //! The messages are pinned in full and per entry point, so a shared helper
 //! cannot change one without a test failing. A circuit that is accepted is
@@ -21,8 +24,8 @@ use pyo3::types::PyString;
 use super::extract::UnsignedArg;
 use super::prepare::take_backend_builds;
 use super::test_support::{
-    de, fake_qml_circuits, qml_train_on, qml_train_with, register_sentinel_backend, train_on,
-    train_with,
+    de, fake_qml_circuits, native_qml_functions, native_qml_globals, qml_train_on, qml_train_with,
+    register_sentinel_backend, train_on, train_with,
 };
 use super::*;
 
@@ -795,5 +798,367 @@ fn qml_rejects_qmio_before_reading_the_model() {
             );
         }
         assert_eq!(take_backend_builds(), 0, "a refused call built a backend");
+    });
+}
+
+/// One check of a native QML entry point: the call fails with `class` and
+/// `message`, then `fix`, a Python `dict(...)`, is merged into its keyword
+/// arguments, so the next call fails at the next check.
+struct Check {
+    class: &'static str,
+    message: String,
+    fix: &'static str,
+}
+
+/// A [`Check`] that raises `polypus.ConfigurationError`.
+fn refused(message: impl Into<String>, fix: &'static str) -> Check {
+    Check {
+        class: "ConfigurationError",
+        message: message.into(),
+        fix,
+    }
+}
+
+/// A [`Check`] that raises `TypeError`.
+fn type_error(message: impl Into<String>, fix: &'static str) -> Check {
+    Check {
+        class: "TypeError",
+        message: message.into(),
+        fix,
+    }
+}
+
+/// Call `entry`, a Python expression over [`native_qml_globals`], `qml` (the
+/// [`native_qml_functions`]), `trained` (`model` bound to parameters) and
+/// `sentinel` (the name `sentinel` is registered under), with the keyword
+/// arguments `kwargs` evaluates to: once per check, each call failing as its
+/// check says, in order; then once more, which must reach the sentinel
+/// backend. The sentinel is built only by that last call (`builds`), so every
+/// check comes before the backend exists.
+fn assert_native_checks_in_order(
+    py: Python<'_>,
+    sentinel: &str,
+    builds: &AtomicUsize,
+    entry: &str,
+    kwargs: &str,
+    checks: Vec<Check>,
+) {
+    let globals = native_qml_globals(py);
+    globals.set_item("qml", native_qml_functions(py)).unwrap();
+    let trained = py
+        .eval(
+            c"model.bind([0.5] * model.num_params)",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    globals.set_item("trained", trained).unwrap();
+    globals.set_item("sentinel", sentinel).unwrap();
+    let eval = |source: &str| {
+        let source = std::ffi::CString::new(source).unwrap();
+        py.eval(&source, Some(&globals), None)
+            .unwrap_or_else(|e| panic!("{source:?} evaluates: {e}"))
+    };
+    let call = eval(entry);
+    let kwargs = eval(kwargs).cast_into::<pyo3::types::PyDict>().unwrap();
+    let mut got = Vec::new();
+    let mut expected = Vec::new();
+    for check in checks {
+        let result = call.call((), Some(&kwargs)).map(Bound::unbind);
+        got.push(failure(py, result));
+        expected.push((check.class.to_string(), check.message));
+        let fix = eval(check.fix).cast_into::<pyo3::types::PyDict>().unwrap();
+        kwargs.update(fix.as_mapping()).unwrap();
+    }
+    assert_eq!(got, expected, "{entry}");
+    assert_eq!(builds.load(Ordering::SeqCst), 0, "{entry}: built too early");
+    assert_reached_backend(py, call.call((), Some(&kwargs)).map(Bound::unbind));
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "{entry}");
+}
+
+/// The execution arguments' checks the native QML entry points share, from
+/// [`native_exec_kwargs`]: `shots` and `n_qpus` (range, then `>= 1`),
+/// `nodes`, `cores_per_qpu` and `walltime` on `cunqa`, then, moved to `qmio`,
+/// the `exact` rule.
+fn native_exec_checks() -> Vec<Check> {
+    vec![
+        refused("shots must be >= 1, got -1", "dict(shots=16)"),
+        refused(
+            "n_qpus must be at most 4294967295, got 4294967296",
+            "dict(n_qpus=0)",
+        ),
+        refused("n_qpus must be >= 1, got 0", "dict(n_qpus=1)"),
+        refused(
+            "nodes must be >= 1 for the 'cunqa' infrastructure, got 0",
+            "dict(nodes=1)",
+        ),
+        refused(
+            "cores_per_qpu must be at most 4294967295, got 4294967296",
+            "dict(cores_per_qpu=1)",
+        ),
+        refused(WALLTIME_SOON, "dict(walltime=None, infrastructure='qmio')"),
+        refused(EXACT_NEEDS_NATIVE, "dict(exact=False)"),
+    ]
+}
+
+/// The execution arguments of [`native_exec_checks`], every one wrong, with a
+/// `seed` out of range and an unknown `backend`.
+const NATIVE_EXEC_KWARGS: &str = "shots=-1, n_qpus=2**32, infrastructure='cunqa', nodes=0, \
+     cores_per_qpu=2**32, walltime='soon', backend='nope', seed=2**64, exact=True";
+
+/// The checks of an inference or a primitive once its data and its own
+/// arguments pass: the `seed`'s range, the `seed` on `qmio` (before the
+/// `qmio` backend is configured, so before `QMIO_NOT_COMPILED` in a build
+/// without it), the `backend` string, and the `seed` against Aer (#393).
+fn native_seed_and_backend_checks() -> Vec<Check> {
+    vec![
+        refused(
+            "seed must be at most 18446744073709551615, got 18446744073709551616",
+            "dict(seed=1)",
+        ),
+        refused(
+            "seed is not supported for the 'qmio' infrastructure (real quantum hardware)",
+            "dict(seed=2**63, infrastructure='local')",
+        ),
+        refused(UNKNOWN_BACKEND, "dict(backend='aer')"),
+        refused(
+            AER_SEED_RANGE,
+            "dict(seed=3, infrastructure=sentinel, backend=None)",
+        ),
+    ]
+}
+
+const EXACT_NEEDS_NATIVE: &str = "exact=True needs infrastructure=\"local\" and \
+     backend=\"polypus\": only the native simulator computes exact probabilities";
+const WALLTIME_SOON: &str = "invalid walltime \"soon\": it must have exactly three \
+     ':'-separated fields; expected \"HH:MM:SS\" (hours: one or more digits, minutes and \
+     seconds: two digits below 60, total above zero), e.g. \"48:00:00\"";
+const UNKNOWN_BACKEND: &str = "unknown local backend 'nope'; expected \"aer\" or \"polypus\"";
+const AER_SEED_RANGE: &str = "seed 9223372036854775808 is out of range for Qiskit Aer \
+     (backend=\"aer\" or target=polypus.Aer()): Aer takes a seed from 0 to \
+     9223372036854775807 (below 2**63); only the native backend and registered backends take \
+     any 64-bit seed";
+/// What the rows `[[0.1], [nan]]` are refused with.
+const NON_FINITE: &str = "non-finite feature at sample 1, index 0";
+/// What two features are refused with by the one-qubit angle encoder of the
+/// native model.
+const TOO_WIDE: &str = "layer needs 2 active qubit(s) but only 1 are available";
+
+/// `Model.fit` checks, in this order: the execution integers and the CUNQA
+/// allocation, its `id`, `loss`, `seed`, the optimizer, `final_shots`,
+/// `callback`, the `exact` rule and `exact` with `final_shots`, the rows and
+/// `batch_size`, then the `backend` string and the `seed` against Aer; all
+/// before the backend exists.
+#[test]
+fn model_fit_checks_in_a_fixed_order() {
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    register_sentinel_backend("sentinel-order-fit", &BUILDS);
+    Python::initialize();
+    Python::attach(|py| {
+        let mut checks = native_exec_checks();
+        checks.truncate(5);
+        checks.extend([
+            refused(WALLTIME_SOON, "dict(walltime=None, infrastructure='local')"),
+            refused(
+                "id contains invalid character ' '; only ASCII letters, digits, '.', '_' and \
+                 '-' are allowed (got \"a b\")",
+                "dict(id='order')",
+            ),
+            refused(
+                "unknown loss 'nope'; expected \"squared_error\", \"binary_cross_entropy\", \
+                 \"hinge\", \"categorical_cross_entropy\" or \"expectation\"",
+                "dict(loss=None)",
+            ),
+            refused(
+                "seed must be at most 18446744073709551615, got 18446744073709551616",
+                "dict(seed=2**63)",
+            ),
+            refused(
+                "population_size must be at least 4 (each trial mutation samples 3 distinct \
+                 other members), got 3",
+                "dict(method=DE(generations=1, population_size=4))",
+            ),
+            refused(
+                "final_shots must be an integer >= 1, got 0",
+                "dict(final_shots=8)",
+            ),
+            type_error(
+                "callback must be a callable or None, got 'checkpoint.json' (of type str)",
+                "dict(callback=None)",
+            ),
+            refused(EXACT_NEEDS_NATIVE, "dict(backend='polypus')"),
+            refused(
+                "final_shots does not apply with exact=True: exact mode computes exact \
+                 probabilities and uses no shots. Drop final_shots, or exact=True to train with \
+                 shots",
+                "dict(exact=False, backend='nope')",
+            ),
+            refused(NON_FINITE, "dict(x=[[0.1], [0.2]])"),
+            refused(
+                "batch_size must satisfy 1 <= batch_size < 2 (the number of training samples), \
+                 got 2",
+                "dict(batch_size=None)",
+            ),
+            refused(UNKNOWN_BACKEND, "dict(backend='aer')"),
+            refused(
+                AER_SEED_RANGE,
+                "dict(seed=3, infrastructure=sentinel, backend=None)",
+            ),
+        ]);
+        assert_native_checks_in_order(
+            py,
+            "sentinel-order-fit",
+            &BUILDS,
+            "model.fit",
+            &format!(
+                "dict(x=[[0.1], [float('nan')]], method=DE(generations=1, population_size=3), \
+                 loss='nope', id='a b', batch_size=2, final_shots=0, \
+                 callback='checkpoint.json', {NATIVE_EXEC_KWARGS})"
+            ),
+            checks,
+        );
+    });
+}
+
+/// `TrainedModel.predict` and `run` check, in this order: the execution
+/// arguments, the rows (read, then against the model), then the `seed` and
+/// the `backend`; all before the backend exists.
+#[test]
+fn trained_model_inference_checks_in_a_fixed_order() {
+    static BUILDS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    Python::initialize();
+    for (entry, sentinel, builds) in [
+        ("trained.predict", "sentinel-order-predict", &BUILDS[0]),
+        ("trained.run", "sentinel-order-run", &BUILDS[1]),
+    ] {
+        register_sentinel_backend(sentinel, builds);
+        Python::attach(|py| {
+            let mut checks = native_exec_checks();
+            checks.extend([
+                refused(NON_FINITE, "dict(x=[[0.1, 0.2]])"),
+                refused(TOO_WIDE, "dict(x=[[0.1], [0.2]])"),
+            ]);
+            checks.extend(native_seed_and_backend_checks());
+            assert_native_checks_in_order(
+                py,
+                sentinel,
+                builds,
+                entry,
+                &format!("dict(x=[[0.1], [float('nan')]], {NATIVE_EXEC_KWARGS})"),
+                checks,
+            );
+        });
+    }
+}
+
+/// `qml.expval`, `qml.jacobian` and `qml.vjp` check, in this order: `model`,
+/// `wrt` (`jacobian` and `vjp`), the execution arguments, the rows, `params`,
+/// the `cotangent` (`vjp`), then the `seed` and the `backend`; all before the
+/// backend exists.
+#[test]
+fn native_qml_primitives_check_in_a_fixed_order() {
+    static BUILDS: [AtomicUsize; 3] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+    Python::initialize();
+    for (name, sentinel, builds) in [
+        ("expval", "sentinel-order-expval", &BUILDS[0]),
+        ("jacobian", "sentinel-order-jacobian", &BUILDS[1]),
+        ("vjp", "sentinel-order-vjp", &BUILDS[2]),
+    ] {
+        register_sentinel_backend(sentinel, builds);
+        Python::attach(|py| {
+            let mut checks = vec![type_error(
+                format!(
+                    "qml.{name} takes a polypus.qml.Model as model, got TrainedModel; for a \
+                     TrainedModel, pass trained.model and trained.params"
+                ),
+                "dict(model=model)",
+            )];
+            if name != "expval" {
+                checks.push(refused(
+                    "unknown wrt 'nope'; expected \"params\", \"inputs\" or \"both\"",
+                    "dict(wrt='params')",
+                ));
+            }
+            checks.extend(native_exec_checks());
+            checks.extend([
+                refused(NON_FINITE, "dict(x=[[0.1, 0.2]])"),
+                refused(TOO_WIDE, "dict(x=[[0.1], [0.2]])"),
+                refused(
+                    "params has 1 values, but the model has 2 trainable parameters",
+                    "dict(params=trained.params)",
+                ),
+            ]);
+            if name == "vjp" {
+                checks.push(refused(
+                    "cotangent must have shape (rows, observables) = (2, 1), got (1, 1)",
+                    "dict(cotangent=[[1.0], [1.0]])",
+                ));
+            }
+            checks.extend(native_seed_and_backend_checks());
+            let own = match name {
+                "expval" => "",
+                "jacobian" => "wrt='nope', ",
+                _ => "wrt='nope', cotangent=[[1.0]], ",
+            };
+            assert_native_checks_in_order(
+                py,
+                sentinel,
+                builds,
+                &format!("qml.{name}"),
+                &format!(
+                    "dict(model=trained, x=[[0.1], [float('nan')]], params=[0.5], {own}\
+                     {NATIVE_EXEC_KWARGS})"
+                ),
+                checks,
+            );
+        });
+    }
+}
+
+/// `qml.kernel_matrix` checks, in this order: `encoder`, the execution
+/// arguments, the rows of `x1`, the encoder's layers, `x1` against them,
+/// `x2`, then the `seed` and the `backend`; all before the backend exists.
+#[test]
+fn qml_kernel_matrix_checks_in_a_fixed_order() {
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    register_sentinel_backend("sentinel-order-kernel", &BUILDS);
+    Python::initialize();
+    Python::attach(|py| {
+        let mut checks = vec![type_error(
+            "qml.kernel_matrix takes a polypus.qml.Encoder as encoder, got Model; pass the \
+             polypus.qml.Encoder the model was built from",
+            "dict(encoder=Encoder(1))",
+        )];
+        checks.extend(native_exec_checks());
+        checks.extend([
+            refused(format!("x1: {NON_FINITE}"), "dict(x1=[[0.1, 0.2]])"),
+            refused(
+                "the Encoder has no layers: add an encoder (angle_encoder, iqp_encoder, \
+                 amplitude_encoder or basis_encoder) to load the rows",
+                "dict(encoder=Encoder(1).angle_encoder('ry'))",
+            ),
+            refused(format!("x1: {TOO_WIDE}"), "dict(x1=[[0.1], [0.2]])"),
+            refused(
+                "x2 has 2 feature(s) per row but x1 has 1; the kernel compares rows of the same \
+                 width",
+                "dict(x2=None)",
+            ),
+        ]);
+        checks.extend(native_seed_and_backend_checks());
+        assert_native_checks_in_order(
+            py,
+            "sentinel-order-kernel",
+            &BUILDS,
+            "qml.kernel_matrix",
+            &format!(
+                "dict(encoder=model, x1=[[0.1], [float('nan')]], x2=[[0.1, 0.2]], \
+                 {NATIVE_EXEC_KWARGS})"
+            ),
+            checks,
+        );
     });
 }
