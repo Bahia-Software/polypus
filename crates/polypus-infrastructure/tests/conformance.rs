@@ -199,6 +199,7 @@ fn cunqa_backend_conformance_is_environment_gated() {
             sim_method: "statevector".to_string(),
             nodes: 1,
             cores_per_qpu: 1,
+            circuits_per_qpu: polypus_infrastructure::DEFAULT_CIRCUITS_PER_QPU,
             walltime: polypus_infrastructure::DEFAULT_WALLTIME.to_string(),
         },
         opt_level: OptLevel::default(),

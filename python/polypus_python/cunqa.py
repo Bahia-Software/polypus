@@ -1,4 +1,5 @@
 import copy
+import inspect
 import os
 import sys
 import threading
@@ -43,6 +44,17 @@ from .local import (  # noqa: E402
     _outside_basis,
     _with_full_readout,
 )
+
+
+def _queues_jobs():
+    """Whether a vQPU takes a job while it runs another. CUNQA 3.0's vQPU
+    server has one I/O thread that owns its ZeroMQ socket and queues jobs;
+    2.4's shares the socket between its listening and computing threads
+    without a lock, which is safe only with one job in flight. 3.0 also
+    changed `qdrop(families=[])` to `qdrop(*families)`, which tells the two
+    apart."""
+    families = inspect.signature(qdrop).parameters.get("families")
+    return families is not None and families.kind is inspect.Parameter.VAR_POSITIONAL
 
 
 @lru_cache(maxsize=1)
@@ -192,9 +204,12 @@ class Cunqa(Infraestructure):
             )
 
         # Where these circuits start among the family's QPUs: circuit `i` runs on
-        # QPU `qpu_offset + i`. The Rust side sends one call per batch size when
-        # the shots split unevenly across the QPUs, and this keeps every replica
-        # on its own QPU, with its QPU's seed (#370).
+        # QPU `(qpu_offset + i) % len(qpus)`. The Rust side sends one call per
+        # batch size when the shots split unevenly across the QPUs, and this
+        # keeps every replica on its own QPU, with its QPU's seed (#370). A wave
+        # of more circuits than QPUs (`circuits_per_qpu`, #437) queues the extra
+        # ones behind the first on each QPU: a vQPU runs its jobs one at a time,
+        # in the order it got them, and `gather` reads them in that order.
         qpu_offset = args.get("qpu_offset", 0)
 
         # Simulation method for the vQPUs' Aer backend. The Rust side always
@@ -208,6 +223,12 @@ class Cunqa(Infraestructure):
         sim_method = args.get("sim_method") or None
 
         qpus = _qpus_for(family_id)
+        if not qpus:
+            raise RuntimeError(f"CUNQA family {family_id!r} has no QPUs")
+        # Where the vQPUs cannot queue jobs, one job per QPU is in flight:
+        # the circuits are gathered len(qpus) at a time. Each keeps its QPU
+        # and seed, so the counts are the same.
+        step = len(qcs) if _queues_jobs() else len(qpus)
 
         # Asynchronously run the quantum circuits on the QPUs
         try:
@@ -219,26 +240,29 @@ class Cunqa(Infraestructure):
             if sim_method is not None:
                 run_kwargs["method"] = sim_method
 
-            qjobs = []
-            for i, qc in enumerate(qcs):
-                k = qpu_offset + i
-                if seeds is not None:
-                    # `seed` (not `seed_simulator`) is the kwarg CUNQA's own
-                    # docs name (reference/api/run_configuration.html). Each
-                    # QPU gets its own deterministic seed, so the QPUs do not
-                    # reproduce each other's counts (contract C-7).
-                    #
-                    # Pinned against a fake CUNQA (tests/python/
-                    # test_cunqa_run_flow.py). The opt-in
-                    # tests/python/test_cunqa_real.py passed on CUNQA 3.0.0
-                    # with the derived seeds of #635, which give QPUs k >= 1
-                    # seeds near 2**63.
-                    qjob = run(qc, qpus[k], seed=seeds[i], **run_kwargs)
-                else:
-                    qjob = run(qc, qpus[k], **run_kwargs)
-                qjobs.append(qjob)
+            results = []
+            for first in range(0, max(len(qcs), 1), max(step, 1)):
+                qjobs = []
+                for i in range(first, min(first + step, len(qcs))):
+                    qc = qcs[i]
+                    k = (qpu_offset + i) % len(qpus)
+                    if seeds is not None:
+                        # `seed` (not `seed_simulator`) is the kwarg CUNQA's own
+                        # docs name (reference/api/run_configuration.html). Each
+                        # QPU gets its own deterministic seed, so the QPUs do not
+                        # reproduce each other's counts (contract C-7).
+                        #
+                        # Pinned against a fake CUNQA (tests/python/
+                        # test_cunqa_run_flow.py). The opt-in
+                        # tests/python/test_cunqa_real.py passed on CUNQA 3.0.0
+                        # with the derived seeds of #635, which give QPUs k >= 1
+                        # seeds near 2**63.
+                        qjob = run(qc, qpus[k], seed=seeds[i], **run_kwargs)
+                    else:
+                        qjob = run(qc, qpus[k], **run_kwargs)
+                    qjobs.append(qjob)
 
-            results = gather(qjobs)
+                results.extend(gather(qjobs))
             # CUNQA splits the key per classical register with spaces (and,
             # in 3.0.0, at the wrong positions: cut from the left in
             # declaration order, so `creg a[2]; creg b[3];` gives "00 010"

@@ -32,10 +32,12 @@ pub(super) fn build_backend_config(target: Target) -> PyResult<BackendConfig> {
             cores_per_qpu,
             walltime,
             sim_method,
+            circuits_per_qpu,
         } => BackendConfig::Cunqa {
             sim_method,
             nodes,
             cores_per_qpu,
+            circuits_per_qpu,
             walltime: walltime.unwrap_or_else(|| DEFAULT_WALLTIME.to_string()),
         },
         Target::Qmio {

@@ -187,6 +187,9 @@ pub enum BackendConfig {
         nodes: u32,
         /// CPU cores reserved per QPU.
         cores_per_qpu: u32,
+        /// Circuits a wave sends to each QPU, which queues them (#437);
+        /// seeded results do not depend on it (C-7).
+        circuits_per_qpu: u32,
         /// SLURM walltime of the QPUs, `HH:MM:SS` (see
         /// [`validate_walltime`](crate::cunqa::validate_walltime)).
         walltime: String,
@@ -273,11 +276,13 @@ impl Clone for BackendConfig {
                 sim_method,
                 nodes,
                 cores_per_qpu,
+                circuits_per_qpu,
                 walltime,
             } => BackendConfig::Cunqa {
                 sim_method: sim_method.clone(),
                 nodes: *nodes,
                 cores_per_qpu: *cores_per_qpu,
+                circuits_per_qpu: *circuits_per_qpu,
                 walltime: walltime.clone(),
             },
             BackendConfig::Registered { name, options } => BackendConfig::Registered {
@@ -424,6 +429,7 @@ mod tests {
             sim_method: "statevector".to_string(),
             nodes: 1,
             cores_per_qpu: 1,
+            circuits_per_qpu: 2,
             walltime: "00:10:00".to_string(),
         }
     }

@@ -90,7 +90,9 @@ Instead of the `infrastructure`/`backend` strings and their provider arguments, 
 |---|---|
 | `polypus.Aer(sim_method="automatic", noise_model=None)` | `infrastructure="local", backend="aer"` |
 | `polypus.Native(fusion=None)` | `infrastructure="local", backend="polypus"` |
-| `polypus.Cunqa(nodes=1, cores_per_qpu=2, walltime=None, sim_method="automatic")` | `infrastructure="cunqa"` |
+| `polypus.Cunqa(nodes=1, cores_per_qpu=2, walltime=None, sim_method="automatic", circuits_per_qpu=2)` | `infrastructure="cunqa"` |
+
+`circuits_per_qpu` is how many circuits a wave sends to each CUNQA QPU, which runs them one after another (CUNQA 3.x; on 2.4 each QPU gets one at a time). The string form uses the default. Seeded results do not depend on it, and a single circuit whose shots are split across the QPUs runs one replica per QPU either way.
 | `polypus.Qmio(program_format="openqasm")` | `infrastructure="qmio", backend=program_format` |
 | `polypus.Registered(name, options=None)` | `infrastructure=name, options=options` |
 
