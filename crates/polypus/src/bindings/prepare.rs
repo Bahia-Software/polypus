@@ -1,8 +1,11 @@
-//! What the four entry points (`run_quantum_circuit`, `train`, `qml.train`,
-//! `qml.predict`) share to prepare a run (#419): choosing the target and
+//! What the entry points share to prepare a run: choosing the target and
 //! checking the arguments every one of them takes, the rule that keeps a
 //! Qiskit circuit off the native backend and QMIO, and building the backend
-//! the run goes to.
+//! the run goes to and pairing it with its planner. The entry points are
+//! `run_quantum_circuit`, `train`, `qml.train` and `qml.predict` (#419), and
+//! the native QML API (#615): `Model.fit`, `TrainedModel.predict` and `run`,
+//! `qml.expval`, `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`, which run
+//! only native circuits and so never need the circuit rule.
 //!
 //! These are phases, not one call: each entry point calls them in its own
 //! order, so its own checks (the optimizer, `final_shots`, the callback, the
@@ -77,16 +80,37 @@ pub(super) enum Entry {
     QmlTrain,
     /// `polypus.qml.predict`.
     QmlPredict,
+    /// `polypus.qml.Model.fit`.
+    ModelFit,
+    /// `polypus.qml.TrainedModel.predict`.
+    TrainedPredict,
+    /// `polypus.qml.TrainedModel.run`.
+    TrainedRun,
+    /// `polypus.qml.expval`.
+    Expval,
+    /// `polypus.qml.jacobian`.
+    Jacobian,
+    /// `polypus.qml.vjp`.
+    Vjp,
+    /// `polypus.qml.kernel_matrix`.
+    KernelMatrix,
 }
 
 impl Entry {
     /// The function name its argument errors show (`train() missing …`):
-    /// `qml.train` and `qml.predict` are `train` and `predict` in Python.
+    /// `qml.train` and `qml.predict` are `train` and `predict` in Python, and
+    /// a method is its own name.
     fn name(self) -> &'static str {
         match self {
             Entry::Run => "run_quantum_circuit",
             Entry::Train | Entry::QmlTrain => "train",
-            Entry::QmlPredict => "predict",
+            Entry::QmlPredict | Entry::TrainedPredict => "predict",
+            Entry::ModelFit => "fit",
+            Entry::TrainedRun => "run",
+            Entry::Expval => "expval",
+            Entry::Jacobian => "jacobian",
+            Entry::Vjp => "vjp",
+            Entry::KernelMatrix => "kernel_matrix",
         }
     }
 
@@ -94,8 +118,15 @@ impl Entry {
     /// on the string path, and `id` is the caller's.
     fn trains(self) -> bool {
         match self {
-            Entry::Train | Entry::QmlTrain => true,
-            Entry::Run | Entry::QmlPredict => false,
+            Entry::Train | Entry::QmlTrain | Entry::ModelFit => true,
+            Entry::Run
+            | Entry::QmlPredict
+            | Entry::TrainedPredict
+            | Entry::TrainedRun
+            | Entry::Expval
+            | Entry::Jacobian
+            | Entry::Vjp
+            | Entry::KernelMatrix => false,
         }
     }
 
@@ -107,24 +138,48 @@ impl Entry {
         match self {
             Entry::Run => Some("run"),
             Entry::QmlPredict => Some("predict"),
-            Entry::Train | Entry::QmlTrain => None,
+            Entry::TrainedPredict | Entry::TrainedRun => Some("qml"),
+            Entry::Expval => Some("qml_expval"),
+            Entry::Jacobian => Some("qml_jacobian"),
+            Entry::Vjp => Some("qml_vjp"),
+            Entry::KernelMatrix => Some("qml_kernel_matrix"),
+            Entry::Train | Entry::QmlTrain | Entry::ModelFit => None,
         }
     }
 
-    /// Why a Qiskit circuit cannot run on the native backend here.
+    /// Why a Qiskit circuit cannot run on the native backend here. The
+    /// native QML entry points run only native circuits and never call
+    /// [`reject_foreign_circuit`], so they never show it; they name
+    /// `run_quantum_circuit`'s message only to keep the `match` exhaustive.
     fn native_rejection(self) -> &'static str {
         match self {
-            Entry::Run => NATIVE_REJECTS_QISKIT,
+            Entry::Run
+            | Entry::ModelFit
+            | Entry::TrainedPredict
+            | Entry::TrainedRun
+            | Entry::Expval
+            | Entry::Jacobian
+            | Entry::Vjp
+            | Entry::KernelMatrix => NATIVE_REJECTS_QISKIT,
             Entry::Train => TRAIN_NATIVE_REJECTS_QISKIT,
             Entry::QmlTrain => QML_TRAIN_NATIVE,
             Entry::QmlPredict => QML_PREDICT_NATIVE,
         }
     }
 
-    /// Why a Qiskit circuit cannot run on QMIO here.
+    /// Why a Qiskit circuit cannot run on QMIO here. As for
+    /// [`native_rejection`](Self::native_rejection), the native QML entry
+    /// points never show it.
     fn qmio_rejection(self) -> &'static str {
         match self {
-            Entry::Run => QMIO_REJECTS_QISKIT,
+            Entry::Run
+            | Entry::ModelFit
+            | Entry::TrainedPredict
+            | Entry::TrainedRun
+            | Entry::Expval
+            | Entry::Jacobian
+            | Entry::Vjp
+            | Entry::KernelMatrix => QMIO_REJECTS_QISKIT,
             Entry::Train => TRAIN_QMIO_REJECTS_QISKIT,
             Entry::QmlTrain | Entry::QmlPredict => QMIO_REJECTS_QML,
         }
@@ -177,9 +232,11 @@ pub(super) fn select(entry: Entry, args: TargetArgs<'_, '_>) -> PyResult<Selecti
 /// resolved with.
 pub(super) struct CheckedArguments {
     /// The prefix of the run id, which [`unique_id`](super::seeds::unique_id)
-    /// suffixes with a UUID: the caller's `id` when training,
-    /// `run_{n_qpus}_{infrastructure}` for `run_quantum_circuit` and
-    /// `predict_{n_qpus}_{infrastructure}` for `qml.predict`.
+    /// suffixes with a UUID: the caller's `id` when training, else
+    /// `{label}_{n_qpus}_{infrastructure}`, the label being `run` for
+    /// `run_quantum_circuit`, `predict` for `qml.predict`, `qml` for
+    /// `TrainedModel.predict` and `run`, and `qml_expval`, `qml_jacobian`,
+    /// `qml_vjp` and `qml_kernel_matrix` for the primitives.
     pub(super) id: String,
     pub(super) shots: u32,
     pub(super) n_qpus: u32,
@@ -489,9 +546,22 @@ mod tests {
     /// from its own label.
     #[test]
     fn an_entry_point_generates_its_id_exactly_when_it_does_not_train() {
-        for entry in [Entry::Run, Entry::Train, Entry::QmlTrain, Entry::QmlPredict] {
+        for entry in [
+            Entry::Run,
+            Entry::Train,
+            Entry::QmlTrain,
+            Entry::QmlPredict,
+            Entry::ModelFit,
+            Entry::TrainedPredict,
+            Entry::TrainedRun,
+            Entry::Expval,
+            Entry::Jacobian,
+            Entry::Vjp,
+            Entry::KernelMatrix,
+        ] {
             assert_eq!(entry.id_label().is_none(), entry.trains(), "{entry:?}");
         }
+        assert!(Entry::ModelFit.trains());
     }
 
     /// The run id's prefix: the caller's `id` when training, checked after
@@ -533,6 +603,33 @@ mod tests {
             err.to_string(),
             "TypeError: train() missing 1 required positional argument: 'id'"
         );
+
+        // The native QML entry points (#615): the prefixes `TrainedModel` and
+        // the primitives generated before, and `Model.fit`'s own `id`.
+        let local = selection(Entry::TrainedPredict, None, Some("local"), "polypus");
+        for entry in [Entry::TrainedPredict, Entry::TrainedRun] {
+            assert_eq!(
+                id_of(entry, &local, 8, 1, None).unwrap(),
+                "qml_1_local",
+                "{entry:?}"
+            );
+        }
+        let cunqa = selection(Entry::Expval, None, Some("cunqa"), "aer");
+        for (entry, prefix) in [
+            (Entry::Expval, "qml_expval_2_cunqa"),
+            (Entry::Jacobian, "qml_jacobian_2_cunqa"),
+            (Entry::Vjp, "qml_vjp_2_cunqa"),
+            (Entry::KernelMatrix, "qml_kernel_matrix_2_cunqa"),
+        ] {
+            assert_eq!(id_of(entry, &cunqa, 8, 2, None).unwrap(), prefix);
+        }
+        let fit = selection(Entry::ModelFit, None, Some("local"), "polypus");
+        assert_eq!(
+            id_of(Entry::ModelFit, &fit, 8, 1, Some("qml")).unwrap(),
+            "qml"
+        );
+        let err = id_of(Entry::ModelFit, &fit, 8, 1, Some("a b")).expect_err("a space is rejected");
+        crate::exceptions::tests::assert_configuration_error(&err, "invalid character ' '");
     }
 
     /// `qml.train` and `qml.predict` call [`backend_config`], which calibrates
