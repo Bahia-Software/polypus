@@ -117,6 +117,10 @@ pub struct CunqaBackend {
     /// and the call's index (contract C-7). QPU `k` of a call runs with
     /// [`qpu_seed`]`(call seed, k)`.
     seeds: CallSeeds,
+    /// The name the QPUs were raised under, which every call runs on: the
+    /// `id` of the run that built the backend, not that of each call, which
+    /// differ when a `polypus.Scheduler` shares the backend (#437).
+    family_id: String,
 }
 
 /// The seed CUNQA runs QPU `qpu` of a call with, from the call's seed `c`
@@ -190,7 +194,9 @@ impl CunqaBackend {
                 let module = PyModule::import(py, "polypus_python").map_err(crate::seam_error)?;
                 let kwargs = PyDict::new(py);
                 let conv = |e: PyErr| BackendError::Conversion(e.to_string());
-                kwargs.set_item("family_id", &config.id).map_err(conv)?;
+                kwargs
+                    .set_item("family_id", &self.family_id)
+                    .map_err(conv)?;
                 kwargs.set_item("qcs", qcs_pylist).map_err(conv)?;
                 kwargs.set_item("shots", config.shots).map_err(conv)?;
                 // Where this call's circuits start among the family's QPUs, so the
@@ -356,6 +362,7 @@ impl CunqaBackend {
             transpiler: Box::new(IdentityTranspiler),
             release,
             seeds: CallSeeds::new(),
+            family_id: id.to_owned(),
         })
     }
 
@@ -373,6 +380,7 @@ impl CunqaBackend {
             transpiler: Box::new(IdentityTranspiler),
             release,
             seeds: CallSeeds::new(),
+            family_id: String::new(),
         }
     }
 }

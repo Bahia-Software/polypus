@@ -13,6 +13,7 @@ use super::options::OptionsArg;
 use super::prepare::{self, Entry, TargetArgs};
 use super::results::{counts_to_pydict, counts_to_pylist, RunResult};
 use super::seeds::{seed_or_entropy, unique_id};
+use super::session::Session;
 use super::{call_trace, python_log, python_version};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
@@ -117,15 +118,21 @@ use crate::orchestration::RunCircuitFlow;
 /// `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` given at
 /// all, or `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` is required.
+///
+/// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
+/// backend the call runs on, used instead of `target`, the strings, the
+/// provider arguments and `options`. `n_qpus` defaults to the scheduler's,
+/// or 1 without one; next to a scheduler, another value raises
+/// `ConfigurationError`.
 // `infrastructure`/`nodes`/`cores_per_qpu` are `None` at runtime so an
 // explicit value next to `target=` is seen; `text_signature` shows their
 // defaults (`"local"`, 1, 2) and must name the same parameters, in order.
-#[pyfunction(signature=(qc, *, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, trace=None, target=None), text_signature = "(qc, *, shots, infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, trace=None, target=None)")]
+#[pyfunction(signature=(qc, *, shots, infrastructure=None, n_qpus=None, nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, trace=None, target=None, scheduler=None), text_signature = "(qc, *, shots, infrastructure=\"local\", n_qpus=None, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, trace=None, target=None, scheduler=None)")]
 pub fn run_quantum_circuit<'py>(
     qc: Bound<'py, PyAny>,
     shots: UnsignedArg<u32>,
     infrastructure: Option<String>,
-    n_qpus: UnsignedArg<u32>,
+    n_qpus: Option<UnsignedArg<u32>>,
     nodes: Option<UnsignedArg<u32>>,
     cores_per_qpu: Option<UnsignedArg<u32>>,
     sim_method: &str,
@@ -137,21 +144,29 @@ pub fn run_quantum_circuit<'py>(
     walltime: Option<String>,
     trace: Option<PathBuf>,
     target: Option<Bound<'py, PyAny>>,
+    scheduler: Option<Bound<'py, Session>>,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
     let start = Instant::now();
-    let selection = prepare::select(TargetArgs {
-        target: target.as_ref(),
-        infrastructure,
-        backend,
-        sim_method,
-        noise_model,
-        fusion,
-        nodes,
-        cores_per_qpu,
-        walltime,
-    })?;
+    let session = scheduler.as_ref().map(Bound::get);
+    let n_qpus = prepare::call_qpus(n_qpus, session)?;
+    let selection = prepare::select_on(
+        qc.py(),
+        session,
+        TargetArgs {
+            target: target.as_ref(),
+            infrastructure,
+            backend,
+            sim_method,
+            noise_model,
+            fusion,
+            nodes,
+            cores_per_qpu,
+            walltime,
+        },
+        options.is_some(),
+    )?;
     let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
     // Entry-point trace carrying the full circuit `Debug` repr on every call:
     // large and high-volume, so it stays at `debug` rather than the default log.
@@ -231,6 +246,9 @@ pub fn run_quantum_circuit<'py>(
     // the GIL is released; a path that cannot be created leaves the run
     // untraced.
     let py = qc.py();
+    // The scheduler's backend, built here on its first use, or `None` for a
+    // backend of the call's own.
+    let lease = session.map(|session| session.lease(py)).transpose()?;
     let header = TraceHeader {
         flow: TraceFlow::RunCircuit,
         id: id.clone(),
@@ -264,7 +282,7 @@ pub fn run_quantum_circuit<'py>(
             } else {
                 Some(Arc::new(ShotDistributingPlanner::new(n_qpus)))
             };
-            let scheduler = prepare::scheduler(&config, planner)?;
+            let scheduler = prepare::scheduler(&config, planner, lease.as_ref())?;
             // A Ctrl+C during the run aborts it: the token carries the
             // `check_signals`-backed interrupt guard the pyo3-free planner calls
             // between waves and, from the main thread, every 25 ms during a QMIO
@@ -278,7 +296,9 @@ pub fn run_quantum_circuit<'py>(
                 },
                 &interruptible_token(),
             );
-            scheduler.close();
+            if lease.is_none() {
+                scheduler.close();
+            }
             out
         });
     // A failed run, creating its backend included, closes the trace with the
@@ -336,13 +356,14 @@ mod tests {
             qc,
             UnsignedArg::of(500),
             Some("local".to_string()),
-            UnsignedArg::of(1),
+            Some(UnsignedArg::of(1)),
             Some(UnsignedArg::of(1)),
             Some(UnsignedArg::of(2)),
             "automatic",
             None,
             "polypus",
             seed.map(UnsignedArg::of),
+            None,
             None,
             None,
             None,
@@ -408,13 +429,14 @@ mod tests {
                 qc,
                 UnsignedArg::of(100),
                 Some("local".to_string()),
-                UnsignedArg::of(1),
+                Some(UnsignedArg::of(1)),
                 Some(UnsignedArg::of(1)),
                 Some(UnsignedArg::of(2)),
                 "automatic",
                 None,
                 "polypus",
                 Some(UnsignedArg::of(7)),
+                None,
                 None,
                 None,
                 None,
@@ -461,13 +483,14 @@ mod tests {
                     qc,
                     UnsignedArg::of(100),
                     Some("local".to_string()),
-                    UnsignedArg::of(1),
+                    Some(UnsignedArg::of(1)),
                     Some(UnsignedArg::of(1)),
                     Some(UnsignedArg::of(2)),
                     "automatic",
                     None,
                     "polypus",
                     Some(UnsignedArg::of(7)),
+                    None,
                     None,
                     None,
                     None,
@@ -530,7 +553,7 @@ mod tests {
                     qc,
                     UnsignedArg::of(8),
                     target.is_none().then(|| "qmio".to_string()),
-                    UnsignedArg::of(1),
+                    Some(UnsignedArg::of(1)),
                     None,
                     None,
                     "automatic",
@@ -542,6 +565,7 @@ mod tests {
                     None,
                     None,
                     target,
+                    None,
                 )
                 .expect("the stand-in runs the circuit");
                 let bound = result.bind(py);
@@ -581,13 +605,14 @@ mod tests {
                 qc,
                 UnsignedArg::of(100),
                 Some("qmio".to_string()),
-                UnsignedArg::of(1),
+                Some(UnsignedArg::of(1)),
                 Some(UnsignedArg::of(1)),
                 Some(UnsignedArg::of(2)),
                 "automatic",
                 None,
                 "aer",
                 Some(UnsignedArg::of(3)),
+                None,
                 None,
                 None,
                 None,

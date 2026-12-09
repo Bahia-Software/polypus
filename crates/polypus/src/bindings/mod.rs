@@ -35,6 +35,7 @@ mod results;
 pub mod rotosolve;
 mod run;
 mod seeds;
+mod session;
 pub mod spsa;
 mod targets;
 #[cfg(test)]
@@ -112,6 +113,7 @@ pub fn polypus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CachedCost>()?;
     m.add_class::<SampleCost>()?;
     targets::register(m)?;
+    m.add_class::<session::Session>()?;
     m.add_function(wrap_pyfunction!(train, m)?)?;
     m.add_function(wrap_pyfunction!(run_quantum_circuit, m)?)?;
     m.add_function(wrap_pyfunction!(statevector, m)?)?;
