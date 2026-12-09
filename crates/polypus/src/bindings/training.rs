@@ -16,12 +16,12 @@ use super::optimizer::{
     validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
-use super::prepare::{self, Entry, TargetArgs};
+use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{finish_optimization, log_training_start};
 use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
 use super::session::Session;
 use super::{call_trace, python_log, python_version};
-use crate::evaluation::{CircuitSource, OracleErrorSlot, VqcOracleFactory};
+use crate::evaluation::{OracleErrorSlot, VqcOracleFactory};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::InfrastructureError;
@@ -29,6 +29,13 @@ use crate::orchestration::trace::{TraceFlow, TraceHeader};
 use crate::orchestration::TrainFlow;
 
 /// Unified entry point: train a variational quantum circuit with a chosen optimizer.
+///
+/// Every argument after `method` is keyword-only; `shots`,
+/// `expectation_function` and `id` are required. `dimensions` (default `None`)
+/// is the number of the circuit's free parameters, which the optimizer
+/// searches: given, it must be that number, or `polypus.ConfigurationError` is
+/// raised before anything runs. `backend` is read as in
+/// [`run_quantum_circuit`], `"auto"` included.
 ///
 /// `method` must be an instance of `DE`, `PSO`, `QNG`, `CMAES`, `Adam`, `SPSA`,
 /// `Rotosolve`, or `External`. Rotosolve trains only a circuit whose every
@@ -164,9 +171,7 @@ use crate::orchestration::TrainFlow;
 /// ```ignore
 ///     result = polypus.train(
 ///         qc, polypus.DE(generations=200, population_size=50),
-///         shots=1024, n_qpus=1, dimensions=4,
-///         expectation_function=my_cost,
-///         infrastructure="local", nodes=1, cores_per_qpu=2, id="run1"
+///         shots=1024, expectation_function=my_cost, id="run1",
 ///     )
 /// ```
 ///
@@ -175,8 +180,8 @@ use crate::orchestration::TrainFlow;
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` given at
 /// all, or `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` (with `nodes` and
-/// `cores_per_qpu`) is required.
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to
+/// `"local"`.
 ///
 /// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
 /// backend the training runs on, used instead of `target`, the strings, the
@@ -215,7 +220,7 @@ pub fn train<'py>(
     let start = Instant::now();
     let session = scheduler.as_ref().map(Bound::get);
     let n_qpus = prepare::call_qpus(n_qpus, session)?;
-    let selection = prepare::select_on(
+    let mut selection = prepare::select_on(
         qc.py(),
         session,
         TargetArgs {
@@ -253,13 +258,13 @@ pub fn train<'py>(
     validate_method(&method, dimensions, initial_point.as_deref())?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
-    // The native statevector backend runs pure-Rust circuits only, and QMIO
-    // serialises GIL-free: neither can read a Qiskit template, which only the
-    // interpreter can.
-    prepare::reject_foreign_circuit(
+    // `backend="auto"` is chosen by the template; then the native statevector
+    // backend, which runs pure-Rust circuits only, and QMIO, which serialises
+    // GIL-free, refuse a Qiskit template, which only the interpreter can read.
+    prepare::place_circuit(
         Entry::Train,
-        &selection,
-        matches!(circuit_source, CircuitSource::Qiskit(_)),
+        &mut selection,
+        CircuitKind::of_source(&circuit_source),
     )?;
     // Rotosolve's step is exact only on single-frequency circuits: checked
     // before any backend, and so any CUNQA allocation, exists.
@@ -311,6 +316,7 @@ pub fn train<'py>(
         &effective_id,
         &infrastructure,
         &backend,
+        manifest.program_format,
         n_qpus,
         shots,
         effective_seed,

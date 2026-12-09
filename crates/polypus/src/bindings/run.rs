@@ -10,8 +10,8 @@ use super::backend_config::checked_seed;
 use super::extract::{extract_bound_circuit, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::options::OptionsArg;
-use super::prepare::{self, Entry, TargetArgs};
-use super::results::{counts_to_pydict, counts_to_pylist, RunResult};
+use super::prepare::{self, CircuitKind, Entry, TargetArgs};
+use super::results::{counts_to_pydict, counts_to_pylist, program_format_field, RunResult};
 use super::seeds::{seed_or_entropy, unique_id};
 use super::session::Session;
 use super::{call_trace, python_log, python_version};
@@ -26,9 +26,14 @@ use crate::orchestration::RunCircuitFlow;
 /// Function to run a quantum circuit called from Python.
 ///
 /// `qc` may be a Qiskit `QuantumCircuit`, a `polypus.Circuit` (fully bound),
-/// or an OpenQASM 2.0 string. The meaning of `backend` depends on
-/// `infrastructure`: for `"local"` it selects the device — `"aer"` (default)
-/// or the pure-Rust `"polypus"` statevector simulator; for `"qmio"` it
+/// or an OpenQASM 2.0 string. Every argument after `qc` is keyword-only, and
+/// only `shots` is required: without the others the run is local, on one QPU,
+/// with Aer. The meaning of `backend` depends on `infrastructure`: for
+/// `"local"` it selects the device — `"aer"` (default), the pure-Rust
+/// `"polypus"` statevector simulator, or `"auto"`, the native simulator for a
+/// `polypus.Circuit` unless a `noise_model` or a `sim_method` other than
+/// `"automatic"` is given, Aer otherwise (on any other infrastructure
+/// `"auto"` is the default, `"aer"`); for `"qmio"` it
 /// instead selects the program format submitted to the QPU (`"openqasm"`
 /// (default), `"qir"`, or `"qir_bitcode"`); for `"cunqa"`, whose QPUs run Aer,
 /// it must be `"aer"` (default) or `"AerSimulator"`. Any other value, or a
@@ -69,7 +74,10 @@ use crate::orchestration::RunCircuitFlow;
 /// Returns a [`RunResult`] carrying the counts — `counts`, always a
 /// `list[dict]` with one dict per QPU replica, and `merged_counts`, their total as
 /// one `dict` — plus a manifest (`id`, effective `seed`, `backend`,
-/// `infrastructure`) for logging and replay.
+/// `program_format`, `infrastructure`) for logging and replay. `backend` is the
+/// device: the one `"auto"` chose, or `"qmio"` on QMIO, where
+/// `program_format` is the format sent (`None` elsewhere); a QMIO run is
+/// replayed with `backend=program_format`.
 ///
 /// `fusion` applies only to `backend="polypus"`, the one backend that fuses
 /// gates. Omit it (the default) and each backend does its own thing — the
@@ -117,7 +125,7 @@ use crate::orchestration::RunCircuitFlow;
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` given at
 /// all, or `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` is required.
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to `"local"`.
 ///
 /// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
 /// backend the call runs on, used instead of `target`, the strings, the
@@ -151,7 +159,7 @@ pub fn run_quantum_circuit<'py>(
     let start = Instant::now();
     let session = scheduler.as_ref().map(Bound::get);
     let n_qpus = prepare::call_qpus(n_qpus, session)?;
-    let selection = prepare::select_on(
+    let mut selection = prepare::select_on(
         qc.py(),
         session,
         TargetArgs {
@@ -177,10 +185,10 @@ pub fn run_quantum_circuit<'py>(
     let checked = prepare::check_arguments(Entry::Run, &selection, &shots, &n_qpus, None)?;
     let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     let bound_qc = extract_bound_circuit(&qc)?;
-    // The native backend and the QMIO path read circuits in Rust (GIL-free) and
-    // cannot read a Qiskit QuantumCircuit, whose gates are only accessible via
-    // Python.
-    prepare::reject_foreign_circuit(Entry::Run, &selection, bound_qc.is_foreign())?;
+    // `backend="auto"` is chosen by the circuit; then the native backend and the
+    // QMIO path, which read circuits in Rust (GIL-free), refuse a Qiskit
+    // QuantumCircuit, whose gates are only accessible via Python.
+    prepare::place_circuit(Entry::Run, &mut selection, CircuitKind::of_bound(&bound_qc))?;
     // An explicit seed within a `u64` (C-11), checked before `qmio` refuses one.
     let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Resolve the shot-sampling seed. Every simulated backend (native, Aer,
@@ -221,7 +229,7 @@ pub fn run_quantum_circuit<'py>(
     )?;
     // From here `backend` is the device the run reports (C-7): `"qmio"` on
     // QMIO, whose program format goes in `program_format`.
-    let backend = manifest.backend;
+    let (backend, program_format) = (manifest.backend, manifest.program_format);
     let config = prepare::execution_config(
         id.clone(),
         shots,
@@ -234,8 +242,9 @@ pub fn run_quantum_circuit<'py>(
     // (the circuit itself stays in the `debug!` above): enough to see what ran
     // where, and with which seed to replay it.
     log::info!(
-        "run {id} starting: infrastructure={infrastructure}, backend={backend}, \
-         n_qpus={n_qpus}, shots={shots}, seed={effective_seed:?}"
+        "run {id} starting: infrastructure={infrastructure}, backend={backend}{}, \
+         n_qpus={n_qpus}, shots={shots}, seed={effective_seed:?}",
+        program_format_field(program_format),
     );
     // The call trace (contract C-12), if `trace` names a path or
     // `POLYPUS_CALL_TRACE` a directory (where the file is named after `id`,
@@ -330,7 +339,7 @@ pub fn run_quantum_circuit<'py>(
                 id,
                 seed: effective_seed,
                 backend,
-                program_format: manifest.program_format.map(str::to_owned),
+                program_format: program_format.map(str::to_owned),
                 infrastructure,
             },
         )
@@ -546,6 +555,10 @@ mod tests {
                     .collect())
             }
         }
+        // The built-in names first, so a later `register_builtin_backends`
+        // (every `create_backend` calls it) finds `"qmio"` taken and keeps
+        // the stand-in.
+        crate::infrastructure::register_builtin_backends();
         register_backend("qmio", |_ctx: &BackendBuildContext| {
             Ok(Arc::new(AllZeros) as Arc<dyn QuantumBackend>)
         });

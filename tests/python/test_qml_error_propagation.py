@@ -175,11 +175,18 @@ def _assert_kept_as(info, cls):
     assert not isinstance(info.value, polypus.PolypusError)
 
 
+def _empty_ansatz():
+    from qiskit import QuantumCircuit
+
+    return QuantumCircuit(2)
+
+
 _QISKIT_FAILURES = {
     # compose_qml_template: the ansatz is wider than the feature map.
-    "compose": (_wide_ansatz, [[0.0, 0.0]]),
-    # bind_feature_rows: Qiskit rejects a complex feature value.
-    "feature_row": (lambda: _picky_ansatz(), [[1j, 0.0]]),
+    "compose": (_feature_map, _wide_ansatz, [[0.0, 0.0]]),
+    # bind_feature_rows: a feature-map gate refuses a real feature value (a
+    # complex one is refused before Qiskit sees it, #638).
+    "feature_row": (lambda: _picky_ansatz(name="x"), _empty_ansatz, [[0.5]]),
 }
 
 
@@ -187,9 +194,9 @@ _QISKIT_FAILURES = {
 def test_qml_train_qiskit_preparation_error_is_evaluation_error(case):
     import polypus
 
-    ansatz, rows = _QISKIT_FAILURES[case]
+    feature_map, ansatz, rows = _QISKIT_FAILURES[case]
     with pytest.raises(polypus.EvaluationError) as info:
-        _qml_train(_feature_map(), ansatz(), rows)
+        _qml_train(feature_map(), ansatz(), rows)
     _assert_wraps_circuit_error(info)
 
 
@@ -197,11 +204,90 @@ def test_qml_train_qiskit_preparation_error_is_evaluation_error(case):
 def test_qml_predict_qiskit_preparation_error_is_evaluation_error(case):
     import polypus
 
-    ansatz, rows = _QISKIT_FAILURES[case]
+    feature_map, ansatz, rows = _QISKIT_FAILURES[case]
     ansatz = ansatz()
     with pytest.raises(polypus.EvaluationError) as info:
-        _qml_predict(_feature_map(), ansatz, rows, [0.1] * len(ansatz.parameters))
+        _qml_predict(feature_map(), ansatz, rows, [0.1] * len(ansatz.parameters))
     _assert_wraps_circuit_error(info)
+
+
+@pytest.mark.parametrize("entry", ["train", "predict"])
+def test_every_row_is_checked_before_any_is_bound(entry):
+    """Contract C-8 (#638): the feature map refuses every bound value, so binding
+    the valid row 0 before checking row 1 would raise ``EvaluationError``; the
+    complex value of row 1 is refused first."""
+    import polypus
+
+    feature_map = _picky_ansatz(name="x")
+    rows = [[0.5], [1j]]
+    name = "x_train" if entry == "train" else "x"
+    with pytest.raises(TypeError, match=rf"^{name}\[1\]\[0\] is 1j, a complex") as info:
+        if entry == "train":
+            _qml_train(feature_map, _empty_ansatz(), rows)
+        else:
+            _qml_predict(feature_map, _empty_ansatz(), rows, [])
+    assert not isinstance(info.value, polypus.PolypusError)
+
+
+class _FloatRaises:
+    """A feature value whose ``__float__`` raises ``error``."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __float__(self):
+        raise self.error("from __float__")
+
+
+def _run_rows(entry, feature_map, rows):
+    if entry == "train":
+        return _qml_train(feature_map, _empty_ansatz(), rows)
+    return _qml_predict(feature_map, _empty_ansatz(), rows, [])
+
+
+@pytest.mark.parametrize("raised", [LookupError, KeyboardInterrupt])
+@pytest.mark.parametrize("entry", ["train", "predict"])
+def test_an_exception_from_float_propagates_unchanged(entry, raised):
+    """Contract C-8 (#638): only a ``TypeError``, ``ValueError`` or
+    ``OverflowError`` from ``float()`` means "not a float"; whatever else a
+    custom ``__float__`` raises is the caller's. The feature map refuses every
+    bound value, so a value let through to Qiskit would be an
+    ``EvaluationError`` instead."""
+    with pytest.raises(raised, match="^from __float__$") as info:
+        _run_rows(entry, _picky_ansatz(name="x"), [[_FloatRaises(raised)]])
+    assert type(info.value) is raised
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["abc", 10**400, _FloatRaises(ValueError)],
+    ids=["str", "int_too_large", "float_raises_value_error"],
+)
+@pytest.mark.parametrize("entry", ["train", "predict"])
+def test_a_value_that_does_not_read_as_a_float_is_left_to_qiskit(
+    monkeypatch, entry, value
+):
+    """Contract C-8 (#638): a value ``float()`` refuses with ``TypeError``,
+    ``OverflowError`` or ``ValueError`` is not polypus's to judge; it reaches
+    Qiskit's ``assign_parameters`` as it is. Qiskit's own reaction to such a
+    value differs across versions, so a spy stands in for the binding: it
+    records the value and refuses it with a ``CircuitError`` of its own."""
+    import polypus
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.exceptions import CircuitError
+
+    bound = []
+
+    def spy(self, parameters, *args, **kwargs):
+        bound.extend(parameters.values())
+        raise CircuitError("spy refuses")
+
+    monkeypatch.setattr(QuantumCircuit, "assign_parameters", spy)
+    with pytest.raises(polypus.EvaluationError) as info:
+        _run_rows(entry, _picky_ansatz(name="x"), [[value]])
+    _assert_wraps_circuit_error(info, "spy refuses")
+    assert len(bound) == 1
+    assert bound[0] is value
 
 
 def test_qml_predict_weight_binding_error_is_evaluation_error():

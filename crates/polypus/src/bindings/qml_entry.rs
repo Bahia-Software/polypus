@@ -3,13 +3,14 @@
 
 use std::time::Instant;
 
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyDict, PyModule};
+use pyo3::types::{IntoPyDict, PyDict};
 
 use super::backend_config::{checked_seed, resolved_dimensions};
 use super::callback::validate_callback;
 use super::extract::{
-    extract_cost_observable, extract_labels, extract_supervised_objective, UnsignedArg,
+    extract_cost_observable, extract_labels, extract_supervised_objective, RealReader, UnsignedArg,
 };
 use super::interrupt::interruptible_token;
 use super::observable::SampleCost;
@@ -18,7 +19,7 @@ use super::optimizer::{
     validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
-use super::prepare::{self, Entry, TargetArgs};
+use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
 use super::session::Session;
@@ -54,11 +55,23 @@ fn compose_qml_template<'py>(
 /// Bind each row of `rows` by name to the feature-map parameters of `template`,
 /// one circuit per row. The binding is partial: the ansatz parameters stay free.
 ///
-/// A row whose length differs from `len(feature_map.parameters)` is a
-/// `ValueError` naming `rows_name` and the 0-based row (contract C-8); zipping
-/// would otherwise drop extra features or leave some unbound. A Qiskit exception
-/// from binding a row (a value Qiskit rejects, such as a complex number) is
-/// raised as `polypus.EvaluationError`, chaining the original (issue #218).
+/// Every row is checked before any is bound (contract C-8), each in turn: a row
+/// whose length differs from `len(feature_map.parameters)` is a `ValueError`
+/// naming `rows_name` and the 0-based row, since zipping would otherwise drop
+/// extra features or leave some unbound; the values the row yields when
+/// iterated are counted too, reading at most one more than the feature map
+/// expects (so an endless row is refused as well), so a `__len__` that
+/// disagrees with them is the same `ValueError`; then a complex value, whatever
+/// its imaginary part, is the `TypeError` of [`RealReader`] naming it as
+/// `rows_name[r][c]`; then a value that reads as a float but is not finite is a
+/// `ValueError` naming it the same way. `rows` is iterated once and each row's
+/// values are read once, so what is checked is what is bound, and a generator
+/// of rows is fine. The values reach Qiskit as they are: one that does not read
+/// as a float (a `str`, an unbound `ParameterExpression`, an `int` too large for
+/// one: `float()` raises `TypeError`, `ValueError` or `OverflowError`) is left to
+/// Qiskit, and any other exception its `__float__` raises propagates unchanged.
+/// A Qiskit exception from binding a row (a value a gate refuses) is raised as
+/// `polypus.EvaluationError`, chaining the original (issue #218).
 fn bind_feature_rows<'py>(
     template: &Bound<'py, PyAny>,
     feature_map: &Bound<'py, PyAny>,
@@ -66,37 +79,87 @@ fn bind_feature_rows<'py>(
     rows_name: &str,
 ) -> PyResult<Vec<Py<PyAny>>> {
     let py = template.py();
-    let fm_params = feature_map.getattr("parameters")?;
-    let builtins = PyModule::import(py, "builtins")?;
-    let fm_params_list = builtins.call_method1("list", (&fm_params,))?;
-    let kwargs_assign = [("inplace", false)].into_py_dict(py)?;
-    let fm_len = fm_params_list.len()?;
-    let mut circuits: Vec<Py<PyAny>> = Vec::new();
+    let fm_params: Vec<Bound<'py, PyAny>> = feature_map
+        .getattr("parameters")?
+        .try_iter()?
+        .collect::<PyResult<_>>()?;
+    let fm_len = fm_params.len();
+    let reader = RealReader::new(py)?;
+    let wrong_width = |row_idx: usize, features: &dyn std::fmt::Display| {
+        crate::exceptions::configuration_error(format!(
+            "{rows_name} row {row_idx} has {features} features, but feature_map expects \
+             {fm_len} (len(feature_map.parameters))"
+        ))
+    };
+    let mut checked_rows: Vec<Vec<Bound<'py, PyAny>>> = Vec::new();
     for (row_idx, row_result) in rows.try_iter()?.enumerate() {
         let row = row_result?;
         let row_len = row.len()?;
         if row_len != fm_len {
-            return Err(crate::exceptions::configuration_error(format!(
-                "{rows_name} row {row_idx} has {row_len} features, but feature_map expects \
-                 {fm_len} (len(feature_map.parameters))"
-            )));
+            return Err(wrong_width(row_idx, &row_len));
         }
-        let param_dict = PyDict::new(py);
-        for (param, val) in fm_params_list.try_iter()?.zip(row.try_iter()?) {
-            param_dict.set_item(param?, val?)?;
+        // A `__len__` that disagrees with what the row yields. One value more
+        // than expected is enough to tell, and reading no further keeps an
+        // endless row from hanging or exhausting memory.
+        let values: Vec<Bound<'py, PyAny>> =
+            row.try_iter()?.take(fm_len + 1).collect::<PyResult<_>>()?;
+        if values.len() > fm_len {
+            return Err(wrong_width(row_idx, &format_args!("more than {fm_len}")));
         }
-        circuits.push(
-            template
+        if values.len() < fm_len {
+            return Err(wrong_width(row_idx, &values.len()));
+        }
+        for (col, value) in values.iter().enumerate() {
+            reader.refuse_complex(value, || format!("{rows_name}[{row_idx}][{col}]"))?;
+        }
+        for (col, value) in values.iter().enumerate() {
+            let number = match value.extract::<f64>() {
+                Ok(number) => number,
+                // A value that does not read as a float is Qiskit's to judge.
+                Err(err) if is_not_a_float(py, &err) => continue,
+                // Anything else a custom `__float__` raises is the caller's.
+                Err(err) => return Err(err),
+            };
+            if !number.is_finite() {
+                return Err(crate::exceptions::configuration_error(format!(
+                    "{rows_name}[{row_idx}][{col}] is {number}; every feature must be a \
+                     finite number"
+                )));
+            }
+        }
+        checked_rows.push(values);
+    }
+    let kwargs_assign = [("inplace", false)].into_py_dict(py)?;
+    checked_rows
+        .into_iter()
+        .map(|values| {
+            let param_dict = PyDict::new(py);
+            for (param, value) in fm_params.iter().zip(values) {
+                param_dict.set_item(param, value)?;
+            }
+            Ok(template
                 .call_method("assign_parameters", (&param_dict,), Some(&kwargs_assign))
                 .map_err(crate::exceptions::qiskit_error_to_evaluation_error)?
-                .unbind(),
-        );
-    }
-    Ok(circuits)
+                .unbind())
+        })
+        .collect()
+}
+
+/// Whether `err`, raised by `float()` on a feature value, means only that the
+/// value is not a float: `TypeError` (no `__float__`, or an unbound
+/// `ParameterExpression`), `ValueError` or `OverflowError` (an `int` too large).
+fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
+    err.is_instance_of::<PyTypeError>(py)
+        || err.is_instance_of::<PyValueError>(py)
+        || err.is_instance_of::<PyOverflowError>(py)
 }
 
 /// QML entry point: train a data-encoding VQC where `feature_map` encodes each
 /// training sample and `ansatz` holds the trainable weights.
+///
+/// Every argument after `method` is keyword-only; `shots`,
+/// `expectation_function` and `id` are required. `dimensions` (default `None`)
+/// is `len(ansatz.parameters)`; given, it must be that number (contract C-8).
 ///
 /// Internally, this function:
 /// 1. Composes `feature_map` and `ansatz` into a single circuit.
@@ -106,6 +169,11 @@ fn bind_feature_rows<'py>(
 ///    every candidate parameter vector θ the optimizer binds θ to all training
 ///    circuits, runs them, and averages the per-sample values into a single
 ///    fitness value (maximised).
+///
+/// Each row of `x_train` has exactly `len(feature_map.parameters)` values,
+/// each a real, finite number: a complex value (whatever its imaginary part) is
+/// a `TypeError` and a `NaN`/`inf` a `ValueError`, both naming
+/// `x_train[r][c]`, checked for every row before any is bound (contract C-8).
 ///
 /// # Labels (`y_train`)
 ///
@@ -204,9 +272,8 @@ fn bind_feature_rows<'py>(
 ///     result = polypus.qml.train(
 ///         feature_map, ansatz, X_train,
 ///         polypus.PSO(generations=50, population_size=20, bounds=(0, np.pi)),
-///         shots=1024, n_qpus=4, dimensions=12,
-///         expectation_function=correct,
-///         infrastructure="local", nodes=1, cores_per_qpu=2, id="qml_run",
+///         shots=1024, n_qpus=4,
+///         expectation_function=correct, id="qml_run",
 ///         y_train=y_train,
 ///     )
 /// ```
@@ -216,11 +283,11 @@ fn bind_feature_rows<'py>(
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `nodes`, `cores_per_qpu` or `walltime` given at all, or
 /// `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` (with `nodes` and
-/// `cores_per_qpu`) is required.
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to
+/// `"local"`.
 ///
 /// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
-/// backend the call runs on, used instead of `target`, the strings and the
+/// backend the call runs on, used instead of `target`, the strings, the
 /// provider arguments and `options`. `n_qpus` defaults to the scheduler's, or 1
 /// without one; next to a scheduler, another value raises
 /// `ConfigurationError`.
@@ -257,7 +324,7 @@ pub fn qml_train<'py>(
     let start = Instant::now();
     let session = scheduler.as_ref().map(Bound::get);
     let n_qpus = prepare::call_qpus(n_qpus, session)?;
-    let selection = prepare::select_on(
+    let mut selection = prepare::select_on(
         feature_map.py(),
         session,
         TargetArgs {
@@ -289,7 +356,7 @@ pub fn qml_train<'py>(
     // Qiskit path; the native statevector backend cannot consume a Qiskit
     // `QuantumCircuit`, and neither can QMIO. Accept `backend` for API symmetry
     // but reject both.
-    prepare::reject_foreign_circuit(Entry::QmlTrain, &selection, true)?;
+    prepare::place_circuit(Entry::QmlTrain, &mut selection, CircuitKind::Qiskit)?;
     // The optimizer searches a `dimensions`-wide vector and binds it to the
     // ansatz's free parameters; a mismatch surfaces later as a cryptic Qiskit
     // binding error inside the oracle. Omitted, it is the ansatz's count;
@@ -365,7 +432,7 @@ pub fn qml_train<'py>(
     // an Aer variant here, which never fuses. Pass `None` (no fusion opinion)
     // rather than `Some(true)` — the latter would trip the "fusion=True on a
     // non-fusing backend" rejection for a value the caller never chose.
-    // `reject_foreign_circuit` above refused every native selection, so this
+    // `place_circuit` above refused every native selection, so this
     // never calibrates the native threshold (pinned by `prepare`'s
     // `every_selection_that_resolves_to_the_native_backend_names_it`).
     let (backend_config, manifest) = prepare::backend_config(
@@ -408,6 +475,7 @@ pub fn qml_train<'py>(
         &effective_id,
         &infrastructure,
         &backend,
+        manifest.program_format,
         n_qpus,
         shots,
         effective_seed,
@@ -454,16 +522,18 @@ pub fn qml_train<'py>(
 /// Batched QML inference: run a trained `qml.train` model on every row of `x` in
 /// one scheduled run, returning a [`RunResult`] whose `counts` holds one dict per
 /// row, in row order, and whose `merged_counts` is `None` (the rows are distinct
-/// circuits, so summing them has no meaning).
+/// circuits, so summing them has no meaning). Every argument after `params` is
+/// keyword-only, and only `shots` is required.
 ///
 /// The circuits are built as in training: each row bound to the feature map, then
 /// `params` (typically `TrainResult.best_params`) bound positionally to the
 /// ansatz, as `QmlOracle` binds a candidate. With `n_qpus > 1` the rows are spread
 /// over the QPUs; one row's shots are never split. `seed` behaves as in
 /// `run_quantum_circuit` (contract C-7). The native backend and `qmio` are
-/// rejected, since the model is a Qiskit circuit. Row width, the number and
-/// finiteness of `params`, and a non-empty `x` are checked before anything runs
-/// (contract C-8).
+/// rejected, since the model is a Qiskit circuit. Row width, real, finite values
+/// of `x` (a complex one is a `TypeError`, a `NaN`/`inf` a `ValueError`, both
+/// naming `x[r][c]`), the number and finiteness of `params`, and a non-empty `x`
+/// are checked before anything runs (contract C-8).
 ///
 /// `nodes`, `cores_per_qpu` and `walltime` size the SLURM allocation and are
 /// consumed only by `infrastructure="cunqa"`, with the same rules as in
@@ -488,7 +558,7 @@ pub fn qml_train<'py>(
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `nodes`, `cores_per_qpu` or `walltime` given at all, or
 /// `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` is required.
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to `"local"`.
 ///
 /// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
 /// backend the call runs on, used instead of `target`, the strings and the
@@ -520,7 +590,7 @@ pub fn qml_predict<'py>(
     let start = Instant::now();
     let session = scheduler.as_ref().map(Bound::get);
     let n_qpus = prepare::call_qpus(n_qpus, session)?;
-    let selection = prepare::select_on(
+    let mut selection = prepare::select_on(
         feature_map.py(),
         session,
         TargetArgs {
@@ -541,7 +611,7 @@ pub fn qml_predict<'py>(
     let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     qml::reject_native_pieces("predict", &feature_map, &ansatz)?;
     // The model is a Qiskit circuit: neither the native backend nor QMIO runs it.
-    prepare::reject_foreign_circuit(Entry::QmlPredict, &selection, true)?;
+    prepare::place_circuit(Entry::QmlPredict, &mut selection, CircuitKind::Qiskit)?;
     // The weights must fill the ansatz exactly (contract C-8).
     let num_ansatz_params = ansatz.getattr("parameters")?.len()?;
     if params.len() != num_ansatz_params {

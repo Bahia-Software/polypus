@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyModule};
 
@@ -29,7 +29,8 @@ pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> CircuitSource {
 
 /// The free parameters of `train`'s `qc`, which `source` was read from: a
 /// `polypus.Circuit` counts its own, a Qiskit circuit is `len(qc.parameters)`.
-/// Anything without `parameters` is neither, a `TypeError`.
+/// Anything without `parameters` is neither, a `TypeError`; an error reading
+/// them propagates as itself.
 pub(super) fn circuit_parameter_count(
     qc: &Bound<'_, PyAny>,
     source: &CircuitSource,
@@ -37,13 +38,16 @@ pub(super) fn circuit_parameter_count(
     if let Some(count) = source.num_params() {
         return Ok(count);
     }
-    let Ok(parameters) = qc.getattr("parameters") else {
-        return Err(PyTypeError::new_err(format!(
-            "qc must be a polypus.Circuit or a Qiskit QuantumCircuit, got {}",
-            qc.get_type().name()?
-        )));
-    };
-    parameters.len()
+    match qc.getattr("parameters") {
+        Ok(parameters) => parameters.len(),
+        Err(err) if err.is_instance_of::<PyAttributeError>(qc.py()) => {
+            Err(PyTypeError::new_err(format!(
+                "qc must be a polypus.Circuit or a Qiskit QuantumCircuit, got {}",
+                qc.get_type().name()?
+            )))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Start of the `ValueError` message for a circuit with free parameters, the
@@ -196,8 +200,10 @@ pub(super) fn extract_supervised_objective(
 /// a NumPy array was taken cut while the same value in a list was a
 /// `TypeError` (#602). The refusal is a `TypeError` naming the value's
 /// position; a `bool`, Python's or NumPy's, is not complex and reads as 0
-/// or 1. Shared by every native QML reader of `x`, `y` and the cotangent, and
-/// by [`extract_labels`].
+/// or 1. Shared by every native QML reader of `x`, `y` and the cotangent, by
+/// [`extract_labels`], and by `qml.train`/`qml.predict`'s feature rows, which
+/// call [`refuse_complex`](Self::refuse_complex) alone and hand Qiskit the
+/// values as they are.
 pub(super) struct RealReader<'py> {
     complex: Bound<'py, PyAny>,
     real: Bound<'py, PyAny>,
@@ -214,7 +220,7 @@ impl<'py> RealReader<'py> {
 
     /// The `TypeError` naming `at` (as `x[0][1]`) when `value` is a complex
     /// number, before anything calls its `float()`.
-    fn refuse_complex(
+    pub(super) fn refuse_complex(
         &self,
         value: &Bound<'py, PyAny>,
         at: impl FnOnce() -> String,
