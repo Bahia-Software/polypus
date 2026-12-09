@@ -51,7 +51,7 @@ pub use mem_budget::{
 pub use params::RunParams;
 pub use planner::{
     merge_counts, BackendCapabilities, CancelToken, CircuitTask, Counts, Interrupt, Planner,
-    PlannerRequirements, SequentialPlanner, ShotDistributingPlanner,
+    PlannerRequirements, SequentialPlanner, ShotDistributingPlanner, MAX_UNRESPONSIVE_RETRIES,
 };
 pub use registry::{
     create_registered_backend, is_registered, register_backend, registered_names,
@@ -80,6 +80,32 @@ pub fn shot_groups(shot_batches: &[u32]) -> Vec<(usize, u32, usize)> {
         i = j;
     }
     groups
+}
+
+/// What the default
+/// [`run_shots_distributed`](QuantumBackend::run_shots_distributed) does: one
+/// [`run_circuits`](QuantumBackend::run_circuits) call per group of
+/// [`shot_groups`], with `qc` replicated and that group's shots, and an empty
+/// map for each replica of a zero-shot group, which submits nothing. For a
+/// backend that overrides `run_shots_distributed` to wrap the default.
+pub fn run_shot_groups<B: QuantumBackend + ?Sized>(
+    backend: &B,
+    qc: &BoundCircuit,
+    shot_batches: &[u32],
+    params: &RunParams,
+) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+    let mut out: Vec<HashMap<String, u64>> = Vec::with_capacity(shot_batches.len());
+    for (_, shots, len) in shot_groups(shot_batches) {
+        if shots > 0 {
+            let qcs: Vec<BoundCircuit> = (0..len).map(|_| qc.duplicate()).collect();
+            let mut cfg = params.clone();
+            cfg.shots = shots;
+            out.extend(backend.run_circuits(&qcs, &cfg)?);
+        } else {
+            out.extend((0..len).map(|_| HashMap::new()));
+        }
+    }
+    Ok(out)
 }
 
 /// Wave size a memory-budgeted backend (native/local) should report from
@@ -181,18 +207,7 @@ pub trait QuantumBackend: Send + Sync {
         shot_batches: &[u32],
         params: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
-        let mut out: Vec<HashMap<String, u64>> = Vec::with_capacity(shot_batches.len());
-        for (_, shots, len) in shot_groups(shot_batches) {
-            if shots > 0 {
-                let qcs: Vec<BoundCircuit> = (0..len).map(|_| qc.duplicate()).collect();
-                let mut cfg = params.clone();
-                cfg.shots = shots;
-                out.extend(self.run_circuits(&qcs, &cfg)?);
-            } else {
-                out.extend((0..len).map(|_| HashMap::new()));
-            }
-        }
-        Ok(out)
+        run_shot_groups(self, qc, shot_batches, params)
     }
 
     /// Release any held resources (SLURM jobs, cloud sessions, QPU reservations, …).
@@ -351,6 +366,26 @@ pub trait QuantumBackend: Send + Sync {
     /// first generation's duration projects past it; it is not enforced.
     fn walltime(&self) -> Option<Duration> {
         None
+    }
+
+    /// Whether a call that failed with [`BackendError::Unresponsive`] may be
+    /// made again. When `true`, a [`Planner`] makes it again, up to
+    /// [`MAX_UNRESPONSIVE_RETRIES`] times with a `warn` each time, before the
+    /// failure ends the run; a call that fails while the run is cancelled or
+    /// interrupted is not made again.
+    ///
+    /// Answer `true` only when a call has no effect beyond its result (a
+    /// simulator, not a billed or queued QPU job), when the backend recovers
+    /// by itself (the subprocess bridge starts a new worker), and when a call
+    /// that failed as `Unresponsive` gives back the seed indices it took (see
+    /// [`CallSeeds::rewind_to`]), so the retry gets the same seeds (C-7). A
+    /// backend that sends a [`run_shots_distributed`](Self::run_shots_distributed)
+    /// call as several calls, as the default does, gives back the indices of the
+    /// whole call: it overrides that method to wrap [`run_shot_groups`]. The
+    /// default is `false`: no built-in backend is retry-safe, and the subprocess
+    /// bridge is only when its user says so.
+    fn retry_safe(&self) -> bool {
+        false
     }
 }
 
@@ -585,6 +620,7 @@ mod default_method_tests {
         assert!(!backend.interrupts_mid_wave(&[]));
         assert_eq!(backend.replica_count(), None);
         assert_eq!(backend.walltime(), None);
+        assert!(!backend.retry_safe());
         let caps = backend.capabilities();
         assert_eq!(caps.max_concurrency, usize::MAX);
         assert!(caps.supports_shot_distribution);

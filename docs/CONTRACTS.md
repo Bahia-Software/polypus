@@ -2084,11 +2084,12 @@ share shot noise, and the same seed replays the whole sequence:
   order the backend receives them, which is the run's: the planners call a
   backend sequentially. Every `run_circuits` call counts, and so does a
   `run_shots_distributed` call on CUNQA, which overrides it; Aer and the
-  bridge use the trait's default, one `run_circuits` call per shot group, so
-  an uneven shot split is several calls there. On the bridge a call that
-  reaches no worker (the backend is closed, or a replacement worker does not
-  start) takes no index, and a replacement worker continues the numbering
-  (#436). CUNQA runs QPU 0 with its
+  bridge make one `run_circuits` call per shot group, so an uneven shot split
+  is several calls there. On the bridge a call that reaches no worker (the
+  backend is closed) takes no index, and a call that fails as `Unresponsive`
+  (its worker died or hung, or a replacement worker did not start) gives back
+  the indices it took, so a planner's retry of it gets the same seeds and the
+  calls after it keep their numbering (#436). CUNQA runs QPU 0 with its
   call's seed and derives the other QPUs' from it (`qpu_seed`, above). A run
   of one call, such as a `run_quantum_circuit` with `n_qpus=1` or an even
   split, therefore seeds Aer exactly as Aer's own `seed_simulator=s` does,
@@ -2113,9 +2114,10 @@ those every QPU of the fake CUNQA runs with, read off its `run` calls, and
 their replay), `consecutive_calls_get_their_own_streams`
 in `crates/polypus-infrastructure/src/native.rs`,
 `crates/polypus-subprocess-backend/tests/seed_streams.rs` and
-`seeds_keep_their_numbering_across_a_replacement` in
-`crates/polypus-subprocess-backend/tests/respawn.rs` (the seeds the
-reference worker receives) and the `CallSeeds` tests in
+`a_call_that_stopped_responding_takes_no_seed_index` in
+`crates/polypus-subprocess-backend/tests/respawn.rs` and
+`crates/polypus-subprocess-backend/tests/retry.rs` (the seeds the
+reference worker receives, with and without a fault) and the `CallSeeds` tests in
 `crates/polypus-backend/src/seed.rs`.
 
 ### The run manifest (return shapes)
@@ -3632,7 +3634,7 @@ check with `check_trace` (`tests/python/call_trace.py`).
 - **(c) Every method is forwarded.** Each decorator forwards every method of
   its trait to what it wraps, with the same arguments, and returns what that
   returns, error included, the methods the trait gives a default included:
-  `TracingBackend` the 10 of `QuantumBackend`, `TracingPlanner` the 5 of
+  `TracingBackend` the 12 of `QuantumBackend`, `TracingPlanner` the 5 of
   `Planner`, `TracingVariance` the 2 of `VarianceOracle` and `TracingObserver`
   the 1 of `TrainObserver`. A decorator that kept a default would make other
   calls than the untraced run: the default `run_shots_distributed` would call

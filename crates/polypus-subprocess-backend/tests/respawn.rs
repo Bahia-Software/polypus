@@ -190,10 +190,11 @@ fn a_worker_that_cannot_be_replaced_fails_the_call_and_is_tried_again() {
     backend.close();
 }
 
-/// Contract C-7: the calls keep their numbering across a replacement, and a call
-/// that never reaches a worker takes no index.
+/// Contract C-7: a call that fails as `Unresponsive` (its worker crashed, or no
+/// worker could be started for it) takes no index, so the next call, on the
+/// replacement, gets the index the failed call had.
 #[test]
-fn seeds_keep_their_numbering_across_a_replacement() {
+fn a_call_that_stopped_responding_takes_no_seed_index() {
     let Some(python) = common::resolve_python() else {
         eprintln!("skipping: no Python interpreter found (set POLYPUS_BRIDGE_PYTHON)");
         return;
@@ -217,7 +218,7 @@ fn seeds_keep_their_numbering_across_a_replacement() {
     };
     backend
         .run_circuits(&[common::native(1)], &seeded)
-        .expect_err("call 0 crashes the worker after logging its seed");
+        .expect_err("the worker crashes after logging the call's seed");
     refuse.create();
     backend
         .run_circuits(&[common::native(1)], &seeded)
@@ -238,8 +239,8 @@ fn seeds_keep_their_numbering_across_a_replacement() {
         seeds,
         [
             "7".to_string(),
-            stream_seed(7, 1).to_string(),
-            stream_seed(7, 2).to_string()
+            "7".to_string(),
+            stream_seed(7, 1).to_string()
         ]
     );
 }
