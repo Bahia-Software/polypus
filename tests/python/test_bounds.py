@@ -17,15 +17,13 @@ import math
 import re
 
 import pytest
-
-from test_initial_point import (  # noqa: F401  (seam_calls is a fixture)
+from test_initial_point import (
     DIMENSIONS,
     ENTRY_POINTS,
     OPTIMIZERS,
     _method,
     _record_batches,
     _Stop,
-    seam_calls,
 )
 
 # Off-centre in both coordinates, narrower than every default step.
@@ -44,6 +42,22 @@ def _inside(candidate, box=BOX):
     return all(lo - 1e-9 <= x <= hi + 1e-9 for x, (lo, hi) in zip(candidate, box))
 
 
+@pytest.fixture
+def seam_calls(monkeypatch):
+    """Record every ``connect_to_infrastructure`` call (the one that raises
+    CUNQA QPUs) and stop the run there."""
+    import polypus_python
+
+    calls = []
+
+    def record(infrastructure, **kwargs):
+        calls.append((infrastructure, kwargs))
+        raise _Stop
+
+    monkeypatch.setattr(polypus_python, "connect_to_infrastructure", record)
+    return calls
+
+
 def _configuration_error():
     import polypus
 
@@ -57,24 +71,47 @@ class TestValidation:
     @pytest.mark.parametrize(
         ("bounds", "message"),
         [
-            ([(0.0, 1.0)], "invalid bounds: must have one interval per dimension (2), got 1"),
+            (
+                [(0.0, 1.0)],
+                "invalid bounds: must have one interval per dimension (2), got 1",
+            ),
             (
                 [(0.0, 1.0)] * 3,
                 "invalid bounds: must have one interval per dimension (2), got 3",
             ),
-            ([(0.0, 1.0), (2.0, 2.0)], "invalid bounds: lower must be below upper, got [2, 2] at index 1"),
-            ([(1.0, 0.5), (0.0, 1.0)], "invalid bounds: lower must be below upper, got [1, 0.5] at index 0"),
-            ([(0.0, 1.0), (0.0, float("nan"))], "invalid bounds: every value must be finite, got NaN at index 1"),
-            ([(0.0, 1.0), (float("-inf"), 0.0)], "invalid bounds: every value must be finite, got -inf at index 1"),
-            ([(0.0, float("inf")), (0.0, 1.0)], "invalid bounds: every value must be finite, got inf at index 0"),
+            (
+                [(0.0, 1.0), (2.0, 2.0)],
+                "invalid bounds: lower must be below upper, got [2, 2] at index 1",
+            ),
+            (
+                [(1.0, 0.5), (0.0, 1.0)],
+                "invalid bounds: lower must be below upper, got [1, 0.5] at index 0",
+            ),
+            (
+                [(0.0, 1.0), (0.0, float("nan"))],
+                "invalid bounds: every value must be finite, got NaN at index 1",
+            ),
+            (
+                [(0.0, 1.0), (float("-inf"), 0.0)],
+                "invalid bounds: every value must be finite, got -inf at index 1",
+            ),
+            (
+                [(0.0, float("inf")), (0.0, 1.0)],
+                "invalid bounds: every value must be finite, got inf at index 0",
+            ),
             (
                 [(0.0, 1.0), (0.0, 1.0, 2.0)],
                 "invalid bounds: every interval must be a (lower, upper) pair, got 3 values at index 1",
             ),
-            ([(0.0,), (0.0, 1.0)], "invalid bounds: every interval must be a (lower, upper) pair, got 1 values at index 0"),
+            (
+                [(0.0,), (0.0, 1.0)],
+                "invalid bounds: every interval must be a (lower, upper) pair, got 1 values at index 0",
+            ),
         ],
     )
-    def test_an_invalid_box_raises_before_anything_runs(self, seam_calls, entry, bounds, message):
+    def test_an_invalid_box_raises_before_anything_runs(
+        self, seam_calls, entry, bounds, message
+    ):
         import polypus
 
         run, _ = ENTRY_POINTS[entry]
@@ -88,9 +125,13 @@ class TestValidation:
         run, _ = ENTRY_POINTS[entry]
         with pytest.raises(
             _configuration_error(),
-            match=re.escape('invalid bounds_mode: must be "wrap" or "clip", got "periodic"'),
+            match=re.escape(
+                'invalid bounds_mode: must be "wrap" or "clip", got "periodic"'
+            ),
         ):
-            run(polypus.DE(), infrastructure="cunqa", bounds=BOX, bounds_mode="periodic")
+            run(
+                polypus.DE(), infrastructure="cunqa", bounds=BOX, bounds_mode="periodic"
+            )
         assert seam_calls == []
 
     def test_clip_without_bounds_raises_before_anything_runs(self, seam_calls, entry):
@@ -125,7 +166,9 @@ class TestValidation:
         assert seam_calls == []
 
     @pytest.mark.parametrize("name", ["PSO", "QNG", "Adam"])
-    def test_a_scalar_bounds_set_after_construction_conflicts(self, seam_calls, entry, name):
+    def test_a_scalar_bounds_set_after_construction_conflicts(
+        self, seam_calls, entry, name
+    ):
         import polypus
 
         method = {
@@ -139,7 +182,9 @@ class TestValidation:
             run(method, infrastructure="cunqa", bounds=BOX)
         assert seam_calls == []
 
-    def test_a_point_outside_a_clip_box_raises_before_anything_runs(self, seam_calls, entry):
+    def test_a_point_outside_a_clip_box_raises_before_anything_runs(
+        self, seam_calls, entry
+    ):
         import polypus
 
         run, _ = ENTRY_POINTS[entry]
@@ -163,8 +208,14 @@ class TestValidation:
         import polypus
 
         run, _ = ENTRY_POINTS[entry]
-        with pytest.raises(_configuration_error(), match="population_size must be at least 4"):
-            run(polypus.DE(population_size=2), infrastructure="cunqa", bounds=[(0.0, 1.0)])
+        with pytest.raises(
+            _configuration_error(), match="population_size must be at least 4"
+        ):
+            run(
+                polypus.DE(population_size=2),
+                infrastructure="cunqa",
+                bounds=[(0.0, 1.0)],
+            )
         assert seam_calls == []
 
     @pytest.mark.parametrize("bounds", [0.5, (0.0, 1.0), "ab"])
