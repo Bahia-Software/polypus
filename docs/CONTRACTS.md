@@ -2214,10 +2214,11 @@ on CUNQA 3.0.0 with the derived seeds of #635.
 each row of `x_train` to the feature-map parameters, and hands the resulting
 circuits to the optimizer, which searches a `dimensions`-wide vector and binds
 it to the ansatz's free parameters. Two shape agreements must hold, and both are
-validated **upfront** with a clear `ValueError` — before any circuit is composed
-or executed — rather than surfacing as a silent truncation or a cryptic Qiskit
-binding error deep inside the oracle. A third agreement governs the optional
-labels.
+validated **upfront** with a clear `ValueError` — before any row is bound or
+anything runs (`dimensions` even before the circuits are composed) — rather
+than surfacing as a silent truncation or a cryptic Qiskit binding error deep
+inside the oracle. The values of the rows and the optional labels are checked
+upfront too.
 
 - **Row width.** Every row of `x_train` must have **exactly
   `len(feature_map.parameters)`** elements. A longer row would silently drop the
@@ -2226,7 +2227,27 @@ labels.
   Qiskit error inside the oracle. Either case is a `ValueError` reporting the
   offending **0-based** row index and both lengths (row features vs.
   `len(feature_map.parameters)`), consistent with how `x_train` is indexed as an
-  array/list on the Python side.
+  array/list on the Python side. The values a row yields when iterated are
+  counted too (reading at most one value more than the feature map expects,
+  so an endless one is refused as well, as having more than
+  `len(feature_map.parameters)` features), so a row whose `__len__` disagrees
+  with them is the same `ValueError` (#638); zipping them would otherwise drop
+  or leave features unbound as well.
+- **Values.** Every value of a row of `x_train` is a real number. A complex
+  one, Python's or NumPy's, whatever its imaginary part and whatever holds it
+  (a list, a NumPy array of complex dtype, an object array, a 0-d array), is a
+  `TypeError` naming it as `x_train[r][c]` (0-based), as `Model.fit` refuses a
+  complex `x` (C-11, #602); a value that reads as a float but is `NaN` or
+  infinite is a `ValueError` (`polypus.ConfigurationError`) naming it the same
+  way. Each row's width is checked first, then its complex values, then its
+  non-finite ones; every row is checked before any is bound (#638). Any other
+  value (a `bool`, an `int`, a NumPy real scalar) is handed to Qiskit as it is,
+  and a value that does not read as a float (`float()` raises `TypeError`,
+  `ValueError` or `OverflowError`: a `str`, an unbound `ParameterExpression`, an
+  `int` too large for a float) is left to Qiskit's binding, as before. Any other
+  exception a value's `__float__` raises (a `LookupError`, a
+  `KeyboardInterrupt`) propagates unchanged, as an `__index__`'s does for the
+  integer arguments.
 - **Dimensions.** `dimensions` is optional: omitted, it is
   **`len(ansatz.parameters)`**; given, it must be **exactly that**. This
   mirrors `train`, where an omitted `dimensions` is the circuit's free
@@ -2254,8 +2275,9 @@ labels.
 
 **Inference (`polypus.qml.predict`).** The same agreements hold, so a model runs
 the circuit it was trained as: each row of `x` has exactly
-`len(feature_map.parameters)` values (the row-width `ValueError`, naming `x`),
-and `params` has exactly `len(ansatz.parameters)` finite values. An empty `x` is
+`len(feature_map.parameters)` values, each a finite real number (the row-width
+`ValueError` and the value checks above, naming `x`), and `params` has exactly
+`len(ansatz.parameters)` finite values. An empty `x` is
 rejected too, all before anything runs.
 
 A row whose length cannot be read (e.g. a generator with no `__len__`) is a
@@ -2270,11 +2292,18 @@ than the feature map, a feature value Qiskit rejects) is raised as
 #218).
 
 **Enforcing test:** `tests/python/test_qml_train_validation.py` (every rejection,
-with nothing executed, NumPy's complex labels included), the `extract_labels_*`
-unit tests in `crates/polypus/src/bindings/extract.rs` (the label checks, a
-complex label included), `tests/python/test_qml_supervised.py` (each sample's
-counts meet its own label; the objective calling convention) and
-`tests/python/test_qml_predict.py` (the inference agreements),
+with nothing executed, NumPy's complex labels, the complex and non-finite
+values of `x_train` and a row whose `__len__` disagrees with its values, an
+endless one included; a generator of rows still trains), the
+`extract_labels_*` unit tests in `crates/polypus/src/bindings/extract.rs` (the
+label checks, a complex label included), `tests/python/test_qml_supervised.py`
+(each sample's counts meet its own label; the objective calling convention),
+`tests/python/test_qml_predict.py` (the inference agreements, the complex and
+non-finite values of `x` and a row whose `__len__` disagrees with its values,
+an endless one included), `tests/python/test_qml_error_propagation.py`
+(no row bound before every row is checked, a value that does not read as a
+float left to Qiskit, and any other exception from a `__float__` propagated
+unchanged, for both entry points),
 `tests/python/test_qml_native.py` (native pieces rejected by both) and
 `tests/python/test_inferred_dimensions.py` (an omitted `dimensions` counted
 from the circuit or ansatz, a seeded run equal to one that gives it, and a
