@@ -24,7 +24,7 @@ Rules of the road:
 | C-2 | Gate vocabulary symmetry | `polypus-circuit` + `polypus-sim` `tests/contracts.rs` (+ both crates' `tests/inverse.rs` for `ConcreteCircuit::inverse`; `tests/python/test_local_aer_lowering.py` and `test_cunqa_lowering.py` for the Aer and CUNQA lowerings; `polypus-qml`'s `every_instruction_kind_is_classified` in `src/problem.rs` for the gradient's gate classification; `polypus-sim`'s `apply_inverse_undoes_every_instruction_kind` in `src/statevector.rs`, `every_generator_is_the_derivative_of_the_simulated_matrix` in `src/adjoint.rs` (the table of generators) and `every_instruction_kind_is_differentiated_through` in `tests/adjoint.rs` for the adjoint gradient) | ✅ present | the OpenQASM 2.0 export rounded angles to 12 decimals, so a Clifford circuit stopped being Clifford to Aer, which simulated it with a statevector instead of the stabilizer method (fixed: shortest round-trip angles); the Aer lowering ran the full `transpile` against Aer's target, whose layout stage rejected circuits wider than the target's qubit count (derived from the host memory) even on the stabilizer method (fixed: synthesis and translation only, same circuit) |
 | C-3 | Measurement counts format | shot-conservation + key order + last-write-wins | ✅ present | shots dropped on uneven distribution (C6); the native `polypus` backend OR-ed repeated writes to one classical bit instead of letting the last win (#205, fixed); `RunResult.counts` was a `list[dict]` for one QPU but a merged `dict` for `n_qpus > 1`, so `result.counts[0]` raised `KeyError` (#211, fixed); Aer raised `QiskitError: No counts` for a circuit without measurements instead of the full-register read-out (#218, fixed); CUNQA 3.0.0 failed such a job (`key 'counts' not found`) and split the key of a circuit with several classical registers with spaces (#253, #304, fixed in the seal); a **measured** OpenQASM program whose `creg` is wider than its highest written bit got keys as wide as the declared clbits on Aer but `max(cbit)+1` on native (#251, fixed: the declared width on both); the same program imported as a `polypus.Circuit` lost the declared width at parameter binding and at export, so it got `max(cbit)+1` on both (fixed: kept through both) |
 | C-4 | Terminal measurement placement | `polypus-circuit` + `polypus-sim` `tests/contracts.rs` | ✅ present | — |
-| C-5 | Optimizer ↔ oracle | invariant test, multi-seed + `tests/python/test_oracle_contract.py` (+ `crates/polypus-optimizers/tests/initial_point.rs` and `tests/python/test_initial_point.py` for `initial_point`, `tests/python/test_final_shots.py` for `final_shots`, and `tests/python/test_qml_native_initial_point_final_shots.py` for both through `qml.Model.fit`; `crates/polypus-optimizers/tests/observer.rs` and `tests/python/test_callback.py` for `callback`; the gradient tests of `crates/polypus-evaluation/src/pauli_sum_oracle.rs` and `tests/pauli_sum_h2.rs` for `PauliSumOracle`'s parameter shift, and its `Variance` tests there for its shot allocation) | ✅ present | DE `best_fitness` mismatch (C4) |
+| C-5 | Optimizer ↔ oracle | invariant test, multi-seed + `tests/python/test_oracle_contract.py` (+ `crates/polypus-optimizers/tests/initial_point.rs` and `tests/python/test_initial_point.py` for `initial_point`, `tests/python/test_final_shots.py` for `final_shots`, and `tests/python/test_qml_native_initial_point_final_shots.py` for both through `qml.Model.fit`; `crates/polypus-optimizers/tests/bounds.rs` and `tests/python/test_bounds.py` for `bounds`; `crates/polypus-optimizers/tests/observer.rs` and `tests/python/test_callback.py` for `callback`; the gradient tests of `crates/polypus-evaluation/src/pauli_sum_oracle.rs` and `tests/pauli_sum_h2.rs` for `PauliSumOracle`'s parameter shift, and its `Variance` tests there for its shot allocation) | ✅ present | DE `best_fitness` mismatch (C4) |
 | C-6 | Version coherence | `release.yml` gate (tag, internal pins, CHANGELOG.md, CITATION.cff ↔ Cargo.toml) + `hygiene.yml` (Cargo.toml ↔ CITATION.cff, pins) + `tests/python/test_version_coherence.py` (`polypus.__version__` ↔ Cargo.toml ↔ installed distribution) | ✅ present | tag/Cargo diverged at 0.6.0 |
 | C-7 | Seeding & run manifest | `tests/python/test_seed_reproducibility.py` (+ `test_qml_predict.py`, `test_seed_range.py`, `test_qiskit_execution_ints.py`) + bindings/native Rust tests | ✅ present | repeated runs byte-identical / `train` seed hardcoded `None` (#34); an unreadable OS entropy source panicked while drawing a default seed (#249) or the run `id`'s UUID (#264); both fixed: `polypus.BackendError`; on Aer about half of the drawn seeds, and any explicit one, of `2**63` or more reached Aer masked to 63 bits, so the reported seed was not the one Aer used (#393, fixed: drawn below `2**63`, an explicit one raises `polypus.ConfigurationError`) |
 | C-8 | qml.train row/dimension/label symmetry | `tests/python/test_qml_train_validation.py` (+ `test_qml_supervised.py`, `test_qml_predict.py`) | ✅ present | silent row truncation / late Qiskit error (#79) |
@@ -969,6 +969,50 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     model, a list, tuple or NumPy array as the point, and a model saved and
     read back with `qml.load` trained on from its `params`). The pinned `"rand1bin"` outcome and
     `tests/python/test_determinism_baseline.py` are unchanged.
+- **Bounds (`bounds`, `bounds_mode`).** Every optimizer takes an optional
+  per-parameter box: the `parameter_bounds: Option<Bounds>` field of every
+  `Algorithm*Args`, `TrainFlow.bounds`, the `bounds` argument of
+  `dispatch_optimizer_observed` and `Method::check_preconditions`, and
+  `train(..., *, bounds=None, bounds_mode="wrap")` and `qml.train(...)` in
+  Python (one `(lower, upper)` pair per dimension, a sequence or a
+  `(dimensions, 2)` NumPy array). `Bounds::new` refuses unequal lengths, a
+  non-finite end, `lower >= upper` and a width `upper − lower` that
+  overflows, naming the index.
+  - Preconditions: one interval per dimension, checked after the optimizer's
+    configuration and before `initial_point`; under `Clip` an `initial_point`
+    lies in the box (`InvalidConfig` for `initial_point`). Rotosolve's
+    parameters have period 2π, so under `Wrap` it needs every width to be a
+    multiple of 2π (up to a relative 1e-9), checked last. In Python, an
+    unknown `bounds_mode`, `"clip"` without `bounds`, a pair that is not two
+    values, and `bounds` next to an explicitly set scalar `bounds` of `PSO`,
+    `QNG` or `Adam` (which read `(-π, π)` when unset) are
+    `polypus.ConfigurationError` too, all before any backend or CUNQA
+    allocation exists.
+  - Postconditions: every candidate an optimizer hands its
+    `EvaluationOracle` lies in the box: the draws (uniform in the box, the
+    same number as without it), every step, finite-difference and SPSA
+    probes, Rotosolve's neighbours and the final point. `Wrap` treats each
+    interval as one period (`[lower, upper)`, shortest-arc differences,
+    probes keep their nominal spacing); `Clip` clamps into
+    `[lower, upper]`, and a difference quotient divides by the clamped
+    probes' actual spacing, so it is one-sided at a bound. Under `Wrap` an
+    `initial_point` is wrapped into the box. `External` scores each asked
+    candidate brought into the box and tells the library the batch it
+    asked. An exact `GradientOracle` (`qml.Model.fit`, which takes no
+    `bounds`) chooses its own circuits. Without a box (`None`, the default)
+    every optimizer is bit for bit what it was before.
+  - Enforced by `crates/polypus-optimizers/tests/bounds.rs` (every candidate
+    in the box for every optimizer, both modes and several seeds, a start on
+    a `Clip` bound, a box of width 1e-6, the rejections before any oracle
+    call, a wrapped point, one-sided differences at a bound, Rotosolve's
+    constrained step and its whole periods under `Wrap`, External's scored
+    and told batches), the unit tests of
+    `src/bounds.rs`, `bounds_reach_every_optimizer` and
+    `check_preconditions_agrees_with_dispatch_on_bounds` in
+    `crates/polypus-orchestration/src/flow.rs`, and
+    `tests/python/test_bounds.py` (the `ConfigurationError`s before the CUNQA
+    seam, both entry points, and every candidate every optimizer sends
+    through `train` and `qml.train` inside the box).
 - Postcondition of every optimizer: `best_fitness` is the oracle's value **for
   the returned `best_params`** (audit C4).
 - **Final re-evaluation (`final_shots`).** `train(..., final_shots=None)`,
@@ -1546,7 +1590,8 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
   - Preconditions, each an `OptimizerError::InvalidConfig` before any RNG draw
     or oracle call, in this order: `sweeps >= 1`, `dimensions >= 1`,
     `reevaluate_every >= 1`, `tolerance` finite and `>= 0`, `patience >= 1`,
-    then `initial_point` as under *Starting point* above.
+    then `initial_point` as under *Starting point* above, then, with a
+    `Wrap` box, every width a multiple of 2π (*Bounds* above).
   - What it assumes and who checks it: every parameter is the angle of one
     rotation generated by a single Pauli operator (or a phase), as `±θ + c`,
     and the fitness is linear in each circuit's measured distribution (a
@@ -2153,7 +2198,8 @@ reference worker receives) and the `CallSeeds` tests in
 The effective `seed` on both result types is what lets a caller log a run and
 replay it exactly. A run started from an `initial_point` (contract C-5) replays
 only with the same point too: the result does not echo it, so a caller that
-passes one logs it alongside the seed.
+passes one logs it alongside the seed. The same holds for `bounds` and
+`bounds_mode` (C-5): a run with a box replays only with the same box and mode.
 
 **Enforcing test:** `tests/python/test_seed_reproducibility.py` (public-API
 end-to-end: native and Aer reproducibility, entropy variation, the `qmio`
@@ -3020,13 +3066,15 @@ the counts, at the entry point:
     `nodes` and `cores_per_qpu`, then `id` given, then `shots` to
     `walltime` as above, then `id`'s charset (C-9), then `seed`'s range
     before the optimizer seed is resolved, then `dimensions`'s range right
-    before it is compared with the native circuit's parameters, then the
-    optimizer (C-5), `final_shots` and `callback`;
+    before it is compared with the native circuit's parameters, then
+    `bounds` and `bounds_mode`, then `bounds` next to a scalar `bounds`,
+    then the optimizer (C-5), `final_shots` and `callback`;
   - `qml.train`: the same selection and `shots` to `id`'s charset, then the
     native QML pieces refused, then `seed`'s range before the optimizer seed
     is resolved, then the rule on the native backend and QMIO, then
     `dimensions`'s range right before it is compared with the ansatz's
-    parameters, then the optimizer, `final_shots` and `callback`;
+    parameters, then `bounds` as in `train`, then the optimizer,
+    `final_shots` and `callback`;
   - `qml.predict`: the selection, `shots` to `walltime`, the native QML
     pieces and the rule on the native backend and QMIO refused, then
     `params`, the rows and an empty `x` (C-8), then `seed`'s range;

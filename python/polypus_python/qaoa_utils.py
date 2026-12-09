@@ -35,8 +35,10 @@ def build_qaoa_circuit(
         the vector ``polypus.train`` evaluates, and the ``best_params`` it
         returns.
 
-        To start from γ/β schedules, pass ``x0 = betas + gammas`` and
-        per-parameter bounds ``[(lo_b, hi_b)] * p + [(lo_g, hi_g)] * p``. To
+        To start from γ/β schedules, pass
+        ``polypus.train(..., initial_point=betas + gammas)``, and to confine
+        the search, ``bounds=[(lo_b, hi_b)] * p + [(lo_g, hi_g)] * p`` (with
+        ``bounds_mode="clip"`` for intervals that are not a period). To
         read ``best_params`` by name, use
         ``polypus_python.qaoa_params_to_dict(qc, best_params)``.
 

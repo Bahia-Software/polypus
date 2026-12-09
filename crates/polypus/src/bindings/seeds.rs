@@ -327,6 +327,7 @@ mod tests {
                     initial_point: None,
                     mutation_factor: None,
                     crossover_rate: None,
+                    parameter_bounds: None,
                 })
                 .expect("valid DE args optimize successfully")
         };

@@ -171,6 +171,7 @@ fn run(
         optimizer: Box::new(search),
         max_evaluations,
         dimensions,
+        parameter_bounds: None,
     });
     (result, scored, log)
 }
@@ -480,6 +481,7 @@ fn an_oracle_of_the_wrong_length_is_an_error_and_its_batch_is_not_told() {
         optimizer: Box::new(search),
         max_evaluations: 100,
         dimensions: 2,
+        parameter_bounds: None,
     });
     assert_eq!(
         result,

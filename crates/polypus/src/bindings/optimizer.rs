@@ -6,6 +6,7 @@
 use pyo3::prelude::*;
 
 use super::adam::Adam;
+use super::bounds::DEFAULT_SCALAR_BOUNDS;
 use super::callback::PyTrainObserver;
 use super::cmaes::CMAES;
 use super::de::DE;
@@ -20,7 +21,7 @@ use crate::orchestration::{
     AdamConfig, CmaesConfig, DeConfig, ExternalConfig, Method, PsoConfig, QngConfig,
     RotosolveConfig, SpsaConfig, TrainObserver,
 };
-use polypus_optimizers::VarianceOracle;
+use polypus_optimizers::{Bounds, VarianceOracle};
 
 /// `ValueError` when `method` is a `polypus.External` and an `initial_point`
 /// is given: the external library chooses its own start. Checked after
@@ -87,11 +88,13 @@ pub(super) fn check_rotosolve_circuit(
     Err(rotosolve_circuit_error(&problem.extract::<String>()?))
 }
 
-/// Check the optimizer's preconditions, `initial_point` included, before
-/// anything runs in `train`, `qml.train` and `Model.fit` (contract C-5): every
-/// check the optimizer makes before its first RNG draw, in its order, so its
-/// configuration errors come before the point's (`dimensions` finite values,
-/// within `bounds` for PSO), through [`Method::check_preconditions`]. A failure
+/// Check the optimizer's preconditions, `bounds` and `initial_point`
+/// included, before anything runs in `train`, `qml.train` and `Model.fit`
+/// (contract C-5): every check the optimizer makes before its first RNG draw,
+/// in its order, so its configuration errors come before the box's (one
+/// interval per dimension) and the point's (`dimensions` finite values,
+/// within `bounds` for PSO or a clipping box), through
+/// [`Method::check_preconditions`]. A failure
 /// raises `ValueError` with the optimizer's own message before any QPU is
 /// requested; a `method` that is no optimizer raises the `TypeError` of
 /// [`method_from_pyclass`]. `External` refuses any point after its
@@ -100,6 +103,7 @@ pub(super) fn validate_method(
     method: &Bound<'_, PyAny>,
     dimensions: u32,
     initial_point: Option<&[f64]>,
+    bounds: Option<&Bounds>,
 ) -> PyResult<()> {
     // A throwaway `Method`: the checks read only its configuration, never the
     // QNG variance oracle or the External optimizer, so its error slot and run
@@ -112,7 +116,7 @@ pub(super) fn validate_method(
         _ => initial_point,
     };
     parsed
-        .check_preconditions(dimensions, point)
+        .check_preconditions(dimensions, point, bounds)
         .map_err(|e| crate::exceptions::configuration_error(e.to_string()))?;
     check_external_initial_point(method, initial_point)
 }
@@ -174,7 +178,7 @@ pub(super) fn method_from_pyclass(
         return Ok(Method::Pso(PsoConfig {
             generations: pso.generations,
             population_size: pso.population_size,
-            bounds: pso.bounds,
+            bounds: pso.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS),
             inertia_weight: pso.inertia_weight,
             cognitive_weight: pso.cognitive_weight,
             social_weight: pso.social_weight,
@@ -192,7 +196,7 @@ pub(super) fn method_from_pyclass(
                 max_iters: qng.max_iters,
                 learning_rate: qng.learning_rate,
                 finite_difference_step: qng.finite_difference_step,
-                bounds: qng.bounds,
+                bounds: qng.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS),
                 tikhonov_reg: qng.tikhonov_reg,
             },
             variance_oracle,
@@ -215,7 +219,7 @@ pub(super) fn method_from_pyclass(
             beta1: adam.beta1,
             beta2: adam.beta2,
             epsilon: adam.epsilon,
-            bounds: adam.bounds,
+            bounds: adam.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS),
             tolerance: adam.tolerance,
             patience: adam.patience,
             finite_difference_step: adam.finite_difference_step,
@@ -312,7 +316,7 @@ mod tests {
                     0.9,
                     0.999,
                     1e-8,
-                    (-1.0, 1.0),
+                    Some((-1.0, 1.0)),
                     0.01,
                     20,
                     0.1,
@@ -402,7 +406,7 @@ mod tests {
                     0.8,
                     0.99,
                     1e-6,
-                    (-1.0, 2.0),
+                    Some((-1.0, 2.0)),
                     0.5,
                     7,
                     0.05,

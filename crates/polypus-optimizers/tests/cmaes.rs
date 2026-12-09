@@ -103,6 +103,7 @@ fn setup(f: Fitness, dimensions: u32, generations: u32, seed: u64) -> (Algorithm
         restarts: 0,
         seed: Some(seed),
         initial_point: None,
+        parameter_bounds: None,
     };
     (args, log)
 }
@@ -485,6 +486,7 @@ fn trajectory(
         restarts,
         seed: Some(9),
         initial_point: None,
+        parameter_bounds: None,
     });
     let candidates = log
         .lock()
@@ -611,6 +613,7 @@ fn constant_args(value: f64, restarts: u32) -> AlgorithmCmaEsArgs {
         restarts,
         seed: Some(11),
         initial_point: None,
+        parameter_bounds: None,
     }
 }
 
@@ -652,6 +655,7 @@ fn nan_and_infinite_candidates_rank_below_finite_ones() {
         restarts: 0,
         seed: Some(12),
         initial_point: None,
+        parameter_bounds: None,
     });
     // The NaN and -∞ candidates never become the best, and the finite ones
     // still drive the search to the sphere's optimum.
@@ -696,6 +700,7 @@ fn short_oracle_returns_an_error_not_a_panic() {
         restarts: 2,
         seed: Some(13),
         initial_point: None,
+        parameter_bounds: None,
     };
     // First batch: 4 + ⌊3 ln 4⌋ = 8 candidates.
     assert_eq!(
@@ -740,6 +745,7 @@ fn invalid_configuration_is_rejected_before_any_oracle_call() {
         restarts: 0,
         seed: Some(14),
         initial_point: None,
+        parameter_bounds: None,
     };
     type Tweak = fn(AlgorithmCmaEsArgs) -> AlgorithmCmaEsArgs;
     let cases: [(&str, Tweak); 13] = [
@@ -851,6 +857,7 @@ fn error_messages_name_the_rule() {
         restarts: 0,
         seed: None,
         initial_point: None,
+        parameter_bounds: None,
     };
     assert_eq!(
         message(AlgorithmCmaEsArgs {
@@ -916,6 +923,7 @@ fn check_preconditions_rejects_what_optimize_rejects() {
             0,
             patience,
             initial_point,
+            None,
         )
     };
     assert_eq!(check(3, 10, 1.0, 5, None), Ok(()));

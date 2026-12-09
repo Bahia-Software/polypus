@@ -174,6 +174,7 @@ fn run(
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             };
             match observer {
                 Some(o) => AlgorithmDifferentialEvolution
@@ -195,6 +196,7 @@ fn run(
                 tolerance: if converging { 100.0 } else { 1e-12 },
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             };
             go(AlgorithmPSO, args, observer)
         }
@@ -210,6 +212,7 @@ fn run(
                 tikhonov_reg: 0.05,
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             };
             go(AlgorithmQNG, args, observer)
         }
@@ -228,6 +231,7 @@ fn run(
                 restarts: if restarts { 2 } else { 0 },
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             };
             go(AlgorithmCmaEs, args, observer)
         }
@@ -251,6 +255,7 @@ fn run(
                 rule: AdamRule::Adam,
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             };
             go(AlgorithmAdam, args, observer)
         }
@@ -268,6 +273,7 @@ fn run(
                 dimensions: 3,
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             };
             go(AlgorithmSPSA, args, observer)
         }
@@ -281,6 +287,7 @@ fn run(
                 dimensions: 3,
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             };
             go(AlgorithmRotosolve, args, observer)
         }
@@ -295,6 +302,7 @@ fn run(
                 }),
                 max_evaluations: 1_000,
                 dimensions: 3,
+                parameter_bounds: None,
             };
             go(AlgorithmExternal, args, observer)
         }
