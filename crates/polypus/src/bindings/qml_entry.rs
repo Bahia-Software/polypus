@@ -501,13 +501,15 @@ pub fn qml_train<'py>(
     // §3): the Qiskit binding + Aer calls re-acquire it, and the run token's
     // `check_signals`-backed interrupt guard — which the pyo3-free planner calls
     // between waves — keeps Ctrl+C prompt. As in `train`, the backend is
-    // created, run, closed and dropped inside that `detach` (#657).
+    // created, run, closed and dropped inside that `detach` (#657), and a
+    // scheduler's lease drops there too.
     // The scheduler's backend, built here on its first use, or `None` for a
     // backend of the call's own.
     let lease = session.map(|session| session.lease(py)).transpose()?;
     let token = interruptible_token();
     let result = py
         .detach(|| -> Result<_, InfrastructureError> {
+            let lease = lease;
             let scheduler = prepare::scheduler(&config, None, lease.as_ref())?;
             let out = scheduler.run_cancellable(flow, &token);
             if lease.is_none() {

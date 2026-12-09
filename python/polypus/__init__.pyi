@@ -661,7 +661,7 @@ class Scheduler:
         exc_value: Optional[BaseException],
         traceback: Optional[TracebackType],
         /,
-    ) -> bool: ...
+    ) -> None: ...
 
 # ── Entry points ────────────────────────────────────────────────────────────
 

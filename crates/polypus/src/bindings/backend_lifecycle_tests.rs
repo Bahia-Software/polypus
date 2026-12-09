@@ -23,6 +23,8 @@ use super::circuit::Circuit;
 use super::qml::{Ansatz, Encoder, Model, PyReadout};
 use super::qml_entry::{qml_predict, qml_train};
 use super::run::run_quantum_circuit;
+use super::session::Session;
+use super::targets::{Aer, Native};
 use super::test_support::{de, fake_qml_circuits};
 use super::training::train;
 use crate::infrastructure::{
@@ -60,6 +62,9 @@ struct Lifecycle {
     /// Probes, from the factory, `close` or `Drop`, that did not get the GIL in
     /// time.
     blocked: AtomicUsize,
+    /// Run, once, by the first `run_circuits`, while the call holds the
+    /// backend.
+    on_run: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Lifecycle {
@@ -71,6 +76,7 @@ impl Lifecycle {
             closes: AtomicUsize::new(0),
             drops: AtomicUsize::new(0),
             blocked: AtomicUsize::new(0),
+            on_run: Mutex::new(None),
         }
     }
 }
@@ -107,6 +113,15 @@ impl QuantumBackend for ProbedBackend {
         params: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
         self.life.runs.fetch_add(1, Ordering::SeqCst);
+        let on_run = self
+            .life
+            .on_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(on_run) = on_run {
+            on_run();
+        }
         Ok(qcs
             .iter()
             .map(|_| HashMap::from([("0".to_string(), u64::from(params.shots))]))
@@ -527,5 +542,122 @@ fn qml_predict_closes_and_drops_its_backend_detached() {
         let result = qml.getattr("predict").unwrap().call((), Some(&kwargs));
         result.expect("qml.predict completes on the probed backend");
         assert_detached_lifecycle("qml.predict", &LIFE);
+    });
+}
+
+/// A scheduler holding a [`ProbedBackend`] reporting to `life`, over
+/// `target`, that a call running on it closes from its first
+/// `run_circuits`, as another thread would.
+fn closed_mid_call<'py>(
+    py: Python<'py>,
+    target: Bound<'py, PyAny>,
+    life: &'static Lifecycle,
+) -> Bound<'py, Session> {
+    let backend = Arc::new(ProbedBackend {
+        life,
+        pairable: true,
+    });
+    let scheduler = Bound::new(py, Session::holding(target, 1, backend)).unwrap();
+    let handle = scheduler.clone().unbind();
+    *life.on_run.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+        attach_or(
+            || panic!("the probed run cannot attach to close its scheduler"),
+            |py| {
+                handle
+                    .bind(py)
+                    .call_method0("close")
+                    .expect("close succeeds");
+            },
+        );
+    }));
+    scheduler
+}
+
+/// Assert that the scheduler's backend ran, then was closed once and dropped
+/// when the call returned, with the GIL released, and never built by the
+/// factory. `what` names the case.
+fn assert_closed_mid_call(what: &str, scheduler: &Bound<'_, Session>, life: &Lifecycle) {
+    let closed: bool = scheduler.getattr("closed").unwrap().extract().unwrap();
+    assert!(closed, "{what}: the scheduler is closed");
+    assert_eq!(life.builds.load(Ordering::SeqCst), 0, "{what}: builds");
+    assert!(life.runs.load(Ordering::SeqCst) >= 1, "{what}: runs");
+    assert_eq!(life.begins.load(Ordering::SeqCst), 1, "{what}: begin_run");
+    assert_eq!(life.closes.load(Ordering::SeqCst), 1, "{what}: closes");
+    assert_eq!(
+        life.drops.load(Ordering::SeqCst),
+        1,
+        "{what}: the backend must be dropped before the entry point returns"
+    );
+    assert_eq!(
+        life.blocked.load(Ordering::SeqCst),
+        0,
+        "{what}: the scheduler's backend was closed or dropped with the GIL held"
+    );
+}
+
+/// `train` on a `polypus.Scheduler` closed while it runs closes and drops
+/// the scheduler's backend when it returns, with the GIL released (#437).
+#[test]
+fn train_closes_and_drops_a_scheduler_closed_mid_call_detached() {
+    static LIFE: Lifecycle = Lifecycle::new();
+    let _serial = one_case_at_a_time();
+    Python::initialize();
+    Python::attach(|py| {
+        let target = py.get_type::<Native>().call0().unwrap();
+        let scheduler = closed_mid_call(py, target, &LIFE);
+        let cost = py.eval(c"lambda bits: 0.0", None, None).unwrap();
+        let kwargs = [
+            ("qc", one_parameter_circuit(py)),
+            ("method", de(py, 4)),
+            ("shots", int(py, 16)),
+            ("dimensions", int(py, 1)),
+            ("expectation_function", cost),
+            ("id", text(py, "lifecycle")),
+            ("seed", int(py, 3)),
+            ("scheduler", scheduler.clone().into_any()),
+        ]
+        .into_py_dict(py)
+        .unwrap();
+        let result = entry_points(py)
+            .getattr("train")
+            .unwrap()
+            .call((), Some(&kwargs));
+        result.expect("train completes on the scheduler's backend");
+        assert_closed_mid_call("train", &scheduler, &LIFE);
+    });
+}
+
+/// `qml.train` on a `polypus.Scheduler` closed while it runs closes and
+/// drops the scheduler's backend when it returns, with the GIL released
+/// (#437).
+#[test]
+fn qml_train_closes_and_drops_a_scheduler_closed_mid_call_detached() {
+    static LIFE: Lifecycle = Lifecycle::new();
+    let _serial = one_case_at_a_time();
+    Python::initialize();
+    Python::attach(|py| {
+        let target = py.get_type::<Aer>().call0().unwrap();
+        let scheduler = closed_mid_call(py, target, &LIFE);
+        let (feature_map, ansatz) = fake_qml_circuits(py);
+        let rows = py.eval(c"[[0.1], [0.2]]", None, None).unwrap();
+        let cost = py.eval(c"lambda bits: 0.0", None, None).unwrap();
+        let kwargs = [
+            ("feature_map", feature_map),
+            ("ansatz", ansatz),
+            ("x_train", rows),
+            ("method", de(py, 4)),
+            ("shots", int(py, 16)),
+            ("dimensions", int(py, 1)),
+            ("expectation_function", cost),
+            ("id", text(py, "lifecycle")),
+            ("seed", int(py, 3)),
+            ("scheduler", scheduler.clone().into_any()),
+        ]
+        .into_py_dict(py)
+        .unwrap();
+        let qml = entry_points(py).getattr("qml").unwrap();
+        let result = qml.getattr("train").unwrap().call((), Some(&kwargs));
+        result.expect("qml.train completes on the scheduler's backend");
+        assert_closed_mid_call("qml.train", &scheduler, &LIFE);
     });
 }

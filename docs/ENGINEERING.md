@@ -114,8 +114,11 @@ boundary stays out-of-process and explicit; see
   keeps the whole life of the backend its `infrastructure` selects inside one
   `py.detach`: the backend is created, run (`Scheduler::run_cancellable`, or
   the primitives' block runner), closed and dropped there, its error paths
-  included. Only the conversion of the result to Python, the closing of the
-  call trace and the end-of-run records stay outside, with the GIL. Two kinds
+  included. Given a `polypus.Scheduler`, the first four run on its backend
+  instead: the scheduler builds, closes and drops it detached too, and a call
+  that returns after the scheduler was closed closes and drops it inside its
+  own `py.detach`. Only the conversion of the result to Python, the closing of
+  the call trace and the end-of-run records stay outside, with the GIL. Two kinds
   of wait sit in that life. A backend's construction, `close` or `Drop` may
   wait for a thread of its own that attaches, or that logs while
   `polypus.log_to_python()` is installed, since that sink attaches (§9); a

@@ -57,11 +57,16 @@ static SCHEDULERS: Mutex<Vec<Weak<Mutex<State>>>> = Mutex::new(Vec::new());
 /// Whether [`close_open_schedulers`] is registered with `atexit`.
 static EXIT_HOOK: AtomicBool = AtomicBool::new(false);
 
+/// Whether [`close_open_schedulers`] has run: a backend built after it, from
+/// a later `atexit` handler or a daemon thread, could not be released.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
 /// Close every scheduler still open, from `atexit`: by the time the
 /// interpreter finalizes, and drops them, calling Python is refused (3.13),
 /// so a CUNQA family left open could not be dropped then.
 #[pyfunction]
 fn close_open_schedulers(py: Python<'_>) {
+    EXITING.store(true, Ordering::Release);
     let open = std::mem::take(&mut *SCHEDULERS.lock().unwrap_or_else(PoisonError::into_inner));
     for state in open.iter().filter_map(Weak::upgrade) {
         if let Some(backend) = shut(&state) {
@@ -72,12 +77,16 @@ fn close_open_schedulers(py: Python<'_>) {
 
 /// Register [`close_open_schedulers`] with `atexit`, once per process.
 fn register_exit_hook(py: Python<'_>) -> PyResult<()> {
-    if EXIT_HOOK.load(Ordering::Acquire) {
+    if EXIT_HOOK.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
-    py.import("atexit")?
-        .call_method1("register", (wrap_pyfunction!(close_open_schedulers, py)?,))?;
-    EXIT_HOOK.store(true, Ordering::Release);
+    let registered = py.import("atexit").and_then(|atexit| {
+        atexit.call_method1("register", (wrap_pyfunction!(close_open_schedulers, py)?,))
+    });
+    if let Err(err) = registered {
+        EXIT_HOOK.store(false, Ordering::Release);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -180,9 +189,8 @@ impl Session {
         _kind: Bound<'_, PyAny>,
         _value: Bound<'_, PyAny>,
         _traceback: Bound<'_, PyAny>,
-    ) -> bool {
+    ) {
         self.close(py);
-        false
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -207,6 +215,21 @@ fn in_use() -> PyErr {
 }
 
 impl Session {
+    /// A scheduler over `target` that already holds `backend`, for tests
+    /// that stand a probe in for the backend `target` would build.
+    #[cfg(test)]
+    pub(super) fn holding(
+        target: Bound<'_, PyAny>,
+        n_qpus: u32,
+        backend: Arc<dyn QuantumBackend>,
+    ) -> Self {
+        Self {
+            target: target.unbind(),
+            n_qpus,
+            state: Arc::new(Mutex::new(State::Idle(Some(backend)))),
+        }
+    }
+
     /// The target object, for the call's selection.
     pub(super) fn target_object<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
         self.target.bind(py).clone()
@@ -240,6 +263,12 @@ impl Session {
             None => {
                 // Gives the state back should the build fail, or panic.
                 let building = Building(&self.state);
+                if EXITING.load(Ordering::Acquire) {
+                    return Err(configuration_error(
+                        "the interpreter is exiting: this polypus.Scheduler can no longer \
+                         build its backend",
+                    ));
+                }
                 register_exit_hook(py)?;
                 let backend = self.build(py)?;
                 std::mem::forget(building);
@@ -319,12 +348,108 @@ impl Drop for Lease {
             return;
         }
         // Closed meanwhile, or a call that panicked left the backend in a
-        // state no later call should see. While unwinding, the backend's own
-        // `Drop` releases it, once this lease, its last holder, drops it.
+        // state no later call should see.
         *state = State::Closed;
         drop(state);
-        if !std::thread::panicking() {
-            close_backend(Arc::clone(&self.backend));
+        close_backend(Arc::clone(&self.backend));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::infrastructure::{BackendCapabilities, BackendError, BoundCircuit};
+
+    /// A backend that counts its `close` calls.
+    struct Counted(Arc<AtomicUsize>);
+
+    impl QuantumBackend for Counted {
+        fn run_circuits(
+            &self,
+            _qcs: &[BoundCircuit],
+            _params: &RunParams,
+        ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+            Ok(Vec::new())
         }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                max_concurrency: 1,
+                supports_shot_distribution: false,
+            }
+        }
+
+        fn close(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A busy scheduler's state, its lease, and the count of the backend's
+    /// `close` calls.
+    fn leased() -> (Arc<Mutex<State>>, Lease, Arc<AtomicUsize>) {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(State::Busy));
+        let lease = Lease {
+            state: Arc::clone(&state),
+            backend: Arc::new(Counted(Arc::clone(&closes))),
+        };
+        (state, lease, closes)
+    }
+
+    #[test]
+    fn a_lease_gives_the_backend_back_to_an_open_scheduler() {
+        let (state, lease, closes) = leased();
+        drop(lease);
+        assert!(matches!(*lock(&state), State::Idle(Some(_))));
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_scheduler_closed_during_a_call_closes_its_backend_once_after_it() {
+        let (state, lease, closes) = leased();
+        assert!(shut(&state).is_none(), "the call holds the backend");
+        assert!(matches!(*lock(&state), State::Closing));
+        assert!(shut(&state).is_none());
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        drop(lease);
+        assert!(matches!(*lock(&state), State::Closed));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert!(shut(&state).is_none());
+    }
+
+    #[test]
+    fn a_call_that_panics_closes_the_scheduler_and_its_backend() {
+        let (state, lease, closes) = leased();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _lease = lease;
+            panic!("the call fails");
+        }));
+        assert!(outcome.is_err());
+        assert!(matches!(*lock(&state), State::Closed));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_build_leaves_the_scheduler_without_a_backend() {
+        let state = Mutex::new(State::Busy);
+        drop(Building(&state));
+        assert!(matches!(*lock(&state), State::Idle(None)));
+        let state = Mutex::new(State::Closing);
+        drop(Building(&state));
+        assert!(matches!(*lock(&state), State::Closed));
+    }
+
+    #[test]
+    fn a_free_backend_is_closed_by_the_first_shut_only() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let state = Mutex::new(State::Idle(Some(
+            Arc::new(Counted(Arc::clone(&closes))) as Arc<dyn QuantumBackend>
+        )));
+        assert!(shut(&state).is_some());
+        assert!(shut(&state).is_none());
+        assert!(matches!(*lock(&state), State::Closed));
     }
 }

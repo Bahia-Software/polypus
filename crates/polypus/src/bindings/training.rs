@@ -375,9 +375,13 @@ pub fn train<'py>(
     // The backend lives entirely inside that `detach`, created, run, closed and
     // dropped there, as in `run_quantum_circuit`: its `close` or `Drop` may wait
     // for a thread that attaches or logs, and with `polypus.log_to_python()`
-    // logging attaches, so holding the GIL there would deadlock (#657).
+    // logging attaches, so holding the GIL there would deadlock (#657). A
+    // scheduler's backend is the scheduler's to close; its lease drops in there
+    // too, since it closes and drops the backend when the scheduler was closed
+    // during the call.
     let token = interruptible_token();
     let result = py.detach(|| -> Result<_, InfrastructureError> {
+        let lease = lease;
         // Pair the backend with its default planner (the wave-by-wave
         // SequentialPlanner) and validate the pairing up front.
         let scheduler = prepare::scheduler(&config, None, lease.as_ref())?;

@@ -422,3 +422,58 @@ def test_a_scheduler_left_open_drops_its_family_at_exit():
     ).stdout
     (line,) = [line for line in out.splitlines() if line.startswith("calls")]
     assert line.endswith("'qdrop']"), out
+
+
+_LATE = """
+import sys
+
+sys.path.insert(0, {tests!r})
+import atexit
+
+from _pytest.monkeypatch import MonkeyPatch
+from fake_cunqa import FakeCunqa
+
+import polypus
+
+fake = FakeCunqa().install(MonkeyPatch())
+
+
+def late():
+    # Runs after the scheduler's exit handler, registered later: QPUs raised
+    # now could not be dropped, so the call is refused before any qraise.
+    scheduler = polypus.Scheduler(polypus.Cunqa(nodes=1, cores_per_qpu=1))
+    try:
+        polypus.run_quantum_circuit(
+            polypus.Circuit(1).h(0).measure_all(), shots=8, seed=1, scheduler=scheduler
+        )
+        outcome = "ran"
+    except polypus.ConfigurationError as error:
+        outcome = str(error)
+    print("late", repr(outcome), fake.names(), flush=True)
+
+
+atexit.register(late)
+scheduler = polypus.Scheduler(polypus.Cunqa(nodes=1, cores_per_qpu=1), n_qpus=2)
+polypus.run_quantum_circuit(
+    polypus.Circuit(1).h(0).measure_all(), shots=8, seed=1, scheduler=scheduler
+)
+"""
+
+
+def test_a_scheduler_first_used_after_its_exit_handler_ran_is_refused():
+    import os
+    import subprocess
+    import sys
+
+    tests = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, "-c", _LATE.format(tests=tests)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=True,
+    ).stdout
+    (line,) = [line for line in out.splitlines() if line.startswith("late")]
+    assert "exiting" in line, out
+    assert line.count("'qraise'") == 1, out
+    assert line.endswith("'qdrop']"), out
