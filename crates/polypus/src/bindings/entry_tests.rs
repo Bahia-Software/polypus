@@ -831,18 +831,16 @@ fn type_error(message: impl Into<String>, fix: &'static str) -> Check {
 /// Call `entry`, a Python expression over [`native_qml_globals`], `qml` (the
 /// [`native_qml_functions`]), `trained` (`model` bound to parameters) and
 /// `sentinel` (the name `sentinel` is registered under), with the keyword
-/// arguments `kwargs` evaluates to: once per check, each call failing as its
-/// check says, in order; then once more, which must reach the sentinel
-/// backend. The sentinel is built only by that last call (`builds`), so every
-/// check comes before the backend exists.
-fn assert_native_checks_in_order(
-    py: Python<'_>,
+/// arguments `kwargs` evaluates to, once per check, each call failing as its
+/// check says, in order. Returns the call and its keyword arguments with every
+/// check's `fix` merged in.
+fn native_checks_in_order<'py>(
+    py: Python<'py>,
     sentinel: &str,
-    builds: &AtomicUsize,
     entry: &str,
     kwargs: &str,
     checks: Vec<Check>,
-) {
+) -> (Bound<'py, PyAny>, Bound<'py, pyo3::types::PyDict>) {
     let globals = native_qml_globals(py);
     globals.set_item("qml", native_qml_functions(py)).unwrap();
     let trained = py
@@ -871,6 +869,21 @@ fn assert_native_checks_in_order(
         kwargs.update(fix.as_mapping()).unwrap();
     }
     assert_eq!(got, expected, "{entry}");
+    (call, kwargs)
+}
+
+/// [`native_checks_in_order`], then one more call, which must reach the
+/// sentinel backend. The sentinel is built only by that last call (`builds`),
+/// so every check comes before the backend exists.
+fn assert_native_checks_in_order(
+    py: Python<'_>,
+    sentinel: &str,
+    builds: &AtomicUsize,
+    entry: &str,
+    kwargs: &str,
+    checks: Vec<Check>,
+) {
+    let (call, kwargs) = native_checks_in_order(py, sentinel, entry, kwargs, checks);
     assert_eq!(builds.load(Ordering::SeqCst), 0, "{entry}: built too early");
     assert_reached_backend(py, call.call((), Some(&kwargs)).map(Bound::unbind));
     assert_eq!(builds.load(Ordering::SeqCst), 1, "{entry}");
@@ -1055,6 +1068,11 @@ fn trained_model_inference_checks_in_a_fixed_order() {
 /// `wrt` (`jacobian` and `vjp`), the execution arguments, the rows, `params`,
 /// the `cotangent` (`vjp`), then the `seed` and the `backend`; all before the
 /// backend exists.
+///
+/// `qml.vjp` is followed here only up to `params`: it reads the `cotangent`
+/// through `numpy.asarray`, and the Rust tests run on an interpreter with no
+/// package installed (docs/ENGINEERING.md). Its order from the `cotangent` on,
+/// up to the backend, is pinned in `tests/python/test_qml_vjp_check_order.py`.
 #[test]
 fn native_qml_primitives_check_in_a_fixed_order() {
     static BUILDS: [AtomicUsize; 3] = [
@@ -1092,29 +1110,24 @@ fn native_qml_primitives_check_in_a_fixed_order() {
                     "dict(params=trained.params)",
                 ),
             ]);
-            if name == "vjp" {
-                checks.push(refused(
-                    "cotangent must have shape (rows, observables) = (2, 1), got (1, 1)",
-                    "dict(cotangent=[[1.0], [1.0]])",
-                ));
-            }
-            checks.extend(native_seed_and_backend_checks());
             let own = match name {
                 "expval" => "",
                 "jacobian" => "wrt='nope', ",
                 _ => "wrt='nope', cotangent=[[1.0]], ",
             };
-            assert_native_checks_in_order(
-                py,
-                sentinel,
-                builds,
-                &format!("qml.{name}"),
-                &format!(
-                    "dict(model=trained, x=[[0.1], [float('nan')]], params=[0.5], {own}\
-                     {NATIVE_EXEC_KWARGS})"
-                ),
-                checks,
+            let entry = format!("qml.{name}");
+            let kwargs = format!(
+                "dict(model=trained, x=[[0.1], [float('nan')]], params=[0.5], {own}\
+                 {NATIVE_EXEC_KWARGS})"
             );
+            if name == "vjp" {
+                // The next check reads the cotangent with NumPy: see the doc.
+                native_checks_in_order(py, sentinel, &entry, &kwargs, checks);
+                assert_eq!(builds.load(Ordering::SeqCst), 0, "{entry}: built too early");
+            } else {
+                checks.extend(native_seed_and_backend_checks());
+                assert_native_checks_in_order(py, sentinel, builds, &entry, &kwargs, checks);
+            }
         });
     }
 }
