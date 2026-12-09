@@ -2,24 +2,24 @@
 //!
 //! [`H2Molecule::new`] runs the whole chain for a bond length `R`:
 //!
-//! 1. STO-3G 1s integrals on each atom ([`super::sto3g`]);
+//! 1. [`Molecule`] of two H atoms, neutral singlet: the STO-3G 1s integrals
+//!    of each atom;
 //! 2. molecular orbitals fixed by symmetry,
-//!    `σ = (φ_A + φ_B)/√(2(1+S))` and `σ* = (φ_A − φ_B)/√(2(1−S))`;
-//! 3. one- and two-electron integrals over `σ, σ*`;
-//! 4. the [`FermionHamiltonian`] (spin-orbitals in block order:
+//!    `σ = (φ_A + φ_B)/√(2(1+S))` and `σ* = (φ_A − φ_B)/√(2(1−S))`, in place
+//!    of the Löwdin orbitals `L₁, L₂` of [`Molecule::new`]
+//!    (`σ = (L₁ + L₂)/√2`, `σ* = (L₁ − L₂)/√2`: the same space);
+//! 3. the [`FermionHamiltonian`] over `σ, σ*` (spin-orbitals in block order:
 //!    `σ↑, σ*↑, σ↓, σ*↓`);
-//! 5. Jordan–Wigner (4 qubits), or parity plus tapering of the two qubits
+//! 4. Jordan–Wigner (4 qubits), or parity plus tapering of the two qubits
 //!    fixed by `N↑ = N↓ = 1` (2 qubits);
-//! 6. removal of rounding residues below [`H2_ROUNDING_TOLERANCE`].
+//! 5. removal of rounding residues below [`H2_ROUNDING_TOLERANCE`].
 //!
 //! The molecular orbitals are exact by symmetry only for a homonuclear
-//! diatomic; there is no iterative Hartree–Fock, so this does not extend to
-//! other molecules (they enter through FCIDUMP, [`super::Fcidump`], issue
-//! #535).
+//! diatomic; other molecules, ions and spin states are [`Molecule`]s, and
+//! molecules with heavier atoms enter through FCIDUMP ([`super::Fcidump`],
+//! issue #535).
 
-use super::sto3g::{
-    electron_repulsion, kinetic, nuclear_attraction, overlap, ContractedGaussian, Nucleus,
-};
+use super::molecule::{Atom, Molecule};
 use crate::constants::BOHR_RADIUS_ANGSTROM;
 use crate::error::PhysicsError;
 use crate::hamiltonians::{
@@ -29,15 +29,15 @@ use crate::hamiltonians::{
 /// Pauli coefficients with `|c| ≤ 1e-14` Ha are dropped as rounding noise.
 ///
 /// Measured over `R ∈ [0.2, 10]` Å (steps of 0.05 Å): the largest noise
-/// coefficient is `6.7e-16` (at 0.2 Å; noise scales with the integrals, which
+/// coefficient is `5.6e-16` (at 0.35 Å; noise scales with the integrals, which
 /// grow at short range) and the smallest physical one is `6.9e-4`. The
-/// tolerance leaves a margin of ~15 over the noise and ten orders of magnitude
+/// tolerance leaves a margin of ~18 over the noise and ten orders of magnitude
 /// below any physical term; a physical coefficient that crosses zero at some
 /// `R` may be dropped there, changing the energy by less than `1e-14` Ha.
 pub const H2_ROUNDING_TOLERANCE: f64 = 1e-14;
 
 /// Below this value of `1 − S` the atoms are so close that `σ*` cannot be
-/// normalized reliably (`R ≲ 1e-4` Å).
+/// normalized reliably (`R ≲ 1e-5` Å).
 const MIN_ONE_MINUS_OVERLAP: f64 = 1e-10;
 
 /// Qubit encoding of the H₂ Hamiltonian.
@@ -79,7 +79,7 @@ impl H2Molecule {
     /// - [`PhysicsError::InvalidIntegrals`] if the bond length is not finite
     ///   and positive.
     /// - [`PhysicsError::UnsupportedOperation`] if the atoms are so close
-    ///   that `1 − S < 1e-10` (`R ≲ 1e-4` Å).
+    ///   that `1 − S < 1e-10` (`R ≲ 1e-5` Å).
     pub fn new(bond_length_angstrom: f64, encoding: H2Encoding) -> Result<Self, PhysicsError> {
         if !(bond_length_angstrom.is_finite() && bond_length_angstrom > 0.0) {
             return Err(PhysicsError::InvalidIntegrals {
@@ -88,8 +88,13 @@ impl H2Molecule {
                 ),
             });
         }
+        let atoms = vec![
+            Atom::new("H", [0.0; 3]),
+            Atom::new("H", [0.0, 0.0, bond_length_angstrom]),
+        ];
         let r = bond_length_angstrom / BOHR_RADIUS_ANGSTROM;
-        let fermion = molecular_hamiltonian(r)?;
+        let molecule = Molecule::with_orbitals(atoms, 0, 1, |s, _| sigma_orbitals(s, r))?;
+        let fermion = molecule.fermion_hamiltonian().clone();
         let operator = fermion.to_fermion_operator();
         let pauli = match encoding {
             H2Encoding::JordanWigner => operator.to_qubits(QubitMapping::JordanWigner)?,
@@ -137,83 +142,26 @@ impl PhysicsHamiltonian for H2Molecule {
     }
 }
 
-/// Integrals over `σ, σ*` for atoms at `0` and `(0, 0, r)` (bohr).
-fn molecular_hamiltonian(r: f64) -> Result<FermionHamiltonian, PhysicsError> {
-    let (pa, pb) = ([0.0; 3], [0.0, 0.0, r]);
-    let a = ContractedGaussian::sto3g_hydrogen_1s(pa)?;
-    let b = ContractedGaussian::sto3g_hydrogen_1s(pb)?;
-    let nuclei = [Nucleus::new(pa, 1.0)?, Nucleus::new(pb, 1.0)?];
-    let ao = [&a, &b];
-
-    let s = overlap(&a, &b);
-    if 1.0 - s < MIN_ONE_MINUS_OVERLAP {
+/// `σ` and `σ*` over the two atomic orbitals of overlap matrix `s` (atoms
+/// `r` bohr apart), as `C[μ·2 + p]` (`p = 0` is `σ`). Built from `S` in one
+/// step, so the integrals that symmetry makes zero come out as small as
+/// rounding allows.
+fn sigma_orbitals(s: &[f64], r: f64) -> Result<Vec<f64>, PhysicsError> {
+    // `Molecule` passes the 2 × 2 overlap matrix of the two H atoms.
+    let s = s.get(1).copied().unwrap_or(f64::NAN);
+    let gap = 1.0 - s;
+    if gap.is_nan() || gap < MIN_ONE_MINUS_OVERLAP {
         return Err(PhysicsError::UnsupportedOperation {
             message: format!(
-                "atoms too close (R = {r} bohr, 1 − S = {}): σ* cannot be normalized",
-                1.0 - s
+                "atoms too close (R = {r} bohr, 1 − S = {gap}): σ* cannot be normalized"
             ),
         });
     }
-    // c[μ][p]: coefficient of atomic orbital μ in molecular orbital p.
     let (plus, minus) = (
         1.0 / (2.0 * (1.0 + s)).sqrt(),
         1.0 / (2.0 * (1.0 - s)).sqrt(),
     );
-    let c = [[plus, minus], [plus, -minus]];
-
-    let mut ao_one = [[0.0; 2]; 2];
-    for (m, am) in ao.iter().enumerate() {
-        for (n, an) in ao.iter().enumerate() {
-            ao_one[m][n] = kinetic(am, an) + nuclear_attraction(am, an, &nuclei);
-        }
-    }
-    let mut one_body = vec![0.0; 4];
-    for p in 0..2 {
-        for q in 0..2 {
-            for m in 0..2 {
-                for n in 0..2 {
-                    one_body[p * 2 + q] += c[m][p] * c[n][q] * ao_one[m][n];
-                }
-            }
-        }
-    }
-
-    let mut ao_two = [0.0; 16];
-    for (i, ai) in ao.iter().enumerate() {
-        for (j, aj) in ao.iter().enumerate() {
-            for (k, ak) in ao.iter().enumerate() {
-                for (l, al) in ao.iter().enumerate() {
-                    ao_two[((i * 2 + j) * 2 + k) * 2 + l] = electron_repulsion(ai, aj, ak, al);
-                }
-            }
-        }
-    }
-    let mut two_body = vec![0.0; 16];
-    for p in 0..2 {
-        for q in 0..2 {
-            for rr in 0..2 {
-                for ss in 0..2 {
-                    let mut v = 0.0;
-                    for i in 0..2 {
-                        for j in 0..2 {
-                            for k in 0..2 {
-                                for l in 0..2 {
-                                    v += c[i][p]
-                                        * c[j][q]
-                                        * c[k][rr]
-                                        * c[l][ss]
-                                        * ao_two[((i * 2 + j) * 2 + k) * 2 + l];
-                                }
-                            }
-                        }
-                    }
-                    two_body[((p * 2 + q) * 2 + rr) * 2 + ss] = v;
-                }
-            }
-        }
-    }
-
-    FermionHamiltonian::new(2, 1.0 / r, one_body, two_body)
+    Ok(vec![plus, minus, plus, -minus])
 }
 
 #[cfg(test)]
@@ -303,6 +251,20 @@ mod tests {
                 "Z3",
             ]
         );
+    }
+
+    /// Symmetry makes 8 Jordan–Wigner terms vanish; at short range the
+    /// integrals grow, and so does their rounding residue, which must stay
+    /// below `H2_ROUNDING_TOLERANCE` down to 0.1 Å, as it did before
+    /// `Molecule`.
+    #[test]
+    fn short_bond_lengths_keep_only_the_symmetry_allowed_terms() {
+        for r in [0.1, 0.15, 0.2] {
+            let jw = H2Molecule::new(r, H2Encoding::JordanWigner).unwrap();
+            assert_eq!(jw.to_pauli_sum().terms().len(), 15, "R = {r} Å");
+            let tapered = H2Molecule::new(r, H2Encoding::ParityTapered).unwrap();
+            assert_eq!(tapered.to_pauli_sum().terms().len(), 5, "R = {r} Å");
+        }
     }
 
     #[test]

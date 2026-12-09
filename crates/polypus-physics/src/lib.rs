@@ -81,6 +81,20 @@
 //! assert!((h.ground_energy().unwrap() + 1.137270).abs() < 1e-5);
 //! ```
 //!
+//! Any small molecule of H and He atoms, with a charge and a spin
+//! multiplicity, is a [`chemistry::Molecule`]; its energy is that of its
+//! electron sector, not the lowest eigenvalue over every electron number.
+//!
+//! ```
+//! use polypus_physics::chemistry::{Atom, Molecule};
+//!
+//! // HeH⁺ at 0.772 Å: a closed-shell singlet of two electrons.
+//! let atoms = vec![Atom::new("He", [0.0, 0.0, 0.0]), Atom::new("H", [0.0, 0.0, 0.772])];
+//! let heh = Molecule::new(atoms, 1, 1).unwrap();
+//! assert_eq!(heh.sector(), (1, 1));
+//! assert!((heh.ground_energy().unwrap() + 2.851024).abs() < 1e-6);
+//! ```
+//!
 //! The single-photon polarization Hamiltonian `ω σ_z + Ω σ_x` is in
 //! [`hamiltonians::photon_polarization`].
 
