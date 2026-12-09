@@ -352,10 +352,10 @@ pub trait QuantumBackend: Send + Sync {
         None
     }
 
-    /// The wall-clock lifetime of the allocation this backend runs on, when it has
-    /// one — CUNQA returns the SLURM walltime its QPUs were raised with, after which
-    /// they are released mid-run. `None` (the default: native, local, QMIO) means
-    /// the backend does not expire.
+    /// What is left of the wall-clock lifetime of the allocation this backend runs
+    /// on, when it has one — CUNQA returns what is left of the SLURM walltime its
+    /// QPUs were raised with, after which they are released mid-run. `None` (the
+    /// default: native, local, QMIO) means the backend does not expire.
     ///
     /// A training flow in `polypus-orchestration` reads it to warn, once, when the
     /// first generation's duration projects past it; it is not enforced.

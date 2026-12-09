@@ -205,9 +205,10 @@ own validation rather than call `check_statevector_fits`.
 ### Allocation walltime
 
 A backend whose execution units expire overrides `walltime()` to return how long
-they live. CUNQA returns the `walltime` its QPUs were raised with (`HH:MM:SS`,
-default `10:00:00`); SLURM releases them when it runs out, even mid-run. Every other
-built-in backend keeps the default `None`.
+they have left. CUNQA returns what is left of the `walltime` its QPUs were raised
+with (`HH:MM:SS`, default `10:00:00`), which a `polypus.Scheduler` shares across
+calls; SLURM releases them when it runs out, even mid-run. Every other built-in
+backend keeps the default `None`.
 
 When a training run (`polypus.train`, `polypus.qml.train`) uses such a backend, it
 times the first generation (the initial population for DE and PSO, the first
