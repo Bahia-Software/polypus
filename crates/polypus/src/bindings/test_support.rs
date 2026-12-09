@@ -1,5 +1,8 @@
 //! Fixtures shared by the entry points' tests.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict, PyModule};
 
@@ -8,6 +11,10 @@ use super::extract::UnsignedArg;
 use super::qml::{self, Ansatz, Encoder, Model, PyReadout};
 use super::qml_entry::qml_train;
 use super::training::train;
+use crate::infrastructure::{
+    BackendCapabilities, BackendError, BoundCircuit, Counts, Planner, QuantumBackend, RunParams,
+    ShotDistributingPlanner,
+};
 
 /// 3-qubit uniform superposition as OpenQASM 2.0. Its eight equally likely
 /// outcomes make "counts differ across unseeded runs" non-flaky (a 2-outcome
@@ -217,4 +224,36 @@ pub(super) fn native_qml_functions(py: Python<'_>) -> Bound<'_, PyModule> {
         .add_function(wrap_pyfunction!(qml::kernel_matrix, &module).expect("kernel wraps"))
         .expect("kernel_matrix is added");
     module
+}
+
+/// A backend whose own default planner it cannot serve (shot distribution it
+/// does not support), so no scheduler can be built over it; it counts its
+/// closes.
+pub(super) struct UnpairableBackend {
+    pub(super) closes: Arc<AtomicUsize>,
+}
+
+impl QuantumBackend for UnpairableBackend {
+    fn run_circuits(
+        &self,
+        qcs: &[BoundCircuit],
+        _params: &RunParams,
+    ) -> Result<Vec<Counts>, BackendError> {
+        Ok(qcs.iter().map(|_| Counts::new()).collect())
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            max_concurrency: 1,
+            supports_shot_distribution: false,
+        }
+    }
+
+    fn default_planner(&self) -> Arc<dyn Planner> {
+        Arc::new(ShotDistributingPlanner::new(2))
+    }
+
+    fn close(&self) {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+    }
 }

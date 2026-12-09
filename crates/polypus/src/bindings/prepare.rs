@@ -24,6 +24,7 @@ use super::targets::{self, Allocation, Selection};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{
     BackendConfig, ExecutionConfig, Infrastructure, InfrastructureError, OptLevel, Planner,
+    QuantumBackend, RunParams,
 };
 use crate::orchestration::{Resources, Scheduler};
 
@@ -295,26 +296,50 @@ pub(super) fn execution_config(
     }
 }
 
-/// Create the backend `config` selects and a single-run scheduler over it,
-/// with `planner`, or the backend's default planner when `None`, paired and
-/// checked up front. Creating the backend is what requests a CUNQA
+/// Create the backend `config` selects. Creating it is what requests a CUNQA
 /// allocation, so every argument check comes before this. In tests, each
 /// call counts as one attempt to build a backend on its thread, failed ones
 /// included, which `take_backend_builds` reads.
+pub(super) fn backend(
+    config: &ExecutionConfig,
+) -> Result<Arc<dyn QuantumBackend>, InfrastructureError> {
+    #[cfg(test)]
+    BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
+    Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)
+}
+
+/// A single-run scheduler over `backend`, for a run that owns it, with
+/// `planner`, or the backend's default planner when `None`, paired and
+/// checked up front. Should the pairing fail (`Resources::new`), the backend
+/// is closed before the error returns, so no allocation it holds (a CUNQA
+/// `qraise`) outlives the call.
+pub(super) fn scheduler_over(
+    backend: Arc<dyn QuantumBackend>,
+    planner: Option<Arc<dyn Planner>>,
+    params: RunParams,
+) -> Result<Scheduler, InfrastructureError> {
+    match Resources::new(Arc::clone(&backend), planner, Arc::new(params)) {
+        Ok(resources) => Ok(Scheduler::ephemeral(resources)),
+        Err(e) => {
+            backend.close();
+            Err(e)
+        }
+    }
+}
+
+/// The [`backend`] `config` selects and a single-run [`scheduler_over`] it,
+/// with `planner`, or the backend's default planner when `None`: a backend
+/// that cannot be paired is closed before the error returns.
 pub(super) fn scheduler(
     config: &ExecutionConfig,
     planner: Option<Arc<dyn Planner>>,
 ) -> Result<Scheduler, InfrastructureError> {
-    #[cfg(test)]
-    BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
-    let backend = Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?;
-    let resources = Resources::new(backend, planner, Arc::new(config.run_params()))?;
-    Ok(Scheduler::ephemeral(resources))
+    scheduler_over(backend(config)?, planner, config.run_params())
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The backends [`scheduler`] has tried to build on this thread, counted
+    /// The backends [`backend`] has tried to build on this thread, counted
     /// before each attempt, so a backend that fails to build (the sentinel of
     /// the entry-point tests) counts too. The sentinel counts only its own
     /// builds, so this count is what shows that a rejection on the native
@@ -324,8 +349,8 @@ thread_local! {
     static BACKEND_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The backends [`scheduler`] has tried to build on this thread since the
-/// last call, which resets the count.
+/// The backends [`backend`] has tried to build on this thread since the last
+/// call, which resets the count.
 #[cfg(test)]
 pub(super) fn take_backend_builds() -> usize {
     BACKEND_BUILDS.replace(0)
@@ -335,6 +360,8 @@ pub(super) fn take_backend_builds() -> usize {
 mod tests {
     use super::*;
     use crate::bindings::targets::{Aer, Native, Qmio};
+    use crate::bindings::test_support::{register_sentinel_backend, UnpairableBackend};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The selection of `infrastructure`/`backend` on the string path, or of
     /// `target` when given.
@@ -672,5 +699,59 @@ mod tests {
                     .contains("walltime"),
             );
         });
+    }
+
+    /// [`scheduler_over`], which every entry point pairs its backend with:
+    /// a backend it cannot pair is closed exactly once, and the pairing's
+    /// error returned.
+    #[test]
+    fn a_scheduler_that_cannot_be_built_closes_its_backend() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(UnpairableBackend {
+            closes: Arc::clone(&closes),
+        });
+        let params = execution_config(
+            "unpairable".to_owned(),
+            8,
+            1,
+            "local".to_owned(),
+            BackendConfig::LocalNative { fusion: true },
+            Some(1),
+        )
+        .run_params();
+        match scheduler_over(backend, None, params) {
+            Err(InfrastructureError::IncompatiblePlanner(_)) => {}
+            Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
+            Ok(_) => panic!("the pairing must fail"),
+        }
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    /// [`backend`] counts every attempt in [`take_backend_builds`], a backend
+    /// that fails to build included, and [`scheduler`] builds through it.
+    #[test]
+    fn every_attempt_to_build_a_backend_is_counted() {
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        register_sentinel_backend("sentinel-prepare-builds", &BUILDS);
+        take_backend_builds();
+        let config = execution_config(
+            "builds".to_owned(),
+            8,
+            1,
+            "sentinel-prepare-builds".to_owned(),
+            BackendConfig::Registered {
+                name: "sentinel-prepare-builds".to_owned(),
+                options: Default::default(),
+            },
+            Some(1),
+        );
+        assert!(backend(&config).is_err(), "the sentinel fails to build");
+        assert_eq!(take_backend_builds(), 1);
+        assert!(
+            scheduler(&config, None).is_err(),
+            "the sentinel fails to build"
+        );
+        assert_eq!(take_backend_builds(), 1);
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
     }
 }

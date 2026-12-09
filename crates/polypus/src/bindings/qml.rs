@@ -47,6 +47,7 @@ use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
+use super::prepare;
 use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
 use super::seeds::{
     check_seed_for_backend, method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id,
@@ -61,7 +62,7 @@ use crate::infrastructure::{
     Infrastructure, InfrastructureError, NativeStatevectorBackend, OptLevel, QuantumBackend,
     RunParams,
 };
-use crate::orchestration::{Resources, RunCircuitFlow, Scheduler, TrainFlow};
+use crate::orchestration::{RunCircuitFlow, Scheduler, TrainFlow};
 
 /// A `polypus-qml` [`ValidationError`] as a Python `ValueError`. A free function
 /// because both types are foreign here (the orphan rule forbids a `From`), as
@@ -1457,36 +1458,19 @@ impl Model {
         // GIL released for the run, as in `train`; the interrupt token keeps
         // Ctrl+C prompt between waves. The backend is created, run, closed and
         // dropped inside that `detach`, its pairing's error path included
-        // (`scheduler_over` closes it there), as in `train` (#657).
+        // (`prepare::scheduler_over` closes it there), as in `train` (#657).
         let token = interruptible_token();
         let result = py
             .detach(|| -> Result<_, InfrastructureError> {
                 let backend = Infrastructure::create_backend(&config)
                     .map_err(InfrastructureError::Backend)?;
-                let scheduler = scheduler_over(backend, config.run_params())?;
+                let scheduler = prepare::scheduler_over(backend, None, config.run_params())?;
                 let out = scheduler.run_cancellable(flow, &token);
                 scheduler.close();
                 Ok(out)
             })
             .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
         finish_optimization(py, result, effective_seed, effective_id, start)
-    }
-}
-
-/// One scheduler over `backend`, with its default planner, for a run that
-/// owns the backend. Should the pairing fail (`Resources::new`), the backend
-/// is closed before the error returns, so no allocation it holds (a CUNQA
-/// `qraise`) outlives the call.
-fn scheduler_over(
-    backend: Arc<dyn QuantumBackend>,
-    params: RunParams,
-) -> Result<Scheduler, InfrastructureError> {
-    match Resources::new(Arc::clone(&backend), None, Arc::new(params)) {
-        Ok(resources) => Ok(Scheduler::ephemeral(resources)),
-        Err(e) => {
-            backend.close();
-            Err(e)
-        }
     }
 }
 
@@ -1892,7 +1876,7 @@ impl TrainedModel {
             py.detach(move || -> Result<Vec<Counts>, InfrastructureError> {
                 let backend = Infrastructure::create_backend(&config)
                     .map_err(InfrastructureError::Backend)?;
-                let scheduler = scheduler_over(backend, config.run_params())?;
+                let scheduler = prepare::scheduler_over(backend, None, config.run_params())?;
                 let out = scheduler.run_cancellable(
                     RunCircuitFlow {
                         circuits,
@@ -2277,8 +2261,9 @@ enum BlockRunner {
 }
 
 impl BlockRunner {
-    /// One scheduler over `backend` ([`scheduler_over`], which closes the
-    /// backend if it cannot be built).
+    /// One scheduler over `backend` ([`prepare::scheduler_over`], which closes
+    /// the backend if it cannot be built). The backend's concurrency is read
+    /// first: the scheduler does not expose its backend.
     fn sampled(
         backend: Arc<dyn QuantumBackend>,
         params: RunParams,
@@ -2286,7 +2271,7 @@ impl BlockRunner {
     ) -> Result<Self, InfrastructureError> {
         let max_concurrency = backend.capabilities().max_concurrency;
         Ok(BlockRunner::Sampled {
-            scheduler: scheduler_over(backend, params)?,
+            scheduler: prepare::scheduler_over(backend, None, params)?,
             max_concurrency,
             shots,
         })
@@ -3928,6 +3913,7 @@ pub(crate) fn register(qml: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use crate::bindings::extract::index_only;
+    use crate::bindings::test_support::UnpairableBackend;
     use polypus_qml::SizeLimit;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4789,60 +4775,20 @@ mod tests {
         assert_eq!(counters.get(), (1, 3, 1));
     }
 
-    /// A backend whose own default planner it cannot serve (shot
-    /// distribution it does not support), so no scheduler can be built over
-    /// it; it counts its closes.
-    struct UnpairableBackend {
-        closes: Arc<AtomicUsize>,
-    }
-
-    impl QuantumBackend for UnpairableBackend {
-        fn run_circuits(
-            &self,
-            qcs: &[BoundCircuit],
-            _params: &RunParams,
-        ) -> Result<Vec<Counts>, crate::infrastructure::BackendError> {
-            Ok(qcs.iter().map(|_| Counts::new()).collect())
-        }
-
-        fn capabilities(&self) -> crate::infrastructure::BackendCapabilities {
-            crate::infrastructure::BackendCapabilities {
-                max_concurrency: 1,
-                supports_shot_distribution: false,
-            }
-        }
-
-        fn default_planner(&self) -> Arc<dyn crate::infrastructure::Planner> {
-            Arc::new(crate::infrastructure::ShotDistributingPlanner::new(2))
-        }
-
-        fn close(&self) {
-            self.closes.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
     #[test]
-    fn a_scheduler_that_cannot_be_built_closes_its_backend() {
-        // What `run_rows` and `fit` call, and `BlockRunner::sampled` through it:
-        // each failure closes the backend exactly once and returns the error.
+    fn a_block_runner_that_cannot_pair_its_backend_closes_it() {
+        // `BlockRunner::sampled` pairs through `prepare::scheduler_over`: the
+        // failure closes the backend exactly once and returns the error.
         let closes = Arc::new(AtomicUsize::new(0));
-        let backend = || {
-            Arc::new(UnpairableBackend {
-                closes: Arc::clone(&closes),
-            })
-        };
-        match scheduler_over(backend(), run_params(1, 8)) {
+        let backend = Arc::new(UnpairableBackend {
+            closes: Arc::clone(&closes),
+        });
+        match BlockRunner::sampled(backend, run_params(1, 8), 8) {
             Err(InfrastructureError::IncompatiblePlanner(_)) => {}
             Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
             Ok(_) => panic!("the pairing must fail"),
         }
         assert_eq!(closes.load(Ordering::SeqCst), 1);
-        match BlockRunner::sampled(backend(), run_params(1, 8), 8) {
-            Err(InfrastructureError::IncompatiblePlanner(_)) => {}
-            Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
-            Ok(_) => panic!("the pairing must fail"),
-        }
-        assert_eq!(closes.load(Ordering::SeqCst), 2);
     }
 
     /// Wraps a primitive: counts the blocks it builds, and cancels `token`
