@@ -300,9 +300,10 @@ pub trait QuantumBackend: Send + Sync {
     ///
     /// The default **ignores the batch and delegates to
     /// [`capabilities`](Self::capabilities)**, which is exactly correct for every
-    /// backend whose cap is static, and for every mock. Only the native and local
+    /// backend whose cap is static, and for every mock. The native and local
     /// backends override it, capping concurrency by a statevector memory budget
-    /// scaled by the batch's widest circuit — a cap unknowable without the batch.
+    /// scaled by the batch's widest circuit — a cap unknowable without the batch;
+    /// CUNQA, to send each QPU `circuits_per_qpu` circuits per wave (#437).
     ///
     /// **Fallible on purpose.** Sizing a wave can require reading a circuit's width
     /// through a provider SDK (local reads a Qiskit `num_qubits`), and that read can

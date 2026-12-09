@@ -265,11 +265,23 @@ class FakeCunqa:
         """The SDK functions called, in order."""
         return [name for name, _ in self.calls]
 
+    def _with_signature(self, name):
+        """The fake ``name`` with the signature CUNQA's has at this tag, as
+        ``inspect.signature`` reports it."""
+        method = getattr(self, name)
+
+        def call(*args, **kwargs):
+            return method(*args, **kwargs)
+
+        call.__name__ = name
+        call.__signature__ = self.signatures[name]
+        return call
+
     def install(self, monkeypatch):
         """Register this fake as the ``cunqa`` package for the test."""
         qpu = types.ModuleType("cunqa.qpu")
         for name in ("qraise", "get_QPUs", "run", "qdrop"):
-            setattr(qpu, name, getattr(self, name))
+            setattr(qpu, name, self._with_signature(name))
         qjob = types.ModuleType("cunqa.qjob")
         qjob.gather = self.gather
         monkeypatch.setitem(sys.modules, "cunqa", types.ModuleType("cunqa"))

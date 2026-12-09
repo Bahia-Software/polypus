@@ -2951,9 +2951,9 @@ holds, is the same `ValueError` at the call.
 `TrainedModel.predict`/`run`, `qml.expval`, `qml.jacobian`, `qml.vjp` and
 `qml.kernel_matrix`, and of the Qiskit entry points `run_quantum_circuit`,
 `polypus.train`, `polypus.qml.train` and `polypus.qml.predict`, with
-`dimensions` (unsigned 32-bit) of `train` and `qml.train`, and the `nodes`
-and `cores_per_qpu` of `polypus.Cunqa` when it is built, follow the rule of
-the counts, at the entry point:
+`dimensions` (unsigned 32-bit) of `train` and `qml.train`, and the `nodes`,
+`cores_per_qpu` and `circuits_per_qpu` of `polypus.Cunqa` when it is built,
+follow the rule of the counts, at the entry point:
 
 - a negative one, or one larger than its type holds (4294967295;
   18446744073709551615 for `seed`), is a `polypus.ConfigurationError` naming
@@ -3008,10 +3008,12 @@ the counts, at the entry point:
   - `qml.predict`: the selection, `shots` to `walltime`, the native QML
     pieces and the rule on the native backend and QMIO refused, then
     `params`, the rows and an empty `x` (C-8), then `seed`'s range;
-  - `polypus.Cunqa(nodes, cores_per_qpu, walltime)`: `nodes`'s range, then
-    its `>= 1`, then the same for `cores_per_qpu`, then `walltime`, all
-    with the messages of `cunqa` above, as the `_target_of` test helper
-    checks its own `infrastructure`.
+  - `polypus.Cunqa(nodes, cores_per_qpu, walltime, sim_method,
+    circuits_per_qpu)`: `nodes`'s range, then its `>= 1`, then the same for
+    `cores_per_qpu`, then `walltime`, all with the messages of `cunqa` above,
+    as the `_target_of` test helper checks its own `infrastructure`; then
+    `circuits_per_qpu`, `circuits_per_qpu must be an integer >= 1, got …` for
+    `0` and a negative one.
 
   With `target=`, a `nodes` or `cores_per_qpu` given at all, even out of
   range, is the conflict with `target=` (C-1), never its range.

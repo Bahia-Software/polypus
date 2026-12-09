@@ -27,6 +27,7 @@ from fake_cunqa import (  # noqa: E402
     circuit_in_form,
 )
 from qiskit import QuantumCircuit  # noqa: E402
+from qiskit.circuit import Parameter as QiskitParameter  # noqa: E402
 from seed_reference import qpu_seed as _qpu_seed  # noqa: E402
 from seed_reference import stream_seed as _stream_seed  # noqa: E402
 
@@ -209,7 +210,7 @@ def test_qpus_are_dropped_when_a_job_fails(monkeypatch):
 
 
 def _train(id="cunqa_flow"):
-    # DE with a population of 4 on 2 QPUs: at least two waves.
+    # DE with a population of 4 on 2 QPUs: one wave of 4 by default.
     return polypus.train(
         polypus.Circuit(1).ry(0, polypus.Param(0)).measure_all(),
         polypus.DE(generations=1, population_size=4),
@@ -227,8 +228,8 @@ def _train(id="cunqa_flow"):
 
 
 def test_train_runs_each_wave_on_the_family(monkeypatch):
-    # A DE population is evaluated in waves of at most n_qpus circuits, each
-    # wave one `run` per QPU on the one family raised for the whole training.
+    # A DE population is evaluated in waves on the one family raised for
+    # the whole training, each QPU seeded as in waves of n_qpus circuits.
     fake = FakeCunqa().install(monkeypatch)
     result = _train()
     names = fake.names()
@@ -260,40 +261,118 @@ def test_two_circuits_per_qpu_by_default_share_one_wave(monkeypatch):
     assert [run["qpu"].index for run in fake.runs[:4]] == [0, 1, 0, 1]
 
 
-def _train_on(fake, monkeypatch, circuits_per_qpu):
-    # DE with a population of 7 on 3 QPUs: waves that do not fill every QPU.
-    fake.install(monkeypatch)
-    result = polypus.train(
-        polypus.Circuit(1).ry(0, polypus.Param(0)).measure_all(),
-        polypus.DE(generations=2, population_size=7),
+def _qml_model():
+    theta, x = QiskitParameter("theta"), QiskitParameter("x")
+    feature_map = QuantumCircuit(1)
+    feature_map.ry(x, 0)
+    ansatz = QuantumCircuit(1)
+    ansatz.ry(theta, 0)
+    return feature_map, ansatz
+
+
+def _on_cunqa(name, circuits_per_qpu):
+    # Each entry point on 3 QPUs, with batches that do not fill every QPU.
+    target = polypus.Cunqa(nodes=1, cores_per_qpu=1, circuits_per_qpu=circuits_per_qpu)
+    one_bit = {"expectation_function": lambda bits: float(bits == "1")}
+    if name == "run_quantum_circuit":
+        result = polypus.run_quantum_circuit(
+            _uniform3(), shots=64, n_qpus=3, target=target, seed=3
+        )
+        return result.counts
+    if name == "train":
+        result = polypus.train(
+            polypus.Circuit(1).ry(0, polypus.Param(0)).measure_all(),
+            polypus.DE(generations=2, population_size=7),
+            shots=16,
+            n_qpus=3,
+            dimensions=1,
+            target=target,
+            id="per_qpu",
+            seed=3,
+            **one_bit,
+        )
+        return result.best_params, result.best_fitness
+    feature_map, ansatz = _qml_model()
+    if name == "qml.train":
+        result = polypus.qml.train(
+            feature_map,
+            ansatz,
+            [[0.1], [0.4], [0.7]],
+            polypus.DE(generations=2, population_size=5),
+            shots=16,
+            n_qpus=3,
+            dimensions=1,
+            target=target,
+            id="per_qpu",
+            seed=3,
+            **one_bit,
+        )
+        return result.best_params, result.best_fitness
+    result = polypus.qml.predict(
+        feature_map,
+        ansatz,
+        [[0.1], [0.2], [0.3], [0.4], [0.5], [0.6], [0.7]],
+        [0.4],
         shots=16,
         n_qpus=3,
-        dimensions=1,
-        expectation_function=lambda bits: float(bits == "1"),
-        target=polypus.Cunqa(
-            nodes=1, cores_per_qpu=1, circuits_per_qpu=circuits_per_qpu
-        ),
-        id="per_qpu",
+        target=target,
         seed=3,
     )
-    runs = [(run["qpu"].index, run["options"]["seed"]) for run in fake.runs]
-    return result, runs, fake.names().count("gather")
+    return result.counts
 
 
 @pytest.mark.parametrize("circuits_per_qpu", [2, 3])
-def test_seeded_training_does_not_depend_on_circuits_per_qpu(
-    monkeypatch, circuits_per_qpu
+@pytest.mark.parametrize(
+    "name", ["run_quantum_circuit", "train", "qml.train", "qml.predict"]
+)
+def test_seeded_results_do_not_depend_on_circuits_per_qpu(
+    monkeypatch, name, circuits_per_qpu
 ):
     # C-7: a wave of k * n_qpus circuits is seeded as k waves of n_qpus
     # circuits were, so every circuit runs on the same QPU with the same seed.
-    one, one_runs, one_gathers = _train_on(FakeCunqa(), monkeypatch, 1)
-    many, many_runs, many_gathers = _train_on(
-        FakeCunqa(), monkeypatch, circuits_per_qpu
+    def run(k):
+        fake = FakeCunqa().install(monkeypatch)
+        value = _on_cunqa(name, k)
+        runs = [(run["qpu"].index, run["options"]["seed"]) for run in fake.runs]
+        return value, runs, fake.names().count("gather")
+
+    one, many = run(1), run(circuits_per_qpu)
+    assert many[:2] == one[:2]
+    if name != "run_quantum_circuit":
+        # One circuit's shots split across the QPUs: a single wave either way.
+        assert many[2] < one[2]
+
+
+@pytest.mark.parametrize(
+    ("tag", "first_wave"), [("2.4.0", 2), ("3.0.0", 4), ("3.1.0", 4)]
+)
+def test_a_qpu_gets_a_second_job_only_on_a_cunqa_that_queues_them(
+    monkeypatch, tag, first_wave
+):
+    # CUNQA 2.4's vQPU server shares one ZeroMQ socket between two threads
+    # without a lock, safe only with one job in flight: there, a wave is
+    # gathered one job per QPU at a time. Same seeds, same result (C-7).
+    fake = FakeCunqa(tag).install(monkeypatch)
+    result = _train()
+    names = fake.names()
+    assert names[: names.index("gather")].count("run") == first_wave
+    reference = FakeCunqa("3.0.0").install(monkeypatch)
+    expected = _train()
+    assert (result.best_params, result.best_fitness) == (
+        expected.best_params,
+        expected.best_fitness,
     )
-    assert many.best_params == one.best_params
-    assert many.best_fitness == one.best_fitness
-    assert many_runs == one_runs
-    assert many_gathers < one_gathers
+    seeds = [run["options"]["seed"] for run in fake.runs]
+    assert seeds == [run["options"]["seed"] for run in reference.runs]
+
+
+def test_a_family_without_qpus_is_a_clear_error(monkeypatch):
+    fake = FakeCunqa().install(monkeypatch)
+    from polypus_python.cunqa import Cunqa
+
+    fake.qraise(0, "00:10:00", family="empty")
+    with pytest.raises(RuntimeError, match="CUNQA family 'empty' has no QPUs"):
+        Cunqa().run_qcs(qcs=[_ONE_QUBIT], shots=8, family_id="empty", seeds=[1])
 
 
 def test_get_qpus_runs_once_per_family(monkeypatch):
