@@ -135,7 +135,9 @@ Never panic across the boundary — return a `BackendError`:
 - `Unresponsive(String)` — **your backend stopped responding mid-call** (crashed,
   was killed, or hung past a deadline). Distinct from a clean error so a caller may
   choose to retry with a fresh worker. This is the variant a subprocess/remote
-  backend maps a dead or wedged worker to.
+  backend maps a dead or wedged worker to. The planners call a backend again after
+  it only when `QuantumBackend::retry_safe` returns `true` (see
+  [Retrying a call that stopped responding](#retrying-a-call-that-stopped-responding)).
 - `Aborted(String)` — **your call was aborted by an external signal** (a terminal
   Ctrl+C, say) and should be treated as a *cancellation*. If your backend can detect
   that its in-flight call was interrupted, return this and you get the same
@@ -448,6 +450,7 @@ polypus.run_quantum_circuit(
         "max_frame_bytes": "134217728",  # largest reply frame; default 67108864 (64 MiB)
         "arm_pdeathsig": "true",  # orphan guard (Linux); default true
         "cwd": "/path/to/workdir",  # worker working directory
+        "retry_safe": "false",  # retry a call whose worker died; default false
     },
 )
 ```
@@ -575,11 +578,38 @@ the call it hit, not every later call on the backend. If the replacement does no
 start, that call fails with the reason ("starting a replacement worker: ...") and
 the next call tries again. The replacement is started as the first worker was: a
 relative `command` path, or an omitted `cwd`, resolves against the process's
-working directory at that moment. The calls keep their seed numbering across the
-replacement (contract C-7), a cancel that arrives while the replacement starts
-aborts the call, and a closed backend starts no worker (its calls fail with "the
-backend is closed"). `SubprocessBackend::worker_pid` returns the current worker's
-pid.
+working directory at that moment. A call that fails as `Unresponsive` takes no
+seed index, so the next call gets the index it had (contract C-7). A cancel that
+arrives while the replacement starts aborts the call, and a closed backend starts
+no worker (its calls fail with "the backend is closed").
+`SubprocessBackend::worker_pid` returns the current worker's pid.
+
+### Retrying a call that stopped responding
+
+A planner calls the backend again when a call fails with `Unresponsive` and the
+backend is retry-safe (`QuantumBackend::retry_safe`): at most two retries per
+call, each logged as a `warn`, and a third failure fails the run. A call that
+fails while the run is cancelled or a Ctrl+C is pending is not retried. The retry
+runs on the replacement worker with the seeds the failed call had, so a seeded run
+sends the same requests, and gets the same counts, with or without the fault (C-7).
+A worker that hangs on every attempt therefore fails the run after three read
+timeouts (15 min with the default `recv_timeout_ms`).
+
+The bridge is retry-safe only when you say so, with the option `"retry_safe":
+"true"` (or `SubprocessBackend::with_retry_safe(true)` from Rust; the option takes
+`true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`, and anything else is an error).
+The default is `false`, because a retry runs the request again: turn it on for a
+worker whose calls have no effect beyond their result, such as a simulator, and
+leave it off for one that submits billed or queued jobs. No built-in backend is
+retry-safe: native, Aer and CUNQA never report `Unresponsive`, and QMIO retries on
+its own before it reports a definitive error.
+
+A third-party backend that answers `true` must make a failed call give back the
+seed indices it took (`CallSeeds::count` before the call, `CallSeeds::rewind_to`
+on `Unresponsive`). If it sends a shot-distributed call as several calls, as the
+trait's default `run_shots_distributed` does, it overrides `run_shots_distributed`
+to do the same around `polypus_backend::run_shot_groups`, as the bridge does;
+otherwise the retry gives the groups that had succeeded new seed indices.
 
 ### Orphans, and the `PR_SET_PDEATHSIG` caveat
 

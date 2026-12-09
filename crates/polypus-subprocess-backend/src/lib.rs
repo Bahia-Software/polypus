@@ -43,9 +43,14 @@
 //! A worker found dead — it crashed or exited, or the bridge killed it after a
 //! timeout or a protocol error — is replaced at the start of the next call by a
 //! fresh worker, spawned and handshaken from the same configuration, so one fault
-//! fails the call it hit rather than every later call on the backend. The calls keep
-//! their seed numbering ([`CallSeeds`]) across the replacement. A closed backend
-//! starts no worker.
+//! fails the call it hit rather than every later call on the backend. A call that
+//! fails as `Unresponsive` gives back the seed indices it took ([`CallSeeds`]), so
+//! the next call gets them. A closed backend starts no worker.
+//!
+//! A planner makes such a call again only on a backend built
+//! [`with_retry_safe`](SubprocessBackend::with_retry_safe)`(true)` (option
+//! `retry_safe`), since a retry sends the request to the worker again; the retry
+//! then sends the seeds the failed call sent (contract C-7).
 //!
 //! ## Cancellation
 //!
@@ -76,8 +81,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use polypus_backend::{
-    register_backend, BackendBuildContext, BackendError, BoundCircuit, CallSeeds, Counts,
-    OptionValue, QuantumBackend, RunParams,
+    register_backend, run_shot_groups, BackendBuildContext, BackendError, BoundCircuit, CallSeeds,
+    Counts, OptionValue, QuantumBackend, RunParams,
 };
 
 use protocol::{Circuit, Request, Response, PROTOCOL_VERSION};
@@ -723,8 +728,12 @@ pub struct SubprocessBackend {
     expected_parent: nix::unistd::Pid,
     /// The seed sent with each call: the run's on the first, then one derived
     /// from it and the call's index (contract C-7). A replacement worker does not
-    /// restart it.
+    /// restart it, and a call that fails as `Unresponsive` gives back the indices
+    /// it took.
     seeds: CallSeeds,
+    /// Whether a planner may make a call again after it failed as `Unresponsive`
+    /// (see [`with_retry_safe`](Self::with_retry_safe)).
+    retry_safe: bool,
 }
 
 impl SubprocessBackend {
@@ -755,6 +764,7 @@ impl SubprocessBackend {
             config,
             expected_parent,
             seeds: CallSeeds::new(),
+            retry_safe: false,
         })
     }
 
@@ -762,6 +772,29 @@ impl SubprocessBackend {
     /// been replaced.
     pub fn worker_pid(&self) -> u32 {
         self.pid.load(Ordering::SeqCst)
+    }
+
+    /// Say whether a planner may make a call again after its worker died or hung
+    /// ([`QuantumBackend::retry_safe`]): `true` only for a worker whose calls have
+    /// no effect beyond their result, such as a simulator, since a retry sends the
+    /// request again. The default is `false`.
+    pub fn with_retry_safe(mut self, retry_safe: bool) -> Self {
+        self.retry_safe = retry_safe;
+        self
+    }
+
+    /// Run `call`, and if it fails as `Unresponsive`, give back the seed indices
+    /// it took, so that a retry of it sends the same seeds (contract C-7).
+    fn giving_back_seeds(
+        &self,
+        call: impl FnOnce() -> Result<Vec<Counts>, BackendError>,
+    ) -> Result<Vec<Counts>, BackendError> {
+        let count = self.seeds.count();
+        let result = call();
+        if let Err(BackendError::Unresponsive(_)) = &result {
+            self.seeds.rewind_to(count);
+        }
+        result
     }
 
     fn lock_slot(&self) -> MutexGuard<'_, Slot> {
@@ -819,13 +852,17 @@ impl SubprocessBackend {
     /// [`DEFAULT_RECV_TIMEOUT_MS`]; a present-but-malformed value is an error, not a
     /// fallback), `max_frame_bytes` (default [`DEFAULT_MAX_FRAME_BYTES`]; a positive
     /// integer, same strictness), `arm_pdeathsig` (default true; false spellings, case-insensitive:
-    /// `false`/`0`/`no`/`off`), `cwd` (optional). Every option but `command` is a
-    /// string; a list there is an error, not a fallback to the default.
+    /// `false`/`0`/`no`/`off`), `cwd` (optional), `retry_safe` (default false; see
+    /// [`with_retry_safe`](Self::with_retry_safe); `true`/`1`/`yes`/`on` or
+    /// `false`/`0`/`no`/`off`, case-insensitive, anything else an error). Every
+    /// option but `command` is a string; a list there is an error, not a fallback
+    /// to the default.
     pub fn from_context(
         ctx: &BackendBuildContext,
     ) -> Result<Arc<dyn QuantumBackend>, BackendError> {
         let config = config_from_context(ctx)?;
-        let backend = SubprocessBackend::spawn(config)?;
+        let retry_safe = retry_safe_from_context(ctx)?;
+        let backend = SubprocessBackend::spawn(config)?.with_retry_safe(retry_safe);
         Ok(Arc::new(backend))
     }
 }
@@ -927,6 +964,23 @@ fn config_from_context(ctx: &BackendBuildContext) -> Result<SubprocessConfig, Ba
     })
 }
 
+/// Read the `retry_safe` option: absent is `false`; present, it must be
+/// `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off` (case- and
+/// whitespace-insensitive). Anything else is an error rather than a default,
+/// since a typo must not make the bridge send a request twice.
+fn retry_safe_from_context(ctx: &BackendBuildContext) -> Result<bool, BackendError> {
+    let Some(value) = ctx.option_str("retry_safe")? else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(BackendError::Conversion(format!(
+            "the 'subprocess' backend's 'retry_safe' option must be true or false, got {value:?}"
+        ))),
+    }
+}
+
 /// Register this backend under [`BACKEND_NAME`] in the process-wide registry, so the
 /// Polypus factory (or any name-driven path) can build it. Idempotent — safe to call
 /// more than once (last registration wins).
@@ -958,8 +1012,9 @@ fn to_wire_circuit(bc: &BoundCircuit) -> Result<Circuit, BackendError> {
     }
 }
 
-impl QuantumBackend for SubprocessBackend {
-    fn run_circuits(
+impl SubprocessBackend {
+    /// Send one run request to the worker and wait for its reply.
+    fn run_request(
         &self,
         qcs: &[BoundCircuit],
         params: &RunParams,
@@ -998,6 +1053,32 @@ impl QuantumBackend for SubprocessBackend {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+impl QuantumBackend for SubprocessBackend {
+    fn run_circuits(
+        &self,
+        qcs: &[BoundCircuit],
+        params: &RunParams,
+    ) -> Result<Vec<Counts>, BackendError> {
+        self.giving_back_seeds(|| self.run_request(qcs, params))
+    }
+
+    /// One request per group of equal shot counts, as the trait's default sends
+    /// them; if one fails as `Unresponsive`, the whole call gives back its seed
+    /// indices, so a retry sends every request with the seed it had.
+    fn run_shots_distributed(
+        &self,
+        qc: &BoundCircuit,
+        shot_batches: &[u32],
+        params: &RunParams,
+    ) -> Result<Vec<Counts>, BackendError> {
+        self.giving_back_seeds(|| run_shot_groups(self, qc, shot_batches, params))
+    }
+
+    fn retry_safe(&self) -> bool {
+        self.retry_safe
     }
 
     fn cancel(&self) {
@@ -1289,6 +1370,33 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(cfg.recv_timeout.as_millis(), 1500);
+    }
+
+    #[test]
+    fn retry_safe_defaults_to_false_and_rejects_anything_but_a_boolean() {
+        let of = |v: &str| retry_safe_from_context(&ctx(&[("command", "w"), ("retry_safe", v)]));
+        assert!(!retry_safe_from_context(&ctx(&[("command", "w")])).unwrap());
+        for yes in ["true", "1", "yes", "on", " TRUE "] {
+            assert!(of(yes).unwrap(), "{yes:?} is true");
+        }
+        for no in ["false", "0", "no", "off", "Off"] {
+            assert!(!of(no).unwrap(), "{no:?} is false");
+        }
+        for bad in ["", "ture", "2"] {
+            match of(bad) {
+                Err(BackendError::Conversion(m)) => assert!(m.contains("retry_safe"), "{m}"),
+                other => panic!("{bad:?} must be a Conversion error, got {other:?}"),
+            }
+        }
+        let mut list = ctx(&[("command", "w")]);
+        list.options.insert(
+            "retry_safe".to_string(),
+            OptionValue::from(vec!["true".to_string()]),
+        );
+        assert!(matches!(
+            retry_safe_from_context(&list),
+            Err(BackendError::Conversion(_))
+        ));
     }
 
     #[test]
