@@ -246,9 +246,6 @@ pub fn run_quantum_circuit<'py>(
     // the GIL is released; a path that cannot be created leaves the run
     // untraced.
     let py = qc.py();
-    // The scheduler's backend, built here on its first use, or `None` for a
-    // backend of the call's own.
-    let lease = session.map(|session| session.lease(py)).transpose()?;
     let header = TraceHeader {
         flow: TraceFlow::RunCircuit,
         id: id.clone(),
@@ -262,6 +259,14 @@ pub fn run_quantum_circuit<'py>(
         seed: effective_seed,
     };
     let tracer = py.detach(|| call_trace::open(trace, header));
+    // The scheduler's backend, or `None` for a backend of the call's own.
+    // Built here on the scheduler's first use, so the trace counts the
+    // build and closes with its error, as it does for a backend of the
+    // call's own.
+    let lease = session
+        .map(|session| session.lease(py))
+        .transpose()
+        .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     // The flow's handle on the trace, moved into the run below.
     let flow_trace = tracer.clone();
 

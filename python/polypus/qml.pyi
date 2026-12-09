@@ -30,11 +30,11 @@ from . import (
     Qubo,
     RunResult,
     SampleCost,
+    Scheduler,
     TrainResult,
     _FloatVector,
     _Method,
     _Options,
-    Scheduler,
     _Target,
     _TrainCallback,
 )

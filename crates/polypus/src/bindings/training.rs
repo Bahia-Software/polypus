@@ -323,9 +323,6 @@ pub fn train<'py>(
     // the header line to the file, so the GIL is released; a path that cannot
     // be created leaves the run untraced.
     let py = method.py();
-    // The scheduler's backend, built here on its first use, or `None` for a
-    // backend of the call's own.
-    let lease = session.map(|session| session.lease(py)).transpose()?;
     let header = TraceHeader {
         flow: TraceFlow::Train,
         id: effective_id.clone(),
@@ -339,6 +336,14 @@ pub fn train<'py>(
         seed: Some(effective_seed),
     };
     let tracer = py.detach(|| call_trace::open(trace, header));
+    // The scheduler's backend, or `None` for a backend of the call's own.
+    // Built here on the scheduler's first use, so the trace counts the
+    // build and closes with its error, as it does for a backend of the
+    // call's own.
+    let lease = session
+        .map(|session| session.lease(py))
+        .transpose()
+        .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     let flow = TrainFlow {
         factory: VqcOracleFactory {
             circuit: circuit_source,

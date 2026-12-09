@@ -207,17 +207,16 @@ pub(super) fn call_qpus(
         (None, None) => Ok(UnsignedArg::of(1)),
         (None, Some(session)) => Ok(UnsignedArg::of(session.qpus())),
         (Some(n_qpus), None) => Ok(n_qpus),
-        (Some(n_qpus), Some(session)) => {
-            if n_qpus.in_range("n_qpus", "", u32::MAX).ok() == Some(session.qpus()) {
-                Ok(n_qpus)
-            } else {
-                Err(configuration_error(format!(
-                    "n_qpus={n_qpus} differs from the scheduler's n_qpus={}; omit it to \
-                     run on the scheduler's QPUs",
-                    session.qpus()
-                )))
-            }
-        }
+        // An `n_qpus` out of range is left to `check_arguments`, which says
+        // what the setting takes.
+        (Some(n_qpus), Some(session)) => match n_qpus.at_least_one("n_qpus", u32::MAX) {
+            Ok(value) if value != session.qpus() => Err(configuration_error(format!(
+                "n_qpus={value} differs from the scheduler's n_qpus={}; omit it to run \
+                 on the scheduler's QPUs",
+                session.qpus()
+            ))),
+            _ => Ok(n_qpus),
+        },
     }
 }
 

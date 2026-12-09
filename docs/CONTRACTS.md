@@ -103,12 +103,12 @@ on the Rust side (C-7) and forwarded as is; the seal refuses a `seeds` whose
 length is not the number of circuits (`ValueError`), and an unseeded run sends
 none.
 
-`family_id` is the id of the run that raised the family
-(`ExecutionConfig::id` when the backend was built), whose charset is
-constrained by C-9; only CUNQA receives it, as the name of the family to run
-on. A run on a `polypus.Scheduler`'s backend has its own id but runs on the
-family the scheduler raised, `session_{n_qpus}_cunqa_<uuid>`. The local seal receives no run id: it
-creates nothing named after the run, and the id reaches the caller in
+`family_id` is the id of the run that raised the family (`ExecutionConfig::id`
+when the backend was built), whose charset is constrained by C-9; only CUNQA
+receives it, as the name of the family to run on. A run on a
+`polypus.Scheduler`'s backend has an id of its own but runs on the family the
+scheduler raised, `session_{n_qpus}_cunqa_<uuid>`. The local seal receives no
+run id: it creates nothing named after the run, and the id reaches the caller in
 `RunResult.id`. Neither seal receives a `backend` kwarg: the local seal always
 runs Aer's `AerSimulator` (the caller's `backend="aer"` / `"polypus"` choice is
 resolved on the Rust side before any seam call), and CUNQA picks no simulator

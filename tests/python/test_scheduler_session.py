@@ -16,6 +16,7 @@ import pytest
 pytest.importorskip("qiskit_aer")
 
 import polypus  # noqa: E402
+from call_trace import check_trace, read_trace  # noqa: E402
 from fake_cunqa import FakeCunqa  # noqa: E402
 
 
@@ -24,8 +25,10 @@ def _cunqa():
 
 
 def _run(**where):
+    # Eight equally likely outcomes in 512 shots: two runs seeded apart do
+    # not give the same counts by chance.
     return polypus.run_quantum_circuit(
-        polypus.Circuit(2).h(0).cx(0, 1).measure_all(), shots=64, seed=5, **where
+        polypus.Circuit(3).h(0).h(1).h(2).measure_all(), shots=512, seed=5, **where
     )
 
 
@@ -72,8 +75,9 @@ def _qml_train(**where):
 
 def _qml_predict(**where):
     feature_map, ansatz = _qml_model()
+    rows = [[0.3], [0.9], [1.5], [2.1]]
     return polypus.qml.predict(
-        feature_map, ansatz, [[0.1], [0.7]], [0.4], shots=16, seed=5, **where
+        feature_map, ansatz, rows, [0.4], shots=256, seed=5, **where
     )
 
 
@@ -248,21 +252,106 @@ def test_a_scheduler_running_a_call_refuses_another(monkeypatch):
     assert fake.names().count("qdrop") == 1
 
 
+def test_closing_a_scheduler_a_call_runs_on_drops_it_after_the_call(monkeypatch):
+    fake = _BlockingGather().install(monkeypatch)
+    outcome = {}
+    scheduler = polypus.Scheduler(_cunqa(), n_qpus=2)
+
+    def first():
+        try:
+            outcome["result"] = _train(scheduler=scheduler)
+        except BaseException as error:  # noqa: BLE001 - checked below
+            outcome["error"] = error
+
+    worker = threading.Thread(target=first)
+    worker.start()
+    try:
+        assert fake.gathering.wait(60)
+        scheduler.close()
+        assert scheduler.closed
+        assert "qdrop" not in fake.names()
+        with pytest.raises(polypus.ConfigurationError, match="closed"):
+            _run(scheduler=scheduler)
+    finally:
+        fake.release.set()
+        worker.join(120)
+    assert "error" not in outcome, outcome
+    assert fake.names().count("qraise") == 1
+    assert fake.names().count("qdrop") == 1
+
+
+class _FailingFirstRaise(FakeCunqa):
+    """Its first ``qraise`` fails, as SLURM refusing the job would."""
+
+    def qraise(self, *args, **kwargs):
+        if "qraise" not in self.names():
+            self.calls.append(("qraise", {}))
+            raise RuntimeError("sbatch refused the job")
+        return super().qraise(*args, **kwargs)
+
+
+def test_a_scheduler_whose_qpus_failed_to_rise_tries_again(monkeypatch):
+    fake = _FailingFirstRaise().install(monkeypatch)
+    scheduler = polypus.Scheduler(_cunqa(), n_qpus=2)
+    with pytest.raises(RuntimeError, match="sbatch refused"):
+        with scheduler:
+            pass
+    assert not scheduler.closed
+    with scheduler:
+        _train(scheduler=scheduler)
+    assert fake.names().count("qraise") == 2
+    assert fake.names().count("qdrop") == 1
+
+
+@pytest.mark.parametrize("name", ["run_quantum_circuit", "train"])
+def test_a_call_whose_scheduler_fails_to_raise_its_qpus_traces_it(
+    monkeypatch, tmp_path, name
+):
+    # The call builds the scheduler's backend, so its trace counts the raise
+    # and closes with the error, as on a backend of the call's own (C-12).
+    _FailingFirstRaise().install(monkeypatch)
+    call, _ = ENTRIES[name]
+    scheduler = polypus.Scheduler(_cunqa(), n_qpus=2)
+    with pytest.raises(RuntimeError, match="sbatch refused"):
+        call(scheduler=scheduler, trace=tmp_path / "raise.jsonl")
+    trace = read_trace(tmp_path / "raise.jsonl")
+    check_trace(trace)
+    assert trace.end["status"] == "error"
+
+
+TARGET_ARGUMENTS = {
+    "target": polypus.Aer(),
+    "infrastructure": "local",
+    "backend": "polypus",
+    "sim_method": "statevector",
+    "noise_model": object(),
+    "nodes": 2,
+    "cores_per_qpu": 4,
+    "walltime": "01:00:00",
+    "fusion": True,
+    "options": {"endpoint": "tcp://localhost:1"},
+}
+# The arguments each entry point does not take.
+NOT_TAKEN = {
+    "qml.train": {"fusion"},
+    "qml.predict": {"fusion", "options"},
+}
+
+
 @pytest.mark.parametrize(
-    "extra",
+    ("name", "argument"),
     [
-        {"target": polypus.Aer()},
-        {"infrastructure": "local"},
-        {"backend": "polypus"},
-        {"nodes": 2},
-        {"sim_method": "statevector"},
+        (name, argument)
+        for name in ENTRIES
+        for argument in TARGET_ARGUMENTS
+        if argument not in NOT_TAKEN.get(name, ())
     ],
-    ids=["target", "infrastructure", "backend", "nodes", "sim_method"],
 )
-def test_a_scheduler_excludes_the_target_arguments(extra):
+def test_a_scheduler_excludes_the_target_arguments(name, argument):
+    call, _ = ENTRIES[name]
     with polypus.Scheduler(polypus.Aer()) as scheduler:
-        with pytest.raises(polypus.ConfigurationError, match="scheduler"):
-            _run(scheduler=scheduler, **extra)
+        with pytest.raises(polypus.ConfigurationError, match=f"scheduler=.*{argument}"):
+            call(scheduler=scheduler, **{argument: TARGET_ARGUMENTS[argument]})
 
 
 def test_n_qpus_is_the_schedulers_unless_it_differs(monkeypatch):
@@ -270,8 +359,10 @@ def test_n_qpus_is_the_schedulers_unless_it_differs(monkeypatch):
     with polypus.Scheduler(_cunqa(), n_qpus=2) as scheduler:
         assert len(_run(scheduler=scheduler).counts) == 2
         assert len(_run(scheduler=scheduler, n_qpus=2).counts) == 2
-        with pytest.raises(polypus.ConfigurationError, match="n_qpus"):
+        with pytest.raises(polypus.ConfigurationError, match="n_qpus=3 differs"):
             _run(scheduler=scheduler, n_qpus=3)
+        with pytest.raises(polypus.ConfigurationError, match="n_qpus must be"):
+            _run(scheduler=scheduler, n_qpus=0)
 
 
 def test_n_qpus_defaults_to_one_without_a_scheduler():
@@ -283,8 +374,51 @@ def test_the_scheduler_checks_its_arguments():
         polypus.Scheduler("cunqa")
     with pytest.raises(polypus.ConfigurationError, match="n_qpus"):
         polypus.Scheduler(polypus.Aer(), n_qpus=0)
+    for target in (polypus.Qmio(), polypus.Registered("subprocess")):
+        with pytest.raises(polypus.ConfigurationError, match="Aer, .*Cunqa"):
+            polypus.Scheduler(target)
     scheduler = polypus.Scheduler(_cunqa(), n_qpus=2)
     assert scheduler.n_qpus == 2
     assert scheduler.target == _cunqa()
     assert not scheduler.closed
     assert repr(scheduler) == f"Scheduler({_cunqa()!r}, n_qpus=2)"
+
+
+_LEFT_OPEN = """
+import sys
+
+sys.path.insert(0, {tests!r})
+import atexit
+
+from _pytest.monkeypatch import MonkeyPatch
+from fake_cunqa import FakeCunqa
+
+import polypus
+
+fake = FakeCunqa().install(MonkeyPatch())
+# Registered first, so it runs after the scheduler's own exit handler.
+atexit.register(lambda: print("calls", fake.names(), flush=True))
+scheduler = polypus.Scheduler(polypus.Cunqa(nodes=1, cores_per_qpu=1), n_qpus=2)
+polypus.run_quantum_circuit(
+    polypus.Circuit(1).h(0).measure_all(), shots=8, seed=1, scheduler=scheduler
+)
+"""
+
+
+def test_a_scheduler_left_open_drops_its_family_at_exit():
+    # Python's finalization is too late to call qdrop (3.13 refuses it), so a
+    # scheduler still open at exit closes from an atexit handler.
+    import os
+    import subprocess
+    import sys
+
+    tests = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, "-c", _LEFT_OPEN.format(tests=tests)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=True,
+    ).stdout
+    (line,) = [line for line in out.splitlines() if line.startswith("calls")]
+    assert line.endswith("'qdrop']"), out

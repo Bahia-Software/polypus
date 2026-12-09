@@ -87,6 +87,7 @@ __all__ = [
     "Cunqa",
     "Qmio",
     "Registered",
+    "Scheduler",
     "train",
     "run_quantum_circuit",
     "statevector",
@@ -643,7 +644,9 @@ _Target = Union[Aer, Native, Cunqa, Qmio, Registered]
 
 @final
 class Scheduler:
-    def __new__(cls, target: Union[Aer, Native, Cunqa], *, n_qpus: int = 1) -> Scheduler: ...
+    def __new__(
+        cls, target: Union[Aer, Native, Cunqa], *, n_qpus: int = 1
+    ) -> Scheduler: ...
     @property
     def target(self) -> Union[Aer, Native, Cunqa]: ...
     @property

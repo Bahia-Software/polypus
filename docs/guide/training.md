@@ -24,7 +24,7 @@ Every argument after `method` is keyword-only. `shots`, `expectation_function` a
 | `qc` | Parameterized circuit: a `polypus.Circuit` with `polypus.Param(i)` angles, or a Qiskit `QuantumCircuit` |
 | `method` | `polypus.DE`, `polypus.PSO`, `polypus.QNG`, `polypus.CMAES`, `polypus.Adam`, `polypus.SPSA`, `polypus.Rotosolve`, or `polypus.External` for an optimizer from another library or of your own |
 | `shots` | Shots per circuit execution |
-| `n_qpus` | Number of QPUs the population is spread over (default 1) |
+| `n_qpus` | Number of QPUs the population is spread over (default 1, or the `scheduler`'s) |
 | `dimensions` | Optional number of variational parameters. Without it, the circuit's free parameters are counted; a value that differs raises `polypus.ConfigurationError` before anything runs |
 | `expectation_function` | The fitness: a `bitstring -> float` callable, a `polypus.CachedCost`, or a native `polypus.Qubo` / `polypus.Ising` |
 | `infrastructure` | `"local"` (default), `"cunqa"` or `"qmio"` |

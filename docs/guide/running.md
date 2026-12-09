@@ -113,7 +113,7 @@ with polypus.Scheduler(polypus.Cunqa(nodes=1), n_qpus=4) as scheduler:
     second = polypus.train(qc, polypus.CMAES(), shots=1000, expectation_function=cost, id="b", scheduler=scheduler)
 ```
 
-The QPUs are raised when the `with` block starts and dropped when it ends, also when it raises. Without `with`, the backend is built on first use and released by `scheduler.close()`, or when the scheduler is garbage-collected. `Scheduler` takes `polypus.Aer`, `polypus.Native` and `polypus.Cunqa` targets.
+The QPUs are raised when the `with` block starts and dropped when it ends, also when it raises. Without `with`, the backend is built on first use and released by `scheduler.close()`, when the scheduler is garbage-collected, or at interpreter exit. `close()` while another thread runs a call on the scheduler releases it when that call returns. On CUNQA the QPUs keep the walltime they were raised with, so a later call's walltime warning counts what is left of it. `Scheduler` takes `polypus.Aer`, `polypus.Native` and `polypus.Cunqa` targets.
 
 `run_quantum_circuit`, `train`, `qml.train` and `qml.predict` accept `scheduler=`. With it, `target=`, `infrastructure`, the provider arguments and `options=` raise `ConfigurationError`, as next to `target=`. `n_qpus` defaults to the scheduler's (1 without one); another value raises `ConfigurationError`. A call on a closed scheduler, or on one another thread is running a call on, raises `ConfigurationError`. A seeded call gives the same result with or without a scheduler.
 
