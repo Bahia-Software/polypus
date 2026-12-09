@@ -96,6 +96,8 @@ pub(super) fn train_with<'py>(
         None,
         None,
         "wrap",
+        None,
+        false,
     )
 }
 
@@ -173,5 +175,7 @@ pub(super) fn qml_train_with<'py>(
         None,
         None,
         "wrap",
+        None,
+        false,
     )
 }

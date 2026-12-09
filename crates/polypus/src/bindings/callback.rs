@@ -173,7 +173,7 @@ fn answer(returned: &Bound<'_, PyAny>) -> PyResult<ControlFlow<()>> {
 
 /// `value`'s `repr` and type for an error message, or a fixed text when the
 /// `repr` fails.
-fn shown(value: &Bound<'_, PyAny>) -> String {
+pub(crate) fn shown(value: &Bound<'_, PyAny>) -> String {
     let kind = value
         .get_type()
         .name()

@@ -18,7 +18,7 @@ result = polypus.train(
 )
 ```
 
-Optimizers **maximise** the fitness. For a minimisation problem, return the negated cost.
+Optimizers **maximise** the fitness. For a minimisation problem, pass `minimize=True` (see [Minimizing](#minimizing)) or return the negated cost.
 
 ## Parameters
 
@@ -42,6 +42,8 @@ Optimizers **maximise** the fitness. For a minimisation problem, return the nega
 | `trace` | Keyword-only. Optional path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12). See [Tracing the calls of a run](#tracing-the-calls-of-a-run). |
 | `bounds` | Keyword-only. Optional box the search stays in: one `(lower, upper)` pair per dimension. See [Bounds](#bounds). |
 | `bounds_mode` | Keyword-only. `"wrap"` (default) or `"clip"`: what happens at an edge of `bounds`. See [Bounds](#bounds). |
+| `stop` | Keyword-only. Optional `polypus.StopCriteria`: tolerances and an evaluation budget checked after every iteration. See [Stop criteria](#stop-criteria). |
+| `minimize` | Keyword-only. `True` minimises `expectation_function` instead of maximising it; default `False`. See [Minimizing](#minimizing). |
 
 Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or without a `callback`. An exception raised by `expectation_function`, by the `ask()` or `tell()` of an [external optimizer](#external-optimizers), or by a `callback`, propagates as itself.
 
@@ -54,9 +56,9 @@ Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or w
 | `best_params` | `list[float]`, the optimized parameters |
 | `best_fitness` | Fitness at those parameters |
 | `iterations_run` | Iterations actually run, early stopping included |
-| `fitness_history` | `list[float]`, the convergence curve: the best fitness so far after each iteration run, so it never decreases and has `iterations_run` entries. It ends at `best_fitness`, except when a gradient-free optimizer trains on minibatches: its curve holds the minibatch estimates it steered by, while `best_fitness` is re-scored on the whole training set |
+| `fitness_history` | `list[float]`, the convergence curve: the best fitness so far after each iteration run, so it never decreases (never increases with `minimize=True`) and has `iterations_run` entries. It ends at `best_fitness`, except when a gradient-free optimizer trains on minibatches: its curve holds the minibatch estimates it steered by, while `best_fitness` is re-scored on the whole training set |
 | `converged` | Whether the convergence criterion was met |
-| `stop_reason` | What ended the run: `"iteration_budget"` (`generations`, `max_iters` or `sweeps` used up), `"evaluation_budget"` (L-SHADE's budget, `External`'s `max_evaluations`), `"fitness_tolerance"` (the best fitness stagnated: DE, SHADE, L-SHADE, CMA-ES, Adam, Rotosolve), `"parameter_tolerance"` (PSO's swarm collapsed), `"degenerate"` (CMA-ES's search distribution degenerated), `"optimizer_finished"` (`External`'s `ask()` proposed nothing) or `"callback"` |
+| `stop_reason` | What ended the run: `"iteration_budget"` (`generations`, `max_iters` or `sweeps` used up), `"evaluation_budget"` (L-SHADE's budget, `External`'s `max_evaluations`), `"fitness_tolerance"` (the best fitness stagnated: DE, SHADE, L-SHADE, CMA-ES, Adam, Rotosolve), `"parameter_tolerance"` (PSO's swarm collapsed), `"degenerate"` (CMA-ES's search distribution degenerated), `"optimizer_finished"` (`External`'s `ask()` proposed nothing) or `"callback"`; `"fitness_tolerance"`, `"parameter_tolerance"` and `"evaluation_budget"` also name a [stop criterion](#stop-criteria) |
 | `n_evaluations` | Candidates scored as a fitness, counted like `TrainProgress.evaluations`, plus, when a gradient-free optimizer trains on minibatches, the re-score of `best_params` on the whole training set. The shifted circuits of an exact gradient (`Adam` in `qml.Model.fit`) and the final re-evaluation are not counted |
 | `final_params` | With `final_shots`, the re-evaluated candidate with the best value; otherwise `None` |
 | `final_fitness` | With `final_shots`, its value with `final_shots` shots; otherwise `None` |
@@ -644,7 +646,7 @@ result.final_fitness  # its value with 4096 shots
 | `DE` (every `strategy`), `PSO`, `CMAES`, `External` | `best_params` and the four best other distinct candidates the run scored |
 | `QNG`, `Adam`, `SPSA`, `Rotosolve` | `best_params` |
 
-`final_params` is the candidate with the highest re-evaluated value, `best_params` on a tie. Re-evaluating the best few candidates of a population, as Novák et al. recommend, lets the run pick one whose value with many shots beats `best_params`, which may have come first only by its noise. `final_fitness` is then the highest of a few fresh estimates, so it is still slightly optimistic, though far less than `best_fitness`, the highest of the whole run; when `best_params` is re-evaluated alone, it has no bias. `best_params`, `best_fitness` and `fitness_history` remain what the optimizer found: a seeded run sends the same batches with and without `final_shots`, and then the final batch. Without it, `final_params` and `final_fitness` are `None`.
+`final_params` is the candidate with the highest re-evaluated value (the lowest with `minimize=True`), `best_params` on a tie. Re-evaluating the best few candidates of a population, as Novák et al. recommend, lets the run pick one whose value with many shots beats `best_params`, which may have come first only by its noise. `final_fitness` is then the highest of a few fresh estimates, so it is still slightly optimistic, though far less than `best_fitness`, the highest of the whole run; when `best_params` is re-evaluated alone, it has no bias. `best_params`, `best_fitness` and `fitness_history` remain what the optimizer found: a seeded run sends the same batches with and without `final_shots`, and then the final batch. Without it, `final_params` and `final_fitness` are `None`.
 
 `final_shots` must be an integer `>= 1`, checked before anything runs: `0` raises `ValueError`, and a value that is not an integer, such as `4096.0` or `True`, raises `TypeError`, as it does for `shots`. `qml.train` and `qml.Model.fit` take it as a keyword argument and run every training circuit of each candidate with those shots, every training sample even with `fit`'s `batch_size`; `fit` refuses it with `exact=True`, which uses no shots. The batch holds at most five candidates, so it costs up to `5 × final_shots` shots per training circuit. It is sent once the optimizer has stopped, whether by its budget or its early stop, but not after an error or Ctrl+C. It is the run's last batch, so it gets a sampling stream of its own, like every batch (contract C-7): its values are independent of the training's, and a seeded run still reproduces them. With `infrastructure="cunqa"`, the walltime warning does not count it, so leave time for it in `walltime`; if the QPUs are released first, the batch fails like any other and `train` raises. The run logs `best_params` and `best_fitness` before the batch (at `INFO`) and again as a warning if it fails, so the optimizer's result can still be read from the log.
 
@@ -659,7 +661,7 @@ result.final_fitness  # its value with 4096 shots
 | Field | Content |
 |---|---|
 | `iteration` | Iterations completed: 1 on the first call, `iterations_run` on the last |
-| `best_fitness` | The best fitness so far: the entry this iteration leaves in `fitness_history`, so it never decreases |
+| `best_fitness` | The best fitness so far: the entry this iteration leaves in `fitness_history`, so it never decreases (never increases with `minimize=True`) |
 | `best_params` | `list[float]`, the parameters of `best_fitness`; a new list on every access |
 | `evaluations` | Candidates scored so far (see below) |
 
@@ -707,6 +709,40 @@ An iteration is a generation of `DE`, `PSO` and `CMAES` (counted across `CMAES` 
 `evaluations` counts the candidates the optimizer has had scored, each candidate of each batch once, including the point an exact gradient measures in its own batch (`Adam` in `qml.Model.fit`). The shifted circuits of that gradient, the calls of `QNG`'s `variance_function` and the final re-evaluation are not counted. In `train` a candidate is one circuit; in `qml.train` and `qml.Model.fit` it is one circuit per training sample. With `batch_size` in `qml.Model.fit`, `best_fitness` is the minibatch estimate the optimizer steers by, except for `Adam`, which tracks its best on the whole training set.
 
 An exception raised in the callback propagates as itself, `KeyboardInterrupt` included, and the run returns no result and sends no final re-evaluation. A `callback` that is neither callable nor `None` raises `TypeError` before anything runs. A callback that never stops the run leaves its result unchanged: a seeded run returns the same `TrainResult` with and without it.
+
+## Stop criteria
+
+`stop`, a keyword argument of `train` and `qml.train`, stops a run on criteria of its own, on top of the optimizer's own rule (its budget and, for some, its `tolerance`). It takes a `polypus.StopCriteria`, whose fields are keyword-only; a field left `None` never stops the run:
+
+| Field | Stops the run when | Units | `stop_reason` |
+|---|---|---|---|
+| `fitness_tolerance` | `best_fitness` improved by less than it over the last `patience` iterations | Those of `expectation_function` | `"fitness_tolerance"` |
+| `parameter_tolerance` | every value of `best_params` stayed within a range narrower than it over the last `patience` iterations | The parameters' own: radians for rotation angles | `"parameter_tolerance"` |
+| `max_evaluations` | `TrainProgress.evaluations` reached it | Candidates scored | `"evaluation_budget"` |
+| `patience` | Not a criterion: the iterations both tolerances look back over, at least 1; 20 when not given | Iterations | |
+
+The criteria are checked at the end of every iteration (as [defined for `callback`](#watching-and-stopping-a-run)), after the `callback`. The first one met stops the run, which returns what it has reached, as after a callback's stop, and still sends the [final re-evaluation](#final-re-evaluation). A tolerance sets `converged`; the budget does not. When several are met at the same iteration, `stop_reason` names the first in the table; a `callback` that stops the run at that iteration wins, with `"callback"`.
+
+A tolerance can stop the run at iteration `patience + 1` at the earliest. `max_evaluations` is a soft budget: it is checked after each iteration, so the run can pass it by up to one iteration's batch, such as a whole generation of `DE`. `External`'s `max_evaluations` and L-SHADE's schedule are hard budgets.
+
+```python
+stop = polypus.StopCriteria(fitness_tolerance=1e-4, patience=10, max_evaluations=20_000)
+result = polypus.train(qc, polypus.DE(generations=500), ..., stop=stop)
+result.stop_reason  # "fitness_tolerance", "evaluation_budget" or "iteration_budget"
+```
+
+A negative or non-finite tolerance, a `patience` of 0 or without a tolerance, and a `max_evaluations` of 0 raise `ConfigurationError` when the `StopCriteria` is created. A `stop` that is not a `StopCriteria` or `None` raises `TypeError` before anything runs. Criteria that never stop a run leave its result unchanged: a seeded run returns the same `TrainResult` with and without them. `qml.Model.fit` does not take `stop`; its `callback` can stop it.
+
+## Minimizing
+
+Every optimizer maximises. `minimize=True`, a keyword argument of `train` and `qml.train`, minimises `expectation_function` instead: the optimizer is handed the negated fitness, and the negated gradient where it has an exact one, and everything the run reports is in the sign of `expectation_function`: `best_fitness`, `fitness_history`, `final_params` and `final_fitness`, what the `callback` sees and what the trace writes. A `fitness_tolerance` then measures a decrease. An [external optimizer](#external-optimizers) maximises like the others, so its `tell()` receives the negated values.
+
+```python
+result = polypus.train(qc, polypus.Adam(), ..., expectation_function=energy, minimize=True)
+result.best_fitness  # the lowest energy found
+```
+
+A seeded run with `minimize=True` sends the same circuits as one that maximises the negated function, and reports its values negated. With `minimize=False`, the default, runs are unchanged.
 
 ## Tracing the calls of a run
 

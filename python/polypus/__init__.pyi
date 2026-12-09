@@ -77,6 +77,7 @@ __all__ = [
     "RunResult",
     "TrainResult",
     "TrainProgress",
+    "StopCriteria",
     "Qubo",
     "Ising",
     "CachedCost",
@@ -541,6 +542,29 @@ class TrainProgress:
     @property
     def evaluations(self) -> int: ...
 
+# `train(stop=...)`: when a run stops besides its optimizer's own rule. It
+# defines `__eq__`, so (as for `Param`) it is unhashable at runtime.
+@final
+class StopCriteria:
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    def __eq__(self, value: object, /) -> bool: ...
+    def __new__(
+        cls,
+        *,
+        fitness_tolerance: Optional[float] = None,
+        patience: Optional[int] = None,
+        parameter_tolerance: Optional[float] = None,
+        max_evaluations: Optional[int] = None,
+    ) -> StopCriteria: ...
+    @property
+    def fitness_tolerance(self) -> Optional[float]: ...
+    @property
+    def patience(self) -> int: ...
+    @property
+    def parameter_tolerance(self) -> Optional[float]: ...
+    @property
+    def max_evaluations(self) -> Optional[int]: ...
+
 # ── Native cost observables ─────────────────────────────────────────────────
 
 @final
@@ -680,6 +704,8 @@ def train(
     target: Optional[_Target] = None,
     bounds: Optional[_Bounds] = None,
     bounds_mode: _BoundsMode = "wrap",
+    stop: Optional[StopCriteria] = None,
+    minimize: bool = False,
 ) -> TrainResult: ...
 def run_quantum_circuit(
     qc: Union[QuantumCircuit, Circuit, str],

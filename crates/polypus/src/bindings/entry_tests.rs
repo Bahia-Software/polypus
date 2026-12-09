@@ -177,6 +177,8 @@ fn train_case<'py>(
         None,
         None,
         "wrap",
+        None,
+        false,
     )
 }
 
@@ -219,6 +221,8 @@ fn qml_train_case<'py>(
         None,
         None,
         "wrap",
+        None,
+        false,
     )
 }
 
@@ -774,6 +778,8 @@ fn qml_rejects_qmio_before_reading_the_model() {
             None,
             None,
             "wrap",
+            None,
+            false,
         )
         .expect_err("qmio is rejected");
         let predict_err = qml_predict(

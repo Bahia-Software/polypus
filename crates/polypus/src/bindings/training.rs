@@ -18,6 +18,7 @@ use super::options::OptionsArg;
 use super::prepare::{self, Entry, TargetArgs};
 use super::results::{finish_optimization, log_training_start};
 use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
+use super::stop::validate_stop;
 use super::{call_trace, python_log, python_version};
 use crate::evaluation::{CircuitSource, OracleErrorSlot, VqcOracleFactory};
 use crate::exceptions::configuration_error;
@@ -190,7 +191,17 @@ use crate::orchestration::TrainFlow;
 /// next to a `bounds` set on `PSO`, `QNG` or `Adam` raises
 /// `polypus.ConfigurationError` before anything runs. Without `bounds`, runs
 /// are unchanged.
-#[pyfunction(signature = (qc, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, *, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap"))]
+///
+/// `stop` (keyword-only, default `None`) is a `polypus.StopCriteria`: a
+/// fitness or parameter tolerance over `patience` iterations, or an
+/// evaluation budget, checked after every iteration on top of the
+/// optimizer's own rule. The first criterion met stops the run and is its
+/// `stop_reason`. `minimize=True` (keyword-only) minimises the fitness: every
+/// optimizer maximises, so it is handed the negated fitness, and the result,
+/// the callback and the trace show every value in the caller's sign. A
+/// `stop` that is not a `StopCriteria` or `None` raises `TypeError` before
+/// anything runs. Without them, runs are unchanged.
+#[pyfunction(signature = (qc, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, *, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap", stop=None, minimize=false))]
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
@@ -216,6 +227,8 @@ pub fn train<'py>(
     target: Option<Bound<'py, PyAny>>,
     bounds: Option<Vec<Vec<f64>>>,
     bounds_mode: &str,
+    stop: Option<Bound<'py, PyAny>>,
+    minimize: bool,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
@@ -268,6 +281,7 @@ pub fn train<'py>(
     )?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
+    let stop = validate_stop(stop.as_ref())?;
     // The native statevector backend runs pure-Rust circuits only, and QMIO
     // serialises GIL-free: neither can read a Qiskit template, which only the
     // interpreter can.
@@ -363,8 +377,8 @@ pub fn train<'py>(
         observer: training_observer(callback, &errors, &effective_id),
         errors: errors.clone(),
         trace: tracer.clone(),
-        stop: None,
-        minimize: false,
+        stop,
+        minimize,
     };
     // Release the GIL for the whole optimization: parameter binding and native
     // simulation are GIL-free, so holding it would stall every other Python
