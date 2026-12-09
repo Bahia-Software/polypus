@@ -441,6 +441,14 @@ class TestConstruction:
         [
             (lambda: polypus.Cunqa(nodes=0), "nodes must be >= 1"),
             (lambda: polypus.Cunqa(cores_per_qpu=0), "cores_per_qpu must be >= 1"),
+            (
+                lambda: polypus.Cunqa(circuits_per_qpu=0),
+                "^circuits_per_qpu must be an integer >= 1, got 0$",
+            ),
+            (
+                lambda: polypus.Cunqa(circuits_per_qpu=-1),
+                "^circuits_per_qpu must be an integer >= 1, got -1$",
+            ),
             (lambda: polypus.Cunqa(walltime="1-00:00:00"), "walltime"),
             (
                 lambda: polypus.Qmio(program_format="bogus"),
@@ -466,6 +474,8 @@ class TestConstruction:
             lambda: polypus.Native(fusion="yes"),
             lambda: polypus.Aer(sim_method=1),
             lambda: polypus.Registered("subprocess", options={"k": 1}),
+            lambda: polypus.Cunqa(circuits_per_qpu=True),
+            lambda: polypus.Cunqa(circuits_per_qpu=2.0),
         ],
     )
     def test_wrong_types_are_type_errors(self, build):
@@ -476,8 +486,11 @@ class TestConstruction:
         assert polypus.Native(fusion=False) != polypus.Native()
         assert polypus.Aer() != polypus.Native()
         assert repr(polypus.Cunqa(nodes=2)) == (
-            "Cunqa(nodes=2, cores_per_qpu=2, walltime=None, sim_method='automatic')"
+            "Cunqa(nodes=2, cores_per_qpu=2, walltime=None, sim_method='automatic', "
+            "circuits_per_qpu=2)"
         )
+        assert polypus.Cunqa(circuits_per_qpu=3) != polypus.Cunqa()
+        assert polypus.Cunqa(circuits_per_qpu=3).circuits_per_qpu == 3
         assert repr(polypus.Qmio()) == "Qmio(program_format='openqasm')"
 
     @pytest.mark.parametrize(

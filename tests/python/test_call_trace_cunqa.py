@@ -81,8 +81,8 @@ def test_cunqa_train_trace_forwarding(monkeypatch, tmp_path):
     trace = read_trace(tmp_path / "train.jsonl")
     check_trace(trace)
     waves = trace.events("wave")
-    assert all(wave["n"] <= 2 for wave in waves), (
-        "waves follow CUNQA's capabilities (n_qpus)"
+    assert all(wave["n"] <= 4 for wave in waves), (
+        "waves follow CUNQA's capabilities (circuits_per_qpu * n_qpus)"
     )
     assert sum(wave["n"] for wave in waves) == len(seen[True][1])
 

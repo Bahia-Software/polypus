@@ -192,9 +192,12 @@ class Cunqa(Infraestructure):
             )
 
         # Where these circuits start among the family's QPUs: circuit `i` runs on
-        # QPU `qpu_offset + i`. The Rust side sends one call per batch size when
-        # the shots split unevenly across the QPUs, and this keeps every replica
-        # on its own QPU, with its QPU's seed (#370).
+        # QPU `(qpu_offset + i) % len(qpus)`. The Rust side sends one call per
+        # batch size when the shots split unevenly across the QPUs, and this
+        # keeps every replica on its own QPU, with its QPU's seed (#370). A wave
+        # of more circuits than QPUs (`circuits_per_qpu`, #437) queues the extra
+        # ones behind the first on each QPU: a vQPU runs its jobs one at a time,
+        # in the order it got them, and `gather` reads them in that order.
         qpu_offset = args.get("qpu_offset", 0)
 
         # Simulation method for the vQPUs' Aer backend. The Rust side always
@@ -221,7 +224,7 @@ class Cunqa(Infraestructure):
 
             qjobs = []
             for i, qc in enumerate(qcs):
-                k = qpu_offset + i
+                k = (qpu_offset + i) % len(qpus)
                 if seeds is not None:
                     # `seed` (not `seed_simulator`) is the kwarg CUNQA's own
                     # docs name (reference/api/run_configuration.html). Each

@@ -90,7 +90,7 @@ Instead of the `infrastructure`/`backend` strings and their provider arguments, 
 |---|---|
 | `polypus.Aer(sim_method="automatic", noise_model=None)` | `infrastructure="local", backend="aer"` |
 | `polypus.Native(fusion=None)` | `infrastructure="local", backend="polypus"` |
-| `polypus.Cunqa(nodes=1, cores_per_qpu=2, walltime=None, sim_method="automatic")` | `infrastructure="cunqa"` |
+| `polypus.Cunqa(nodes=1, cores_per_qpu=2, walltime=None, sim_method="automatic", circuits_per_qpu=2)` | `infrastructure="cunqa"` |
 | `polypus.Qmio(program_format="openqasm")` | `infrastructure="qmio", backend=program_format` |
 | `polypus.Registered(name, options=None)` | `infrastructure=name, options=options` |
 

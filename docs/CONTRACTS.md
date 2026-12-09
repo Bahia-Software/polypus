@@ -95,11 +95,14 @@ absent, so a direct caller keeps Aer's default. An experiment Aer then refuses f
 lack of memory is raised as `polypus.InsufficientMemoryError` (see Failure modes).
 
 `qpu_offset` is where the call's circuits start among the CUNQA family's QPUs:
-circuit `i` runs on QPU `qpu_offset + i`. It is `0` except when a shot split
-across the QPUs is uneven, which the Rust side sends as one call per batch size,
-each with its first replica's index. The seal reads it with a default of `0`.
-`seeds` holds, for circuit `i`, the seed QPU `qpu_offset + i` runs with, derived
-on the Rust side (C-7) and forwarded as is; the seal refuses a `seeds` whose
+circuit `i` runs on QPU `(qpu_offset + i) % n`, `n` the family's QPU count. It
+is `0` except when a shot split across the QPUs is uneven, which the Rust side
+sends as one call per batch size, each with its first replica's index. The seal
+reads it with a default of `0`. A call holds up to `circuits_per_qpu * n`
+circuits (`polypus.Cunqa(circuits_per_qpu=2)`, #437): a vQPU runs the jobs it
+gets one at a time, in order, and `gather` reads them in that order.
+`seeds` holds, for circuit `i`, the seed it runs with, derived on the Rust side
+(C-7) and forwarded as is; the seal refuses a `seeds` whose
 length is not the number of circuits (`ValueError`), and an unseeded run sends
 none.
 
@@ -2083,7 +2086,11 @@ share shot noise, and the same seed replays the whole sequence:
   map (`polypus_backend::{stream_seed, CallSeeds}`). Calls are numbered in the
   order the backend receives them, which is the run's: the planners call a
   backend sequentially. Every `run_circuits` call counts, and so does a
-  `run_shots_distributed` call on CUNQA, which overrides it; Aer and the
+  `run_shots_distributed` call on CUNQA, which overrides it. A CUNQA
+  `run_circuits` call of more than `n_qpus` circuits (a wave of
+  `circuits_per_qpu * n_qpus`, #437) counts as one call per `n_qpus` of
+  them, so its seeds are those of the waves of `n_qpus` it replaces and do not
+  depend on `circuits_per_qpu`; Aer and the
   bridge use the trait's default, one `run_circuits` call per shot group, so
   an uneven shot split is several calls there. CUNQA runs QPU 0 with its
   call's seed and derives the other QPUs' from it (`qpu_seed`, above). A run

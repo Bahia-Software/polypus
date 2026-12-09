@@ -250,6 +250,52 @@ def test_train_runs_each_wave_on_the_family(monkeypatch):
     ]
 
 
+def test_two_circuits_per_qpu_by_default_share_one_wave(monkeypatch):
+    # #437: CUNQA 3.0.0's vQPUs queue their jobs (one at a time, first in first
+    # out), so a wave sends two circuits to each QPU and gathers them once.
+    fake = FakeCunqa().install(monkeypatch)
+    _train()
+    names = fake.names()
+    assert names[: names.index("gather")].count("run") == 4
+    assert [run["qpu"].index for run in fake.runs[:4]] == [0, 1, 0, 1]
+
+
+def _train_on(fake, monkeypatch, circuits_per_qpu):
+    # DE with a population of 7 on 3 QPUs: waves that do not fill every QPU.
+    fake.install(monkeypatch)
+    result = polypus.train(
+        polypus.Circuit(1).ry(0, polypus.Param(0)).measure_all(),
+        polypus.DE(generations=2, population_size=7),
+        shots=16,
+        n_qpus=3,
+        dimensions=1,
+        expectation_function=lambda bits: float(bits == "1"),
+        target=polypus.Cunqa(
+            nodes=1, cores_per_qpu=1, circuits_per_qpu=circuits_per_qpu
+        ),
+        id="per_qpu",
+        seed=3,
+    )
+    runs = [(run["qpu"].index, run["options"]["seed"]) for run in fake.runs]
+    return result, runs, fake.names().count("gather")
+
+
+@pytest.mark.parametrize("circuits_per_qpu", [2, 3])
+def test_seeded_training_does_not_depend_on_circuits_per_qpu(
+    monkeypatch, circuits_per_qpu
+):
+    # C-7: a wave of k * n_qpus circuits is seeded as k waves of n_qpus
+    # circuits were, so every circuit runs on the same QPU with the same seed.
+    one, one_runs, one_gathers = _train_on(FakeCunqa(), monkeypatch, 1)
+    many, many_runs, many_gathers = _train_on(
+        FakeCunqa(), monkeypatch, circuits_per_qpu
+    )
+    assert many.best_params == one.best_params
+    assert many.best_fitness == one.best_fitness
+    assert many_runs == one_runs
+    assert many_gathers < one_gathers
+
+
 def test_get_qpus_runs_once_per_family(monkeypatch):
     # #437: the QPU handles are looked up once per family, not once per wave.
     fake = FakeCunqa().install(monkeypatch)

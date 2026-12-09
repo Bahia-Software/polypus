@@ -17,7 +17,7 @@ use super::backend_config::{checked_allocation, reject_aer_only_args};
 use super::extract::UnsignedArg;
 use super::options::OptionsArg;
 use crate::exceptions::configuration_error;
-use crate::infrastructure::OptionValue;
+use crate::infrastructure::{OptionValue, DEFAULT_CIRCUITS_PER_QPU};
 
 /// Entry-point defaults of the string arguments. An argument that differs from
 /// its default is "given", and conflicts with `target=`.
@@ -162,6 +162,7 @@ pub(crate) enum Target {
         cores_per_qpu: u32,
         walltime: Option<String>,
         sim_method: String,
+        circuits_per_qpu: u32,
     },
     /// `options` comes from the entry point's `options=` (endpoint, …).
     Qmio {
@@ -223,14 +224,16 @@ impl Target {
                     cores_per_qpu: a2,
                     walltime: a3,
                     sim_method: a4,
+                    circuits_per_qpu: a5,
                 },
                 Self::Cunqa {
                     nodes: b1,
                     cores_per_qpu: b2,
                     walltime: b3,
                     sim_method: b4,
+                    circuits_per_qpu: b5,
                 },
-            ) => a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4,
+            ) => a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4 && a5 == b5,
             (
                 Self::Qmio {
                     program_format: a,
@@ -281,8 +284,10 @@ impl Target {
                 cores_per_qpu,
                 walltime,
                 sim_method,
+                circuits_per_qpu,
             } => format!(
-                "Cunqa(nodes={nodes}, cores_per_qpu={cores_per_qpu}, walltime={}, sim_method={})",
+                "Cunqa(nodes={nodes}, cores_per_qpu={cores_per_qpu}, walltime={}, sim_method={}, \
+                 circuits_per_qpu={circuits_per_qpu})",
                 optional(walltime)?,
                 text(sim_method)?
             ),
@@ -319,6 +324,7 @@ impl Target {
                 cores_per_qpu,
                 walltime,
                 sim_method,
+                circuits_per_qpu,
             } => Py::new(
                 py,
                 Cunqa {
@@ -326,6 +332,7 @@ impl Target {
                     cores_per_qpu,
                     walltime,
                     sim_method,
+                    circuits_per_qpu,
                 },
             )?
             .into_any(),
@@ -466,6 +473,7 @@ pub(crate) fn target_from_strings(
             cores_per_qpu,
             walltime: walltime.map(str::to_owned),
             sim_method: sim_method.to_owned(),
+            circuits_per_qpu: DEFAULT_CIRCUITS_PER_QPU,
         }),
         "qmio" => {
             #[cfg(not(feature = "qmio"))]
@@ -738,6 +746,7 @@ pub(crate) fn extract_target(obj: &Bound<'_, PyAny>) -> PyResult<Target> {
             cores_per_qpu: t.cores_per_qpu,
             walltime: t.walltime.clone(),
             sim_method: t.sim_method.clone(),
+            circuits_per_qpu: t.circuits_per_qpu,
         });
     }
     if let Ok(t) = obj.cast::<Qmio>() {
@@ -838,9 +847,10 @@ impl Native {
 /// Checked when built, as `run_quantum_circuit(..., infrastructure="cunqa")`
 /// checks the same arguments (contract C-11, **Execution integers**):
 /// `nodes`, then `cores_per_qpu`, each an integer from 1 to 4294967295, then
-/// `walltime` (`"HH:MM:SS"`). Each refusal is a `polypus.ConfigurationError`
-/// naming the argument and the value; a `bool`, or a value that is not an
-/// integer, is a `TypeError`.
+/// `walltime` (`"HH:MM:SS"`), and `circuits_per_qpu`, from 1 to 4294967295:
+/// the circuits a wave sends to each QPU, which queues them (#437). Each
+/// refusal is a `polypus.ConfigurationError` naming the argument and the
+/// value; a `bool`, or a value that is not an integer, is a `TypeError`.
 #[pyclass(module = "polypus", frozen)]
 pub struct Cunqa {
     #[pyo3(get)]
@@ -851,6 +861,8 @@ pub struct Cunqa {
     walltime: Option<String>,
     #[pyo3(get)]
     sim_method: String,
+    #[pyo3(get)]
+    circuits_per_qpu: u32,
 }
 
 #[pymethods]
@@ -862,22 +874,29 @@ impl Cunqa {
             cores_per_qpu=UnsignedArg::of(DEFAULT_CORES_PER_QPU),
             walltime=None,
             sim_method="automatic",
+            circuits_per_qpu=UnsignedArg::of(DEFAULT_CIRCUITS_PER_QPU),
         ),
-        text_signature = "(nodes=1, cores_per_qpu=2, walltime=None, sim_method=\"automatic\")"
+        text_signature = "(nodes=1, cores_per_qpu=2, walltime=None, sim_method=\"automatic\", \
+            circuits_per_qpu=2)"
     )]
     fn new(
         nodes: UnsignedArg<u32>,
         cores_per_qpu: UnsignedArg<u32>,
         walltime: Option<String>,
         sim_method: &str,
+        circuits_per_qpu: UnsignedArg<u32>,
     ) -> PyResult<Self> {
         let (nodes, cores_per_qpu) =
             checked_allocation("cunqa", &nodes, &cores_per_qpu, walltime.as_deref())?;
+        let circuits_per_qpu = circuits_per_qpu
+            .at_least_one("circuits_per_qpu", u32::MAX)
+            .map_err(configuration_error)?;
         Ok(Self {
             nodes,
             cores_per_qpu,
             walltime,
             sim_method: sim_method.to_owned(),
+            circuits_per_qpu,
         })
     }
 
