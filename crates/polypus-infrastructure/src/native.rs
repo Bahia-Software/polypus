@@ -1831,13 +1831,14 @@ fn bitstring(state: usize, width: usize) -> String {
 }
 
 impl QuantumBackend for NativeStatevectorBackend {
-    /// Restarts the sampling stream from the run's seed, when it has one, at
-    /// circuit 0 (C-7, #437).
+    /// Restarts the sampling stream from the run's seed at circuit 0 (C-7,
+    /// #437). An unseeded run goes on with the stream, so it does not replay
+    /// the shot noise of the run before it.
     fn begin_run(&self, params: &RunParams) {
         if let Some(seed) = params.seed {
             self.base_seed.store(seed, Ordering::Relaxed);
+            self.counter.store(0, Ordering::Relaxed);
         }
-        self.counter.store(0, Ordering::Relaxed);
     }
 
     fn run_circuits(
@@ -2731,6 +2732,23 @@ mod tests {
     /// #437: a backend shared by several runs (a `polypus.Scheduler`) starts
     /// each where a fresh backend would: `begin_run` restarts the stream from
     /// the run's seed.
+    /// An unseeded run on a shared backend goes on with the stream instead of
+    /// replaying the last run's shot noise (C-7).
+    #[test]
+    fn begin_run_without_a_seed_does_not_replay_the_last_run() {
+        let cfg = config_with(OptLevel::default());
+        let batch = vec![BoundCircuit::Native(uniform3())];
+        let mut params = cfg.run_params();
+        params.seed = Some(7);
+        let shared = NativeStatevectorBackend::new(7);
+        shared.begin_run(&params);
+        let seeded = shared.run_circuits(&batch, &params).unwrap();
+        params.seed = None;
+        shared.begin_run(&params);
+        let unseeded = shared.run_circuits(&batch, &params).unwrap();
+        assert_ne!(seeded, unseeded);
+    }
+
     #[test]
     fn begin_run_replays_a_fresh_backend_with_the_runs_seed() {
         let cfg = config_with(OptLevel::default());
