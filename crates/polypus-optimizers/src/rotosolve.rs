@@ -22,14 +22,13 @@
 //! of the circle. It behaves as PennyLane's `RotosolveOptimizer` with one
 //! frequency and Qiskit's `NFT` do, without taking their code.
 
+use crate::bounds::{Bounds, BoundsMode};
 use crate::error::OptimizerError;
 use crate::objective::EvaluationOracle;
 use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
-use crate::util::{
-    check_initial_point, check_oracle_len, measure_last_point, wrap_angle, BestMeasured,
-};
+use crate::util::{check_oracle_len, check_start, measure_last_point, wrap_angle, BestMeasured};
 use rand::{Rng, RngExt};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -94,6 +93,20 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 /// it is; the value of `x` is then unchanged, and a non-finite one stays until
 /// `x` is measured again.
 ///
+/// # Bounds
+///
+/// With [`parameter_bounds`](AlgorithmRotosolveArgs::parameter_bounds), θ₀ is
+/// drawn uniformly from the box instead of `[0, 2π)` and every measured point
+/// lies in it. Under [`Wrap`](BoundsMode::Wrap) the box is the period: the
+/// neighbours `x ± π/2·e_j` and the new coordinate are wrapped into it, the
+/// step otherwise unchanged. Under [`Clip`](BoundsMode::Clip) the two
+/// neighbours of a step are moved into the box: at `x_j + s₊` and `x_j − s₋`,
+/// with `s± = min(π/2, room on that side)`, or, when the smaller of `s₊` and
+/// `s₋` is below a quarter of the larger (the point sits on or near a bound),
+/// both on the roomier side, at `s` and `s/2`. The sinusoid through `f₀` and
+/// the two values is maximised over the box's interval: at its arg max when
+/// that lies inside, at the better end otherwise.
+///
 /// # Stopping, in whole sweeps
 ///
 /// A sweep is `d` steps, every parameter once. With `B₀` the value measured
@@ -144,6 +157,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 ///         dimensions: 3,
 ///         seed: Some(7),
 ///         initial_point: None,
+///         parameter_bounds: None,
 ///     })
 ///     .expect("valid arguments optimize successfully");
 ///
@@ -162,8 +176,9 @@ pub struct AlgorithmRotosolve;
 /// Checked before any RNG draw or oracle call, each violation an
 /// [`OptimizerError::InvalidConfig`] naming the parameter, in this order:
 /// `sweeps >= 1`, `dimensions >= 1`, `reevaluate_every >= 1`, `tolerance`
-/// finite and `>= 0`, `patience >= 1`, and `initial_point`, when given,
-/// `dimensions` finite values.
+/// finite and `>= 0`, `patience >= 1`, `parameter_bounds`, when given, one
+/// interval per dimension, and `initial_point`, when given, `dimensions`
+/// finite values, inside the box when `parameter_bounds` clips.
 pub struct AlgorithmRotosolveArgs {
     /// Maps parameter vectors to fitness values (higher is better).
     pub oracle: Box<dyn EvaluationOracle>,
@@ -189,6 +204,10 @@ pub struct AlgorithmRotosolveArgs {
     /// either way and then replaced, so the RNG stream does not depend on it.
     /// `None` starts from the drawn θ₀.
     pub initial_point: Option<Vec<f64>>,
+    /// Optional per-parameter box (see [Bounds](AlgorithmRotosolve#bounds)).
+    /// θ₀ is drawn from it, and a `Wrap` box wraps `initial_point` into it.
+    /// `None` searches the circle as before.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 impl AlgorithmRotosolve {
@@ -211,9 +230,9 @@ impl AlgorithmRotosolve {
     /// Check the preconditions of [`AlgorithmRotosolveArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: the configuration
-    /// listed on [`AlgorithmRotosolveArgs`], then `initial_point`
-    /// (`dimensions` finite values). `train` and `qml.train` call it before
-    /// any backend exists.
+    /// listed on [`AlgorithmRotosolveArgs`], then `parameter_bounds` and
+    /// `initial_point`. `train` and `qml.train` call it before any backend
+    /// exists.
     pub fn check_preconditions(
         sweeps: u32,
         reevaluate_every: u32,
@@ -221,9 +240,11 @@ impl AlgorithmRotosolve {
         patience: u32,
         dimensions: u32,
         initial_point: Option<&[f64]>,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         validate(sweeps, dimensions, reevaluate_every, tolerance, patience)?;
-        check_initial_point(initial_point, dimensions as usize, None)
+        check_start(initial_point, dimensions as usize, parameter_bounds, None)?;
+        parameter_bounds.map_or(Ok(()), check_whole_periods)
     }
 
     /// Whether step `step` (from 0) measures the current point: the first,
@@ -246,6 +267,7 @@ impl AlgorithmRotosolve {
             dimensions,
             seed: _,
             initial_point,
+            parameter_bounds,
         } = args;
 
         Self::check_preconditions(
@@ -255,12 +277,21 @@ impl AlgorithmRotosolve {
             patience,
             dimensions,
             initial_point.as_deref(),
+            parameter_bounds.as_ref(),
         )?;
+        let bounds = parameter_bounds.as_ref();
         let dims = dimensions as usize;
-        // Draw θ₀ in [0, 2π), or start at the caller's point: θ₀ is drawn
-        // either way, so the RNG stream does not depend on it.
-        let drawn: Vec<f64> = (0..dims).map(|_| rng.random_range(0.0..TAU)).collect();
+        // Draw θ₀ in [0, 2π) (in the box when there is one), or start at the
+        // caller's point: θ₀ is drawn either way, so the RNG stream does not
+        // depend on it.
+        let drawn: Vec<f64> = match bounds {
+            None => (0..dims).map(|_| rng.random_range(0.0..TAU)).collect(),
+            Some(bounds) => bounds.sample(rng),
+        };
         let mut x = initial_point.unwrap_or(drawn);
+        if let Some(bounds) = bounds {
+            bounds.apply(&mut x);
+        }
 
         let mut best = BestMeasured::new();
         // Best measured fitness after each step (see
@@ -280,10 +311,12 @@ impl AlgorithmRotosolve {
             for j in 0..dims {
                 let measured = Self::measures(step, reevaluate_every);
                 // ── 1. One batch: x when it is measured, then x ± π/2·e_j ──────
+                // (moved into the box when there is one)
+                let (plus_j, minus_j) = neighbours(x[j], j, bounds);
                 let mut plus = x.clone();
-                plus[j] += FRAC_PI_2;
+                plus[j] = plus_j;
                 let mut minus = x.clone();
-                minus[j] -= FRAC_PI_2;
+                minus[j] = minus_j;
                 let mut batch = Vec::with_capacity(2 + usize::from(measured));
                 if measured {
                     batch.push(x.clone());
@@ -306,13 +339,25 @@ impl AlgorithmRotosolve {
                 };
 
                 // ── 2. Move to the maximum of the sinusoid through the three ───
-                match sinusoid_maximum(value, shifted[0], shifted[1]) {
+                let step_to = match bounds {
+                    Some(b) if b.mode() == BoundsMode::Clip => clip_maximum(
+                        value,
+                        (plus_j - x[j], shifted[0]),
+                        (minus_j - x[j], shifted[1]),
+                        (b.lower()[j] - x[j], b.upper()[j] - x[j]),
+                    ),
+                    _ => sinusoid_maximum(value, shifted[0], shifted[1]),
+                };
+                match step_to {
                     Some((shift, peak)) => {
-                        x[j] = wrap_angle(x[j] + shift);
+                        x[j] = match bounds {
+                            None => wrap_angle(x[j] + shift),
+                            Some(b) => b.apply_coordinate(j, x[j] + shift),
+                        };
                         value = peak;
                     }
                     None => log::debug!(
-                        "Step {step}: a value along parameter {j} is not finite \
+                        "Step {step}: no sinusoid fits the values along parameter {j} \
                          (f = {value}, {}, {}); the parameter is left as it is",
                         shifted[0],
                         shifted[1]
@@ -412,6 +457,133 @@ fn sinusoid_maximum(value: f64, plus: f64, minus: f64) -> Option<(f64, f64)> {
     let shift = sine.atan2(cosine);
     let peak = mean + cosine.hypot(sine);
     (shift.is_finite() && peak.is_finite()).then_some((shift, peak))
+}
+
+/// The coordinates of the two neighbours of `x_j` a step measures:
+/// `x_j ± π/2` without a box, wrapped into a `Wrap` box, and, in a `Clip`
+/// box, `x_j + s₊` and `x_j − s₋` with `s± = min(π/2, room)`, or both on the
+/// roomier side at `s` and `s/2` when the smaller of `s₊`, `s₋` is below a
+/// quarter of the larger, so the fit stays well conditioned next to a bound.
+fn neighbours(xj: f64, j: usize, bounds: Option<&Bounds>) -> (f64, f64) {
+    let Some(b) = bounds else {
+        return (xj + FRAC_PI_2, xj - FRAC_PI_2);
+    };
+    let (up, down) = match b.mode() {
+        BoundsMode::Wrap => (FRAC_PI_2, -FRAC_PI_2),
+        BoundsMode::Clip => {
+            let up = FRAC_PI_2.min(b.upper()[j] - xj);
+            let down = FRAC_PI_2.min(xj - b.lower()[j]);
+            if 4.0 * up.min(down) >= up.max(down) {
+                (up, -down)
+            } else if up >= down {
+                (up, 0.5 * up)
+            } else {
+                (-down, -0.5 * down)
+            }
+        }
+    };
+    (
+        b.apply_coordinate(j, xj + up),
+        b.apply_coordinate(j, xj + down),
+    )
+}
+
+/// The sinusoid `a + A·cos t + B·sin t` through `f(0) = f0`, `f(s1) = f1`
+/// and `f(s2) = f2`, as `(a, A, B)`. `None` when the shifts do not determine
+/// it (one is 0, or they are equal) or a result is not finite.
+fn sinusoid_from_shifts(
+    f0: f64,
+    (s1, f1): (f64, f64),
+    (s2, f2): (f64, f64),
+) -> Option<(f64, f64, f64)> {
+    let (c1, n1) = (versine(s1), s1.sin());
+    let (c2, n2) = (versine(s2), s2.sin());
+    // f_i − f0 = A·(cos s_i − 1) + B·sin s_i, by Cramer's rule.
+    let det = c1 * n2 - c2 * n1;
+    let (d1, d2) = (f1 - f0, f2 - f0);
+    let cosine = (d1 * n2 - d2 * n1) / det;
+    let sine = (c1 * d2 - c2 * d1) / det;
+    let mean = f0 - cosine;
+    (det != 0.0 && mean.is_finite() && cosine.is_finite() && sine.is_finite())
+        .then_some((mean, cosine, sine))
+}
+
+/// `cos s − 1`, as `−2·sin²(s/2)`: exact for small shifts, where `cos s`
+/// rounds to 1.
+fn versine(s: f64) -> f64 {
+    -2.0 * (0.5 * s).sin().powi(2)
+}
+
+/// The maximum of `A·cos t + B·sin t` over `t ∈ [lo, hi]` (`lo <= 0 <= hi`):
+/// its arg max nearest 0 when one lies inside, the better end otherwise (the
+/// one nearer 0 on a tie); `0` for a flat sinusoid. Returns `(t, rise)`, the
+/// rise being the sinusoid's value at `t` minus its value at 0, computed
+/// without taking `A` back out, so a fit of huge amplitude on a narrow
+/// interval keeps its precision.
+fn max_on_interval(cosine: f64, sine: f64, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let at = |t: f64| cosine * versine(t) + sine * t.sin();
+    if cosine == 0.0 && sine == 0.0 {
+        return (0.0, 0.0);
+    }
+    let peak = sine.atan2(cosine);
+    let inside = [peak, peak - TAU, peak + TAU]
+        .into_iter()
+        .filter(|t| (lo..=hi).contains(t))
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()));
+    if let Some(t) = inside {
+        return (t, at(t));
+    }
+    let (near, far) = if -lo <= hi { (lo, hi) } else { (hi, lo) };
+    if at(far) > at(near) {
+        (far, at(far))
+    } else {
+        (near, at(near))
+    }
+}
+
+/// A `Clip` step: the shift within `interval` (relative to `x_j`) to the
+/// maximum of the sinusoid through `f(x_j) = value` and the two neighbours at
+/// their actual shifts, and the sinusoid's value there. `None` when a value or
+/// the fit is not finite.
+fn clip_maximum(
+    value: f64,
+    first: (f64, f64),
+    second: (f64, f64),
+    interval: (f64, f64),
+) -> Option<(f64, f64)> {
+    if !(value.is_finite() && first.1.is_finite() && second.1.is_finite()) {
+        return None;
+    }
+    let (_, cosine, sine) = sinusoid_from_shifts(value, first, second)?;
+    let (shift, rise) = max_on_interval(cosine, sine, interval);
+    let peak = value + rise;
+    (shift.is_finite() && peak.is_finite()).then_some((shift, peak))
+}
+
+/// Under [`Wrap`](BoundsMode::Wrap), every interval must span whole periods
+/// (a multiple of 2π, up to a relative 1e-9) of the sinusoids Rotosolve fits;
+/// otherwise a wrapped neighbour or step is not the point the closed-form
+/// step assumes. [`OptimizerError::InvalidConfig`] for `bounds` names the
+/// first interval that does not.
+fn check_whole_periods(bounds: &Bounds) -> Result<(), OptimizerError> {
+    if bounds.mode() != BoundsMode::Wrap {
+        return Ok(());
+    }
+    let intervals = bounds.lower().iter().zip(bounds.upper());
+    for (index, (lo, hi)) in intervals.enumerate() {
+        let width = hi - lo;
+        let periods = (width / TAU).round();
+        if periods < 1.0 || (width - periods * TAU).abs() > 1e-9 * width {
+            return Err(OptimizerError::InvalidConfig {
+                parameter: "bounds",
+                reason: format!(
+                    "under wrap every width must be a multiple of 2π, Rotosolve's period, \
+                     got {width} at index {index}; use clip for a narrower interval"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Reject a configuration Rotosolve cannot run, before any RNG draw or oracle
@@ -533,6 +705,72 @@ mod tests {
             let apart = (shift - minimum).rem_euclid(TAU);
             assert!((apart - std::f64::consts::PI).abs() < 1e-12, "{apart}");
         }
+    }
+
+    #[test]
+    fn the_fit_through_any_two_shifts_is_the_sinusoid() {
+        for (c0, c1, c2) in [(0.3, -1.2, 0.7), (-2.0, 0.0, 1.5), (1.0, 2.0, 0.0)] {
+            let f = |t: f64| c0 + c1 * t.cos() + c2 * t.sin();
+            for (s1, s2, tolerance) in [
+                (FRAC_PI_2, -FRAC_PI_2, 1e-12),
+                (0.3, -1.1, 1e-12),
+                (1.0, 0.5, 1e-12),
+                (-1e-2, -5e-3, 1e-7),
+            ] {
+                let (mean, cosine, sine) =
+                    sinusoid_from_shifts(f(0.0), (s1, f(s1)), (s2, f(s2))).unwrap();
+                for (got, want) in [(mean, c0), (cosine, c1), (sine, c2)] {
+                    assert!((got - want).abs() < tolerance, "{s1} {s2}: {got} vs {want}");
+                }
+            }
+        }
+        // A shift of 0, or two equal shifts, leave the sinusoid undetermined.
+        assert_eq!(sinusoid_from_shifts(0.0, (0.0, 1.0), (0.5, 2.0)), None);
+        assert_eq!(sinusoid_from_shifts(0.0, (0.5, 1.0), (0.5, 2.0)), None);
+    }
+
+    #[test]
+    fn the_maximum_on_an_interval_is_the_peak_inside_or_the_better_end() {
+        // cos(t − 1), peaking at 1 + 2πk.
+        let (cosine, sine) = (1.0_f64.cos(), 1.0_f64.sin());
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        near(max_on_interval(cosine, sine, (-2.0, 2.0)).0, 1.0);
+        near(max_on_interval(cosine, sine, (-6.0, 0.0)).0, 1.0 - TAU);
+        // Two peaks inside: the one nearer 0.
+        near(max_on_interval(cosine, sine, (-6.0, 2.0)).0, 1.0);
+        // No peak inside: the better end.
+        assert_eq!(max_on_interval(cosine, sine, (-2.0, 0.5)).0, 0.5);
+        assert_eq!(max_on_interval(cosine, sine, (-0.5, 0.0)).0, 0.0);
+        assert_eq!(max_on_interval(cosine, sine, (-4.0, 0.0)).0, 0.0);
+        // The rise is measured from t = 0.
+        for interval in [(-2.0, 0.5), (-2.0, 2.0), (-0.5, 0.0)] {
+            let (t, rise) = max_on_interval(cosine, sine, interval);
+            near(rise, (t - 1.0).cos() - (-1.0_f64).cos());
+        }
+        assert_eq!(max_on_interval(0.0, 0.0, (-1.0, 1.0)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_clip_peak_on_a_narrow_interval_keeps_its_precision() {
+        // Noise of 1e-3 over shifts of 1e-8 fits a sinusoid of amplitude
+        // about 1e14; the best of [0, 1e-8] is the measured end, 0.501.
+        let (shift, peak) = clip_maximum(0.5, (1e-8, 0.501), (5e-9, 0.499), (0.0, 1e-8)).unwrap();
+        assert_eq!(shift, 1e-8);
+        assert!((peak - 0.501).abs() < 1e-12, "{peak}");
+    }
+
+    #[test]
+    fn clip_neighbours_stay_in_the_box_and_apart() {
+        let b = Bounds::new(vec![0.0], vec![1.0], BoundsMode::Clip).unwrap();
+        assert_eq!(neighbours(0.5, 0, Some(&b)), (1.0, 0.0));
+        // On a bound, or near one: both on the roomier side.
+        assert_eq!(neighbours(1.0, 0, Some(&b)), (0.0, 0.5));
+        assert_eq!(neighbours(0.0, 0, Some(&b)), (1.0, 0.5));
+        assert_eq!(neighbours(0.95, 0, Some(&b)).1, 0.475);
+        // Room beyond π/2 is capped.
+        let wide = Bounds::new(vec![-5.0], vec![5.0], BoundsMode::Clip).unwrap();
+        assert_eq!(neighbours(0.0, 0, Some(&wide)), (FRAC_PI_2, -FRAC_PI_2));
+        assert_eq!(neighbours(0.0, 0, None), (FRAC_PI_2, -FRAC_PI_2));
     }
 
     #[test]

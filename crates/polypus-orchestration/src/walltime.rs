@@ -1763,6 +1763,7 @@ mod tests {
                 restarts: 1,
                 seed: Some(21),
                 initial_point: None,
+                parameter_bounds: None,
             })
             .expect("a valid CMA-ES configuration runs");
         assert_eq!(dispatched, direct);

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use polypus_infrastructure::{
     BoundCircuit, CancelToken, CircuitTask, Counts, InfrastructureError, Planner,
 };
-use polypus_optimizers::{EvaluationOracle, OptimizationOutcome, OptimizerError};
+use polypus_optimizers::{Bounds, EvaluationOracle, OptimizationOutcome, OptimizerError};
 
 use crate::dispatch::{dispatch_optimizer_observed, Method, OracleError, OracleErrorSlot, Oracles};
 use crate::final_batch::{final_batch, EliteRecorder};
@@ -144,6 +144,10 @@ pub struct TrainFlow<F: OracleFactory> {
     /// C-5), validated at the edge and again by the optimizer; `None` starts as
     /// before.
     pub initial_point: Option<Vec<f64>>,
+    /// Optional per-parameter box every optimizer keeps its candidates in
+    /// (contract C-5), validated at the edge and again by the optimizer;
+    /// `None` searches as before.
+    pub bounds: Option<Bounds>,
     /// Shots per circuit of the final batch (contract C-5): once the optimizer
     /// has returned, its best candidates
     /// ([`Method::final_candidates`] of them, `best_params` first) are
@@ -312,6 +316,7 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
                 &self.errors,
                 self.seed,
                 self.initial_point,
+                self.bounds,
                 observer.as_deref_mut().map(|o| o as &mut dyn TrainObserver),
             )?;
             return Ok(TrainOutcome {
@@ -346,6 +351,7 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
             &self.errors,
             self.seed,
             self.initial_point,
+            self.bounds,
             observer.as_deref_mut().map(|o| o as &mut dyn TrainObserver),
         )?;
         let n_evaluations = evaluations.load(Ordering::Relaxed);
@@ -396,7 +402,7 @@ mod tests {
     use polypus_infrastructure::{
         BackendError, OptLevel, Planner, PlannerRequirements, QuantumBackend, RunParams,
     };
-    use polypus_optimizers::EvaluationOracle;
+    use polypus_optimizers::{BoundsMode, EvaluationOracle};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -599,6 +605,7 @@ mod tests {
             dimensions: 3,
             seed: 7,
             initial_point: None,
+            bounds: None,
             final_shots: None,
             observer: None,
             errors: OracleErrorSlot::new(),
@@ -686,6 +693,7 @@ mod tests {
             dimensions: 2,
             seed: 7,
             initial_point: None,
+            bounds: None,
             final_shots: None,
             observer: None,
             errors: OracleErrorSlot::new(),
@@ -1005,6 +1013,27 @@ mod tests {
         walltime: Option<std::time::Duration>,
         observer: impl FnOnce(&OracleErrorSlot) -> Option<Box<dyn TrainObserver>>,
     ) -> Result<TrainOutcome, OracleError> {
+        noisy_run_bounded(
+            run_id,
+            method,
+            factory,
+            final_shots,
+            walltime,
+            None,
+            observer,
+        )
+    }
+
+    /// [`noisy_run_watched`] with the run's `bounds`.
+    fn noisy_run_bounded(
+        run_id: &str,
+        method: Method,
+        factory: NoisyFactory,
+        final_shots: Option<u32>,
+        walltime: Option<std::time::Duration>,
+        bounds: Option<Bounds>,
+        observer: impl FnOnce(&OracleErrorSlot) -> Option<Box<dyn TrainObserver>>,
+    ) -> Result<TrainOutcome, OracleError> {
         let errors = OracleErrorSlot::new();
         let observer = observer(&errors);
         let resources = Resources::new(
@@ -1023,6 +1052,7 @@ mod tests {
             dimensions: 2,
             seed: 11,
             initial_point: None,
+            bounds,
             final_shots,
             observer,
             errors,
@@ -1473,6 +1503,146 @@ mod tests {
                 !saw_a_failure.load(std::sync::atomic::Ordering::SeqCst),
                 "{name}"
             );
+        }
+    }
+
+    /// A box around the optimum of `NoisyOracle` (`x = (1, 1)`), off-centre.
+    fn noisy_box(mode: BoundsMode) -> Bounds {
+        Bounds::new(vec![-0.5, 1.0], vec![0.25, 1.5], mode).expect("a valid box")
+    }
+
+    /// [`noisy_box`], except for Rotosolve under `Wrap`, whose box must span
+    /// whole periods (2π) of its parameters.
+    fn noisy_box_for(name: &str, mode: BoundsMode) -> Bounds {
+        if name != "rotosolve" || mode != BoundsMode::Wrap {
+            return noisy_box(mode);
+        }
+        let tau = std::f64::consts::TAU;
+        Bounds::new(vec![-0.5, 1.0], vec![-0.5 + tau, 1.0 + tau], mode).expect("a valid box")
+    }
+
+    /// `TrainFlow.bounds` reaches every optimizer: every candidate any call
+    /// scores, the final batch included, lies in the box, finite-difference
+    /// and SPSA probes, Rotosolve neighbours and the external library's asks
+    /// included.
+    #[test]
+    fn bounds_reach_every_optimizer() {
+        for mode in [BoundsMode::Wrap, BoundsMode::Clip] {
+            for (name, method) in every_method() {
+                let factory = NoisyFactory::default();
+                let calls = Arc::clone(&factory.calls);
+                let b = noisy_box_for(name, mode);
+                let outcome = noisy_run_bounded(
+                    &config().id,
+                    method,
+                    factory,
+                    Some(4096),
+                    None,
+                    Some(b.clone()),
+                    |_| None,
+                )
+                .unwrap_or_else(|_| panic!("{name}, {mode}: a bounded run must succeed"));
+                let calls = calls.lock().unwrap();
+                assert!(!calls.is_empty(), "{name}");
+                for (candidates, _, _) in calls.iter() {
+                    for candidate in candidates {
+                        assert!(b.contains(candidate), "{name}, {mode}: {candidate:?}");
+                    }
+                }
+                assert!(
+                    b.contains(&outcome.optimization.best_params),
+                    "{name}, {mode}"
+                );
+            }
+        }
+    }
+
+    /// `-Σ (xᵢ − 1)²`.
+    struct Bowl;
+    impl EvaluationOracle for Bowl {
+        fn evaluate_batch(&self, candidates: &[Vec<f64>]) -> Vec<f64> {
+            candidates
+                .iter()
+                .map(|c| -c.iter().map(|x| (x - 1.0).powi(2)).sum::<f64>())
+                .collect()
+        }
+    }
+
+    /// `Method::check_preconditions` refuses a box exactly as dispatch does:
+    /// one of the wrong length for every optimizer, an `initial_point`
+    /// outside a clipping box for every optimizer that takes one, and a
+    /// wrapping box narrower than 2π for Rotosolve; and it passes a box
+    /// dispatch runs with.
+    #[test]
+    fn check_preconditions_agrees_with_dispatch_on_bounds() {
+        let short = Bounds::new(vec![0.0], vec![1.0], BoundsMode::Wrap).unwrap();
+        let clip = noisy_box(BoundsMode::Clip);
+        let wrap = noisy_box(BoundsMode::Wrap);
+        struct Case<'a> {
+            case: &'a str,
+            point: Option<Vec<f64>>,
+            bounds: &'a Bounds,
+            /// Whether every optimizer but Rotosolve runs it.
+            others: bool,
+            /// Whether Rotosolve does.
+            rotosolve: bool,
+        }
+        let case = |case, point, bounds, others, rotosolve| Case {
+            case,
+            point,
+            bounds,
+            others,
+            rotosolve,
+        };
+        let cases = [
+            case("a box of the wrong length", None, &short, false, false),
+            case(
+                "a point outside a clipping box",
+                Some(vec![0.0, 2.0]),
+                &clip,
+                false,
+                false,
+            ),
+            case("a valid box", None, &clip, true, true),
+            case("a narrow wrapping box", None, &wrap, true, false),
+        ];
+        for (index, (name, _)) in every_method().into_iter().enumerate() {
+            for Case {
+                case,
+                point,
+                bounds,
+                others,
+                rotosolve,
+            } in &cases
+            {
+                let valid = if name == "rotosolve" {
+                    *rotosolve
+                } else {
+                    *others
+                };
+                let method = || every_method().swap_remove(index).1;
+                let checked = method().check_preconditions(2, point.as_deref(), Some(bounds));
+                let dispatched = dispatch_optimizer_observed(
+                    method(),
+                    Box::new(Bowl) as Box<dyn EvaluationOracle>,
+                    2,
+                    &OracleErrorSlot::new(),
+                    5,
+                    point.clone(),
+                    Some((*bounds).clone()),
+                    None,
+                );
+                match (checked, dispatched) {
+                    (Ok(()), Ok(_)) => assert!(valid, "{name}, {case}"),
+                    (Err(checked), Err(OracleError::Config(dispatched))) => {
+                        assert!(!valid, "{name}, {case}");
+                        assert_eq!(checked, dispatched, "{name}, {case}");
+                    }
+                    (checked, _) => {
+                        panic!("{name}, {case}: check_preconditions gave {checked:?}")
+                    }
+                }
+            }
         }
     }
 }

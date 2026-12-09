@@ -1,5 +1,6 @@
 //! Differential Evolution (DE) optimizer.
 
+use crate::bounds::Bounds;
 use crate::error::OptimizerError;
 use crate::objective::EvaluationOracle;
 use crate::observer::{IterationObserver, IterationReport, Unobserved};
@@ -7,8 +8,8 @@ use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
 use crate::shade;
 use crate::util::{
-    argmax, check_initial_point, check_oracle_len, check_patience, fitness_stagnated,
-    rows_to_candidates, wrap_angle, wrap_difference,
+    argmax, check_oracle_len, check_patience, check_start, fitness_stagnated, rows_to_candidates,
+    wrap_angle, wrap_difference,
 };
 use ndarray::{Array1, Array2};
 use rand::{seq::IndexedRandom, Rng, RngExt};
@@ -154,8 +155,9 @@ impl FromStr for DeStrategy {
 /// `population_size >= 4` — each trial mutation samples 3 *distinct* other
 /// members of the population. `mutation_factor` is finite and in `(0, 2]`,
 /// `crossover_rate` finite and in `[0, 1]`, and both are `None` for SHADE and
-/// L-SHADE. `patience >= 1`. `initial_point`, when given, holds `dimensions`
-/// finite values.
+/// L-SHADE. `patience >= 1`. `parameter_bounds`, when given, has one interval
+/// per dimension. `initial_point`, when given, holds `dimensions` finite
+/// values, inside the box when `parameter_bounds` clips.
 pub struct AlgorithmDifferentialEvolutionArgs {
     /// Oracle that maps parameter vectors to fitness values.
     pub oracle: Box<dyn EvaluationOracle>,
@@ -198,6 +200,14 @@ pub struct AlgorithmDifferentialEvolutionArgs {
     /// [`DEFAULT_CROSSOVER_RATE`](AlgorithmDifferentialEvolution::DEFAULT_CROSSOVER_RATE).
     /// SHADE and L-SHADE adapt `CR` themselves and reject a value.
     pub crossover_rate: Option<f64>,
+    /// Optional box to search instead of `[0, 2π)` in every coordinate (see
+    /// [`Bounds`]): the population is drawn uniformly from it, every
+    /// strategy takes its difference vectors in the box's metric (the
+    /// shortest arc under [`Wrap`](crate::BoundsMode::Wrap)) and brings each
+    /// trial back into it, and `initial_point` is wrapped into it, or must lie
+    /// in it under [`Clip`](crate::BoundsMode::Clip). `None` searches angles in
+    /// `[0, 2π)` exactly as before.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 impl AlgorithmDifferentialEvolution {
@@ -228,8 +238,9 @@ impl AlgorithmDifferentialEvolution {
     /// `mutation_factor` and `crossover_rate` (in range for
     /// [`DeStrategy::Rand1Bin`], `None` for the adaptive strategies, as
     /// [`OptimizerError::InvalidConfig`]), then `patience` (at least 1), then
-    /// `initial_point` (`dimensions` finite values). `train` and `qml.train`
-    /// call it before any backend exists.
+    /// `parameter_bounds` (one interval per dimension), then `initial_point`
+    /// (`dimensions` finite values, inside a clipping box). `train` and
+    /// `qml.train` call it before any backend exists.
     pub fn check_preconditions(
         strategy: DeStrategy,
         population_size: u32,
@@ -238,6 +249,7 @@ impl AlgorithmDifferentialEvolution {
         crossover_rate: Option<f64>,
         patience: u32,
         initial_point: Option<&[f64]>,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         // Sampling 3 distinct other members needs `popsize >= 4`: rejected
         // with a typed error instead of the out-of-bounds `sel[2]` panic that
@@ -251,7 +263,7 @@ impl AlgorithmDifferentialEvolution {
         }
         Self::check_rates(strategy, mutation_factor, crossover_rate)?;
         check_patience(patience, "generations")?;
-        check_initial_point(initial_point, dimensions as usize, None)
+        check_start(initial_point, dimensions as usize, parameter_bounds, None)
     }
 
     /// Check `mutation_factor` and `crossover_rate` for `strategy`: for
@@ -337,6 +349,7 @@ impl AlgorithmDifferentialEvolution {
     ///             initial_point: None,
     ///             mutation_factor: None,
     ///             crossover_rate: None,
+    ///             parameter_bounds: None,
     ///         },
     ///     )
     ///     .expect("valid arguments optimize successfully");
@@ -389,6 +402,7 @@ impl AlgorithmDifferentialEvolution {
             initial_point,
             mutation_factor,
             crossover_rate,
+            parameter_bounds,
         } = args;
 
         let popsize = population_size as usize;
@@ -404,23 +418,32 @@ impl AlgorithmDifferentialEvolution {
             crossover_rate,
             patience,
             initial_point.as_deref(),
+            parameter_bounds.as_ref(),
         )?;
         let patience = patience as usize;
         let f = mutation_factor.unwrap_or(Self::DEFAULT_MUTATION_FACTOR);
         let cr = crossover_rate.unwrap_or(Self::DEFAULT_CROSSOVER_RATE);
 
-        // Initialise population with angles in [0, 2pi)
+        // Initialise population with angles in [0, 2pi), or in the box
         let mut pop = Array2::<f64>::zeros((popsize, dims));
         for mut row in pop.outer_iter_mut() {
-            for e in row.iter_mut() {
-                *e = rng.random_range(0.0..2.0 * PI);
+            match &parameter_bounds {
+                None => {
+                    for e in row.iter_mut() {
+                        *e = rng.random_range(0.0..2.0 * PI);
+                    }
+                }
+                Some(bounds) => row.assign(&Array1::from(bounds.sample(rng))),
             }
         }
         // The caller's point replaces the first member once every member is
         // drawn, so the rest of the population and the RNG stream are unchanged.
         if let (Some(point), Some(mut first)) = (&initial_point, pop.outer_iter_mut().next()) {
-            for (e, &x) in first.iter_mut().zip(point) {
-                *e = wrap_angle(x);
+            for (j, (e, &x)) in first.iter_mut().zip(point).enumerate() {
+                *e = match &parameter_bounds {
+                    None => wrap_angle(x),
+                    Some(bounds) => bounds.apply_coordinate(j, x),
+                };
             }
         }
 
@@ -449,10 +472,18 @@ impl AlgorithmDifferentialEvolution {
                 let c1 = pop.row(sel[0]).to_owned();
                 let c2 = pop.row(sel[1]).to_owned();
                 let c3 = pop.row(sel[2]).to_owned();
-                // Angles live on a circle: the difference is the shortest arc.
-                let difference = (&c2 - &c3).mapv(wrap_difference);
-                let mut mutant = &c1 + f * &difference;
-                mutant.mapv_inplace(wrap_angle);
+                let mutant = match &parameter_bounds {
+                    // Angles live on a circle: the difference is the shortest arc.
+                    None => {
+                        let difference = (&c2 - &c3).mapv(wrap_difference);
+                        let mut mutant = &c1 + f * &difference;
+                        mutant.mapv_inplace(wrap_angle);
+                        mutant
+                    }
+                    Some(bounds) => Array1::from_shape_fn(dims, |j| {
+                        bounds.apply_coordinate(j, c1[j] + f * bounds.difference(j, c2[j] - c3[j]))
+                    }),
+                };
                 // One coordinate always comes from the mutant (`j_rand`), so a
                 // trial is never a plain copy of its parent.
                 let j_rand = if dims > 0 {

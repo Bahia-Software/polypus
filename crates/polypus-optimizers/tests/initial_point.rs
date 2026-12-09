@@ -115,6 +115,7 @@ fn de_args(
         initial_point,
         mutation_factor: None,
         crossover_rate: None,
+        parameter_bounds: None,
     }
 }
 
@@ -135,6 +136,7 @@ fn pso_args(
         tolerance: 1e-9,
         seed: Some(seed),
         initial_point,
+        parameter_bounds: None,
     }
 }
 
@@ -156,6 +158,7 @@ fn qng_args(
         tikhonov_reg: 0.05,
         seed: Some(seed),
         initial_point,
+        parameter_bounds: None,
     }
 }
 
@@ -175,6 +178,7 @@ fn cmaes_args(
         restarts: 0,
         seed: Some(seed),
         initial_point,
+        parameter_bounds: None,
     }
 }
 
@@ -206,6 +210,7 @@ fn adam_args(
         rule: AdamRule::Adam,
         seed: Some(seed),
         initial_point,
+        parameter_bounds: None,
     }
 }
 
@@ -229,6 +234,7 @@ fn spsa_args(
         dimensions: 3,
         seed: Some(seed),
         initial_point,
+        parameter_bounds: None,
     }
 }
 
@@ -246,6 +252,7 @@ fn rotosolve_args(
         dimensions: 3,
         seed: Some(seed),
         initial_point,
+        parameter_bounds: None,
     }
 }
 

@@ -113,6 +113,7 @@ fn every_step_lands_on_the_exact_maximum_along_its_parameter() {
             dimensions: dims as u32,
             seed: Some(2024),
             initial_point: None,
+            parameter_bounds: None,
         })
         .expect("valid Rotosolve args optimize successfully");
     let batches = oracle.batches.lock().unwrap().clone();
@@ -176,6 +177,7 @@ fn a_controlled_rotation_fails_the_check_and_the_step() {
             dimensions: 1,
             seed: None,
             initial_point: Some(vec![0.4]),
+            parameter_bounds: None,
         })
         .expect("valid Rotosolve args optimize successfully");
     let moved = oracle.batches.lock().unwrap()[1][0][0];

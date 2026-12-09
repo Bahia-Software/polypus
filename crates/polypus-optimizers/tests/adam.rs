@@ -109,6 +109,7 @@ fn args(
         rule: AdamRule::Adam,
         seed: Some(seed),
         initial_point: None,
+        parameter_bounds: None,
     }
 }
 

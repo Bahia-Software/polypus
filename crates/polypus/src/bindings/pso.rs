@@ -1,5 +1,7 @@
 use pyo3::prelude::*;
 
+use super::bounds::DEFAULT_SCALAR_BOUNDS;
+
 /// Particle Swarm Optimization configuration.
 #[pyclass(module = "polypus")]
 #[allow(clippy::upper_case_acronyms)]
@@ -8,8 +10,8 @@ pub struct PSO {
     pub generations: u32,
     #[pyo3(get, set)]
     pub population_size: u32,
-    #[pyo3(get, set)]
-    pub bounds: (f64, f64),
+    /// The scalar bounds, `None` until set (see the `bounds` property).
+    pub bounds: Option<(f64, f64)>,
     #[pyo3(get, set)]
     pub inertia_weight: f64,
     #[pyo3(get, set)]
@@ -29,11 +31,11 @@ pub struct PSO {
 #[pymethods]
 impl PSO {
     #[new]
-    #[pyo3(signature = (generations = 100, population_size = 50, bounds = (-std::f64::consts::PI, std::f64::consts::PI), inertia_weight = 0.5, cognitive_weight = 1.0, social_weight = 1.0, tolerance = 0.01, seed = None))]
+    #[pyo3(signature = (generations = 100, population_size = 50, bounds = None, inertia_weight = 0.5, cognitive_weight = 1.0, social_weight = 1.0, tolerance = 0.01, seed = None))]
     pub fn new(
         generations: u32,
         population_size: u32,
-        bounds: (f64, f64),
+        bounds: Option<(f64, f64)>,
         inertia_weight: f64,
         cognitive_weight: f64,
         social_weight: f64,
@@ -50,5 +52,20 @@ impl PSO {
             tolerance,
             seed,
         }
+    }
+
+    /// Range the initial positions are drawn from and every position is
+    /// clamped to, `(lower, upper)` with `lower < upper`. Reads `(-π, π)`
+    /// when unset (the default). Setting it, or passing it, makes it explicit:
+    /// `train(bounds=...)` and `qml.train(bounds=...)` then refuse it, since
+    /// their per-parameter bounds replace it.
+    #[getter]
+    fn bounds(&self) -> (f64, f64) {
+        self.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS)
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, bounds: Option<(f64, f64)>) {
+        self.bounds = bounds;
     }
 }

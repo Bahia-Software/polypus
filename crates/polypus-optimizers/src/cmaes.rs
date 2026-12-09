@@ -1,5 +1,6 @@
 //! Covariance Matrix Adaptation Evolution Strategy (CMA-ES) with IPOP restarts.
 
+use crate::bounds::{Bounds, BoundsMode};
 use crate::error::OptimizerError;
 use crate::linalg::symmetric_eigen;
 use crate::objective::EvaluationOracle;
@@ -7,8 +8,7 @@ use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
 use crate::util::{
-    check_initial_point, check_oracle_len, check_patience, recent_improvement, stagnated,
-    wrap_angle,
+    check_oracle_len, check_patience, check_start, recent_improvement, stagnated, wrap_angle,
 };
 use ndarray::{Array1, Array2};
 use rand::{Rng, RngExt};
@@ -83,6 +83,18 @@ use std::fmt;
 /// it never decreases (with `NaN` as the worst value) and ends at
 /// `best_fitness`; `iterations_run` is its length, the generations executed.
 ///
+/// # Bounds
+///
+/// With [`parameter_bounds`](AlgorithmCmaEsArgs::parameter_bounds), every
+/// mean is drawn uniformly from the box instead of `[0, 2π)`, and each
+/// candidate `m + σ·y` is brought into the box for the oracle: wrapped under
+/// [`Wrap`](BoundsMode::Wrap), as angles are, or clamped under
+/// [`Clip`](BoundsMode::Clip). The distribution still adapts on the steps
+/// `y` it sampled. Under `Clip` the mean is clamped into the box after each
+/// update, so it cannot drift away from the candidates it is ranked by.
+/// `sigma0` and the cap on the spread are in the parameters' own units, so
+/// size `sigma0` to the box.
+///
 /// # Batches
 ///
 /// Each generation is one `evaluate_batch` call of λ candidates, its length
@@ -119,6 +131,7 @@ use std::fmt;
 ///         restarts: 0,
 ///         seed: Some(7),
 ///         initial_point: None,
+///         parameter_bounds: None,
 ///     })
 ///     .expect("valid arguments optimize successfully");
 ///
@@ -153,7 +166,9 @@ pub struct AlgorithmCmaEs;
 ///   fits in a `u32` like `population_size`.
 /// - `patience >= 1`: the stagnation rule compares a run's best fitness with
 ///   `patience` generations earlier.
-/// - `initial_point`, when given, holds `dimensions` finite values.
+/// - `parameter_bounds`, when given, has one interval per dimension.
+/// - `initial_point`, when given, holds `dimensions` finite values, inside the
+///   box when `parameter_bounds` clips.
 pub struct AlgorithmCmaEsArgs {
     /// Oracle that maps parameter vectors to fitness values (higher is better).
     pub oracle: Box<dyn EvaluationOracle>,
@@ -198,6 +213,11 @@ pub struct AlgorithmCmaEsArgs {
     /// point rather than explore from it, pass a smaller `sigma0` too.
     /// `None` draws the first mean uniformly from `[0, 2π)`.
     pub initial_point: Option<Vec<f64>>,
+    /// Optional box to search instead of `[0, 2π)` (see *Bounds* on
+    /// [`AlgorithmCmaEs`]); `initial_point` is wrapped into it, or must lie
+    /// in it under [`Clip`](BoundsMode::Clip). `None` searches angles exactly
+    /// as before.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 impl AlgorithmCmaEs {
@@ -237,9 +257,10 @@ impl AlgorithmCmaEs {
     /// Check the preconditions of [`AlgorithmCmaEsArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: the configuration
-    /// listed on [`AlgorithmCmaEsArgs`], then `initial_point` (`dimensions`
-    /// finite values). `train` and `qml.train` call it before any backend
-    /// exists.
+    /// listed on [`AlgorithmCmaEsArgs`], then `parameter_bounds` (one
+    /// interval per dimension), then `initial_point` (`dimensions` finite
+    /// values, inside a clipping box). `train` and `qml.train` call it before
+    /// any backend exists.
     pub fn check_preconditions(
         dimensions: u32,
         population_size: Option<u32>,
@@ -248,10 +269,11 @@ impl AlgorithmCmaEs {
         restarts: u32,
         patience: u32,
         initial_point: Option<&[f64]>,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         validate(dimensions, population_size, generations, sigma0, restarts)?;
         check_patience(patience, "generations")?;
-        check_initial_point(initial_point, dimensions as usize, None)
+        check_start(initial_point, dimensions as usize, parameter_bounds, None)
     }
 
     fn run_with_rng<R: Rng>(
@@ -270,12 +292,16 @@ impl AlgorithmCmaEs {
             restarts,
             seed: _,
             mut initial_point,
+            parameter_bounds,
         } = args;
 
         let schedule = validate(dimensions, population_size, generations, sigma0, restarts)?;
         check_patience(patience, "generations")?;
         let n = dimensions as usize;
-        check_initial_point(initial_point.as_deref(), n, None)?;
+        check_start(initial_point.as_deref(), n, parameter_bounds.as_ref(), None)?;
+        let clip = parameter_bounds
+            .as_ref()
+            .filter(|b| b.mode() == BoundsMode::Clip);
         let budget = generations as usize;
         let patience = patience as usize;
 
@@ -290,14 +316,23 @@ impl AlgorithmCmaEs {
             // `validate` keeps every population this loop can reach within u32.
             let lambda = schedule.population(run) as usize;
             let strategy = Strategy::new(n, lambda);
-            let drawn: Array1<f64> = (0..n).map(|_| rng.random_range(0.0..TAU)).collect();
+            let drawn: Array1<f64> = match &parameter_bounds {
+                None => (0..n).map(|_| rng.random_range(0.0..TAU)).collect(),
+                Some(bounds) => Array1::from(bounds.sample(rng)),
+            };
             // The first run starts at the caller's point, if any, wrapped like
             // every candidate so a huge angle keeps its precision; the mean is
             // drawn anyway so the RNG stream does not depend on it, and every
             // restart draws a fresh one.
             let mean = initial_point
                 .take()
-                .map_or(drawn, |point| point.into_iter().map(wrap_angle).collect());
+                .map_or(drawn, |mut point| match &parameter_bounds {
+                    None => point.into_iter().map(wrap_angle).collect(),
+                    Some(bounds) => {
+                        bounds.apply(&mut point);
+                        Array1::from(point)
+                    }
+                });
             let mut dist = Distribution::new(mean, sigma0);
             let mut run_best = Incumbent::new();
             let mut run_history: Vec<f64> = Vec::new();
@@ -305,7 +340,13 @@ impl AlgorithmCmaEs {
             while fitness_history.len() < budget {
                 let generation = fitness_history.len();
                 let steps = dist.sample(&strategy, rng);
-                let candidates: Vec<Vec<f64>> = steps.iter().map(|y| dist.candidate(y)).collect();
+                let candidates: Vec<Vec<f64>> = steps
+                    .iter()
+                    .map(|y| match &parameter_bounds {
+                        None => dist.candidate(y),
+                        Some(bounds) => dist.candidate_in(y, bounds),
+                    })
+                    .collect();
                 let fitness = oracle.evaluate_batch(&candidates);
                 check_oracle_len(candidates.len(), fitness.len())?;
 
@@ -316,6 +357,11 @@ impl AlgorithmCmaEs {
                 fitness_history.push(best.fitness);
                 run_history.push(run_best.fitness);
                 dist.update(&strategy, &steps, &ranking(&fitness));
+                if let Some(bounds) = clip {
+                    for (i, m) in dist.mean.iter_mut().enumerate() {
+                        *m = bounds.apply_coordinate(i, *m);
+                    }
+                }
 
                 log::debug!(
                     "Generation {generation}: run {}, population {lambda}, sigma {:.3e}, \
@@ -766,6 +812,18 @@ impl Distribution {
             .zip(step)
             .map(|(m, y)| wrap_angle(m + self.sigma * y))
             .collect()
+    }
+
+    /// The candidate `m + σ·y`, brought into `bounds` for the oracle.
+    fn candidate_in(&self, step: &Array1<f64>, bounds: &Bounds) -> Vec<f64> {
+        let mut x: Vec<f64> = self
+            .mean
+            .iter()
+            .zip(step)
+            .map(|(m, y)| m + self.sigma * y)
+            .collect();
+        bounds.apply(&mut x);
+        x
     }
 
     /// One generation's update (tutorial Fig. 6, eqs. 41–47) from the sampled

@@ -30,12 +30,13 @@
 //! `target_step` as Spall's guideline asks. The fallback, a first gain of
 //! `target_step` when no magnitude is usable, is Polypus's own choice.
 
+use crate::bounds::{slope, Bounds};
 use crate::error::OptimizerError;
 use crate::objective::EvaluationOracle;
 use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
-use crate::util::{check_initial_point, check_oracle_len, measure_last_point, BestMeasured};
+use crate::util::{check_oracle_len, check_start, measure_last_point, BestMeasured};
 use rand::{Rng, RngExt};
 use std::f64::consts::TAU;
 
@@ -52,7 +53,8 @@ use std::f64::consts::TAU;
 ///
 /// 1. **θ₀** is [`initial_point`](AlgorithmSPSAArgs::initial_point) when
 ///    given, otherwise drawn uniformly from `[0, 2π)` (the parameters are
-///    angles; SPSA takes no bounds). The iterates are not wrapped afterwards.
+///    angles). The iterates are not wrapped afterwards, unless the run has
+///    [`parameter_bounds`](AlgorithmSPSAArgs::parameter_bounds).
 /// 2. **Calibration**: one batch of `2 × 25` candidates,
 ///    `[θ₀ + c·Δ₁, θ₀ − c·Δ₁, …, θ₀ + c·Δ₂₅, θ₀ − c·Δ₂₅]`, with `c` the
 ///    [`perturbation`](AlgorithmSPSAArgs::perturbation). Each pair gives the
@@ -137,6 +139,7 @@ use std::f64::consts::TAU;
 ///         dimensions: 4,
 ///         seed: Some(7),
 ///         initial_point: None,
+///         parameter_bounds: None,
 ///     })
 ///     .expect("valid arguments optimize successfully");
 ///
@@ -210,6 +213,17 @@ pub struct AlgorithmSPSAArgs {
     /// replaced, so the rest of the run draws what it would without it.
     /// `None` starts from the drawn θ₀.
     pub initial_point: Option<Vec<f64>>,
+    /// Optional box (see [`Bounds`]): θ₀ is drawn from it instead of
+    /// `[0, 2π)`, every θ is brought back into it after its step, and every
+    /// perturbed candidate `θ ± c·Δ` is brought into it. Under
+    /// [`Wrap`](crate::BoundsMode::Wrap) the estimate is unchanged; under
+    /// [`Clip`](crate::BoundsMode::Clip) each component of a pair's estimate
+    /// divides `f₊ − f₋` by that coordinate's clamped spacing instead of
+    /// `2c·Δᵢ`, so it is one-sided at a bound, and the calibration's
+    /// magnitude of a pair is the mean of its components' magnitudes.
+    /// `initial_point` is wrapped into it, or must lie in it under `Clip`.
+    /// `None` runs exactly as before.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 impl AlgorithmSPSA {
@@ -243,9 +257,10 @@ impl AlgorithmSPSA {
     /// Check the preconditions of [`AlgorithmSPSAArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: the configuration
-    /// listed on [`AlgorithmSPSAArgs`], then `initial_point` (`dimensions`
-    /// finite values). `train` and `qml.train` call it before any backend
-    /// exists.
+    /// listed on [`AlgorithmSPSAArgs`], then `parameter_bounds` (one interval
+    /// per dimension), then `initial_point` (`dimensions` finite values,
+    /// inside a clipping box). `train` and `qml.train` call it before any
+    /// backend exists.
     pub fn check_preconditions(
         max_iters: u32,
         resamplings: u32,
@@ -257,6 +272,7 @@ impl AlgorithmSPSA {
         eval_interval: u32,
         dimensions: u32,
         initial_point: Option<&[f64]>,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         validate(
             max_iters,
@@ -269,7 +285,7 @@ impl AlgorithmSPSA {
             stability_constant,
             eval_interval,
         )?;
-        check_initial_point(initial_point, dimensions as usize, None)
+        check_start(initial_point, dimensions as usize, parameter_bounds, None)
     }
 
     /// Whether iteration `k` (from 1) measures its θ: the first, and every
@@ -296,6 +312,7 @@ impl AlgorithmSPSA {
             dimensions,
             seed: _,
             initial_point,
+            parameter_bounds,
         } = args;
 
         Self::check_preconditions(
@@ -309,24 +326,49 @@ impl AlgorithmSPSA {
             eval_interval,
             dimensions,
             initial_point.as_deref(),
+            parameter_bounds.as_ref(),
         )?;
         let dims = dimensions as usize;
-        // Draw θ₀ in [0, 2π), or start at the caller's point: θ₀ is drawn
-        // either way, so the RNG stream does not depend on it.
-        let drawn: Vec<f64> = (0..dims).map(|_| rng.random_range(0.0..TAU)).collect();
+        let bounds = parameter_bounds.as_ref();
+        // Draw θ₀ in [0, 2π) (or in the box), or start at the caller's point:
+        // θ₀ is drawn either way, so the RNG stream does not depend on it.
+        let drawn: Vec<f64> = match bounds {
+            None => (0..dims).map(|_| rng.random_range(0.0..TAU)).collect(),
+            Some(b) => b.sample(rng),
+        };
         let mut theta = initial_point.unwrap_or(drawn);
+        if let Some(b) = bounds {
+            b.apply(&mut theta);
+        }
 
         // ── Calibration: one batch of 25 pairs around θ₀ sets `a` ───────────────
         let deltas: Vec<Vec<f64>> = (0..Self::CALIBRATION_PERTURBATIONS)
             .map(|_| rademacher(rng, dims))
             .collect();
-        let batch = perturbed(&theta, perturbation, &deltas);
+        let (batch, spacings) = perturbed(&theta, perturbation, &deltas, bounds);
         let values = oracle.evaluate_batch(&batch);
         check_oracle_len(batch.len(), values.len())?;
         // `a₁ = a / (1 + A)^α` is the calibrated gain; with `A = 0` the
         // factor is exactly 1.
-        let a = calibrated_gain(&values, perturbation, target_step)
-            * (1.0 + stability_constant).powf(alpha);
+        let a1 = match &spacings {
+            None => calibrated_gain(&values, perturbation, target_step),
+            Some(spacings) => {
+                // A pair's magnitude in a box: the mean of its components'.
+                let magnitudes: Vec<f64> = values
+                    .chunks_exact(2)
+                    .zip(spacings)
+                    .map(|(pair, spacing)| {
+                        let total: f64 = spacing
+                            .iter()
+                            .map(|s| slope(pair[0], pair[1], *s).abs())
+                            .sum();
+                        total / spacing.len() as f64
+                    })
+                    .collect();
+                gain_from_magnitudes(&magnitudes, target_step)
+            }
+        };
+        let a = a1 * (1.0 + stability_constant).powf(alpha);
         log::debug!("Calibration: a = {a:.6e}");
 
         let resamplings = resamplings as usize;
@@ -349,7 +391,8 @@ impl AlgorithmSPSA {
             if measured {
                 batch.push(theta.clone());
             }
-            batch.extend(perturbed(&theta, c_k, &deltas));
+            let (pairs_batch, spacings) = perturbed(&theta, c_k, &deltas, bounds);
+            batch.extend(pairs_batch);
             let values = oracle.evaluate_batch(&batch);
             check_oracle_len(batch.len(), values.len())?;
             let pairs = if measured {
@@ -366,15 +409,36 @@ impl AlgorithmSPSA {
             // ── 2. Step uphill along the mean of the K estimates ─────────────────
             let mut gradient = vec![0.0_f64; dims];
             let mut used = 0usize;
-            for (delta, pair) in deltas.iter().zip(pairs.chunks_exact(2)) {
-                let slope = (pair[0] - pair[1]) / (2.0 * c_k);
-                if !slope.is_finite() {
-                    continue;
+            match &spacings {
+                None => {
+                    for (delta, pair) in deltas.iter().zip(pairs.chunks_exact(2)) {
+                        let slope = (pair[0] - pair[1]) / (2.0 * c_k);
+                        if !slope.is_finite() {
+                            continue;
+                        }
+                        used += 1;
+                        // Each component of Δ is ±1, its own inverse.
+                        for (g, d) in gradient.iter_mut().zip(delta) {
+                            *g += slope * d;
+                        }
+                    }
                 }
-                used += 1;
-                // Each component of Δ is ±1, its own inverse.
-                for (g, d) in gradient.iter_mut().zip(delta) {
-                    *g += slope * d;
+                // In a box each component divides by its own spacing, which
+                // carries the sign of Δᵢ.
+                Some(spacings) => {
+                    for (spacing, pair) in spacings.iter().zip(pairs.chunks_exact(2)) {
+                        let estimate: Vec<f64> = spacing
+                            .iter()
+                            .map(|s| slope(pair[0], pair[1], *s))
+                            .collect();
+                        if !estimate.iter().all(|g| g.is_finite()) {
+                            continue;
+                        }
+                        used += 1;
+                        for (g, e) in gradient.iter_mut().zip(&estimate) {
+                            *g += e;
+                        }
+                    }
                 }
             }
             if used > 0 {
@@ -382,6 +446,9 @@ impl AlgorithmSPSA {
                 for (x, g) in theta.iter_mut().zip(&gradient) {
                     *x += a_k * (g / count);
                 }
+            }
+            if let Some(b) = bounds {
+                b.apply(&mut theta);
             }
 
             // ── 3. On the last iteration, measure the θ the step reached ────────
@@ -430,16 +497,35 @@ fn rademacher<R: Rng>(rng: &mut R, dims: usize) -> Vec<f64> {
         .collect()
 }
 
-/// `[θ + c·Δ₁, θ − c·Δ₁, θ + c·Δ₂, …]`.
-fn perturbed(theta: &[f64], c: f64, deltas: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    deltas
-        .iter()
-        .flat_map(|delta| {
-            let plus = theta.iter().zip(delta).map(|(x, d)| x + c * d).collect();
-            let minus = theta.iter().zip(delta).map(|(x, d)| x - c * d).collect();
-            [plus, minus]
-        })
-        .collect()
+/// `[θ + c·Δ₁, θ − c·Δ₁, θ + c·Δ₂, …]`; with `bounds` each candidate is
+/// brought into the box and each pair's spacing per coordinate
+/// ([`Bounds::probe_pair`]) comes with them.
+fn perturbed(
+    theta: &[f64],
+    c: f64,
+    deltas: &[Vec<f64>],
+    bounds: Option<&Bounds>,
+) -> (Vec<Vec<f64>>, Option<Vec<Vec<f64>>>) {
+    let Some(bounds) = bounds else {
+        let batch = deltas
+            .iter()
+            .flat_map(|delta| {
+                let plus = theta.iter().zip(delta).map(|(x, d)| x + c * d).collect();
+                let minus = theta.iter().zip(delta).map(|(x, d)| x - c * d).collect();
+                [plus, minus]
+            })
+            .collect();
+        return (batch, None);
+    };
+    let mut batch = Vec::with_capacity(2 * deltas.len());
+    let mut spacings = Vec::with_capacity(deltas.len());
+    for delta in deltas {
+        let (plus, minus, spacing) = bounds.probe_pair(theta, delta, c);
+        batch.push(plus);
+        batch.push(minus);
+        spacings.push(spacing);
+    }
+    (batch, Some(spacings))
 }
 
 /// The first step gain `a₁` from the calibration batch's `values`, pairs of
@@ -450,6 +536,17 @@ fn calibrated_gain(values: &[f64], c: f64, target_step: f64) -> f64 {
     let magnitudes: Vec<f64> = values
         .chunks_exact(2)
         .map(|pair| ((pair[0] - pair[1]) / (2.0 * c)).abs())
+        .collect();
+    gain_from_magnitudes(&magnitudes, target_step)
+}
+
+/// [`calibrated_gain`] from each pair's magnitude: `target_step / mean`, the
+/// mean over the finite magnitudes, or `target_step` without a usable one.
+fn gain_from_magnitudes(magnitudes: &[f64], target_step: f64) -> f64 {
+    let pairs = magnitudes.len();
+    let magnitudes: Vec<f64> = magnitudes
+        .iter()
+        .copied()
         .filter(|m| m.is_finite())
         .collect();
     if !magnitudes.is_empty() {
@@ -466,7 +563,7 @@ fn calibrated_gain(values: &[f64], c: f64, target_step: f64) -> f64 {
         "SPSA calibration: the {} gradient estimates at the starting point have no usable \
          magnitude ({} of them finite), as on a flat landscape or after a failed evaluation, \
          whose error ends the run; using a first gain of target_step = {target_step}",
-        values.len() / 2,
+        pairs,
         magnitudes.len(),
     );
     target_step

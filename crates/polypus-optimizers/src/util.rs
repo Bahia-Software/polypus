@@ -17,6 +17,7 @@
 //! exactly — same operation order, same comparators, same diagnostics — so the
 //! determinism the tests pin (`tests/optimizers.rs`) is unaffected.
 
+use crate::bounds::Bounds;
 use crate::error::OptimizerError;
 use crate::objective::EvaluationOracle;
 use ndarray::{Array2, Axis};
@@ -227,6 +228,26 @@ pub(crate) fn check_initial_point(
         }
     }
     Ok(())
+}
+
+/// Check an optimizer's optional box and starting point against its `dims`
+/// parameters, in this order: the box has one interval per parameter, the
+/// point passes [`check_initial_point`] (against `scalar`, the optimizer's own
+/// scalar bounds, only when there is no box), and, under
+/// [`Clip`](crate::BoundsMode::Clip), lies in the box. Every optimizer calls
+/// it from its `check_preconditions`, after its configuration checks.
+pub(crate) fn check_start(
+    point: Option<&[f64]>,
+    dims: usize,
+    bounds: Option<&Bounds>,
+    scalar: Option<(f64, f64)>,
+) -> Result<(), OptimizerError> {
+    let Some(bounds) = bounds else {
+        return check_initial_point(point, dims, scalar);
+    };
+    bounds.check_dimensions(dims)?;
+    check_initial_point(point, dims, None)?;
+    bounds.check_point(point)
 }
 
 /// The best candidate an oracle has measured, and the value it returned for
