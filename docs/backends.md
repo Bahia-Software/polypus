@@ -218,7 +218,7 @@ projection exceeds the walltime:
 
 ```text
 run my-run: the first of up to 101 generations took 0:02:00, so the optimisation
-may take up to 3:22:00, beyond the 3:00:00 walltime; the QPUs are released when it
+may take up to 3:22:00, beyond the 3:00:00 left of the walltime; the QPUs are released when it
 runs out. Raise `walltime` or lower the generations.
 ```
 

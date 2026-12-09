@@ -435,7 +435,7 @@ impl<C: Clock> WalltimeWatch<C> {
                 return Some(format!(
                     "run {}: the first of up to {} {} took {}; with up to {} IPOP restarts, \
                      each doubling the population, the optimisation may take up to {}, \
-                     beyond the {} walltime; the QPUs are released when it runs out. \
+                     beyond the {} left of the walltime; the QPUs are released when it runs out. \
                      Raise `walltime` or lower the {} or the restarts.",
                     self.run_id,
                     generations,
@@ -451,8 +451,8 @@ impl<C: Clock> WalltimeWatch<C> {
                 return Some(format!(
                     "run {}: the first of up to {} {} took {}; with the {} circuits sent \
                      before it at that pace, the optimisation may take up to {}, beyond the \
-                     {} walltime; the QPUs are released when it runs out. Raise `walltime` \
-                     or lower the {}.",
+                     {} left of the walltime; the QPUs are released when it runs out. Raise \
+                     `walltime` or lower the {}.",
                     self.run_id,
                     generations,
                     self.shape.unit,
@@ -471,7 +471,7 @@ impl<C: Clock> WalltimeWatch<C> {
             };
             return Some(format!(
                 "run {}: the first of up to {} {}{with_the_library} took {}, so the \
-                 optimisation may take up to {}, beyond the {} walltime; the QPUs are \
+                 optimisation may take up to {}, beyond the {} left of the walltime; the QPUs are \
                  released when it runs out. Raise `walltime` or lower the {}.",
                 self.run_id,
                 generations,
@@ -746,8 +746,8 @@ mod tests {
             logged_for(run_id),
             vec![format!(
                 "run {run_id}: the first of up to 101 generations took 0:02:00, so the \
-                 optimisation may take up to 3:22:00, beyond the 3:00:00 walltime; the QPUs \
-                 are released when it runs out. Raise `walltime` or lower the generations."
+                 optimisation may take up to 3:22:00, beyond the 3:00:00 left of the walltime; the \
+                 QPUs are released when it runs out. Raise `walltime` or lower the generations."
             )]
         );
     }
@@ -889,8 +889,8 @@ mod tests {
             vec![format!(
                 "run {run_id}: the first of up to 300 iterations took 0:00:30; with the 50 \
                  circuits sent before it at that pace, the optimisation may take up to \
-                 2:38:20, beyond the 2:00:00 walltime; the QPUs are released when it runs \
-                 out. Raise `walltime` or lower the iterations."
+                 2:38:20, beyond the 2:00:00 left of the walltime; the QPUs are released when it \
+                 runs out. Raise `walltime` or lower the iterations."
             )]
         );
 
@@ -1293,8 +1293,8 @@ mod tests {
             vec![format!(
                 "run {run_id}: the first of up to 300 iterations took 0:00:30; with the 50 \
                  circuits sent before it at that pace, the optimisation may take up to \
-                 2:38:20, beyond the 2:00:00 walltime; the QPUs are released when it runs \
-                 out. Raise `walltime` or lower the iterations."
+                 2:38:20, beyond the 2:00:00 left of the walltime; the QPUs are released when it \
+                 runs out. Raise `walltime` or lower the iterations."
             )]
         );
     }
@@ -1376,8 +1376,8 @@ mod tests {
             logged_for(run_id),
             vec![format!(
                 "run {run_id}: the first of up to 301 steps took 0:00:30, so the optimisation \
-                 may take up to 2:30:30, beyond the 2:00:00 walltime; the QPUs are released \
-                 when it runs out. Raise `walltime` or lower the sweeps."
+                 may take up to 2:30:30, beyond the 2:00:00 left of the walltime; the QPUs are \
+                 released when it runs out. Raise `walltime` or lower the sweeps."
             )]
         );
     }
@@ -1500,7 +1500,7 @@ mod tests {
             vec![format!(
                 "run {run_id}: the first of up to 50 batches, with the optimizer's tell() and \
                  next ask(), took 0:01:00, so the optimisation may take up to 0:50:00, beyond \
-                 the 0:40:00 walltime; the QPUs are released when it runs out. Raise \
+                 the 0:40:00 left of the walltime; the QPUs are released when it runs out. Raise \
                  `walltime` or lower the max_evaluations."
             )]
         );
@@ -1573,7 +1573,7 @@ mod tests {
             vec![format!(
                 "run {run_id}: the first of up to 50 batches, with the optimizer's tell() and \
                  next ask(), took 0:01:30, so the optimisation may take up to 1:15:00, beyond \
-                 the 1:00:00 walltime; the QPUs are released when it runs out. Raise \
+                 the 1:00:00 left of the walltime; the QPUs are released when it runs out. Raise \
                  `walltime` or lower the max_evaluations."
             )]
         );
@@ -1884,8 +1884,8 @@ mod tests {
             vec![format!(
                 "run {run_id}: the first of up to 100 generations took 0:01:00; with up to 2 \
                  IPOP restarts, each doubling the population, the optimisation may take up \
-                 to 6:35:00, beyond the 3:00:00 walltime; the QPUs are released when it runs \
-                 out. Raise `walltime` or lower the generations or the restarts."
+                 to 6:35:00, beyond the 3:00:00 left of the walltime; the QPUs are released when \
+                 it runs out. Raise `walltime` or lower the generations or the restarts."
             )]
         );
 

@@ -337,10 +337,14 @@ impl Drop for CunqaBackend {
 }
 
 impl CunqaBackend {
-    /// What is left at `now` of the walltime the QPUs were raised with.
+    /// What is left at `now` of the walltime the QPUs were raised with, in
+    /// whole seconds rounded up, so a run that starts as they come up reports
+    /// the walltime they were raised with.
     fn walltime_at(&self, now: Instant) -> Option<Duration> {
-        self.walltime
-            .map(|walltime| walltime.saturating_sub(now.saturating_duration_since(self.raised_at)))
+        self.walltime.map(|walltime| {
+            let left = walltime.saturating_sub(now.saturating_duration_since(self.raised_at));
+            Duration::from_secs(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+        })
     }
 
     pub fn new(
@@ -760,6 +764,12 @@ mod tests {
         assert_eq!(
             backend.walltime_at(raised + Duration::from_secs(7200)),
             Some(Duration::ZERO)
+        );
+        // Whole seconds, rounded up: a run that starts as the QPUs come up
+        // reports the walltime they were raised with.
+        assert_eq!(
+            backend.walltime_at(raised + Duration::from_millis(300)),
+            Some(Duration::from_secs(3600))
         );
         let left = backend.walltime().expect("a walltime");
         assert!(left <= Duration::from_secs(3600), "{left:?}");
