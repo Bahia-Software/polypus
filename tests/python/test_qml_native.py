@@ -698,14 +698,10 @@ def test_qml_train_rejects_native_pieces(slot):
             pieces["ansatz"],
             [[0.1]],
             polypus.DE(generations=1, population_size=4),
-            64,
-            1,
-            1,
-            lambda bitstring: 0.0,
-            "local",
-            1,
-            1,
-            "native_rejected",
+            shots=64,
+            dimensions=1,
+            expectation_function=lambda bitstring: 0.0,
+            id="native_rejected",
         )
 
 
@@ -719,6 +715,5 @@ def test_qml_predict_rejects_native_pieces():
             Ansatz(1).real_amplitudes(1),
             [[0.1]],
             [0.0, 0.0],
-            64,
-            "local",
+            shots=64,
         )

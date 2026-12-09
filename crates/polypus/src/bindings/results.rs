@@ -47,9 +47,14 @@ pub struct RunResult {
     /// Now supported for `native`, `aer`, and `cunqa`. `None` for `qmio` hardware.
     #[pyo3(get)]
     pub seed: Option<u64>,
-    /// Device selected within the infrastructure (`"aer"`, `"polypus"`, …).
+    /// Device the run went to: the `backend` it was chosen with (`"aer"`,
+    /// `"polypus"`, …), or `"qmio"` on QMIO.
     #[pyo3(get)]
     pub backend: String,
+    /// The program format submitted to QMIO (`"openqasm"`, `"qir"` or
+    /// `"qir_bitcode"`); `None` on every other infrastructure.
+    #[pyo3(get)]
+    pub program_format: Option<String>,
     /// Execution infrastructure label (`"local"`, `"cunqa"`, `"qmio"`).
     #[pyo3(get)]
     pub infrastructure: String,
@@ -64,9 +69,13 @@ impl RunResult {
         let seed = self
             .seed
             .map_or_else(|| "None".to_string(), |s| s.to_string());
+        let program_format = self
+            .program_format
+            .as_ref()
+            .map_or_else(|| "None".to_string(), |f| format!("{f:?}"));
         Ok(format!(
             "RunResult(counts={}, merged_counts={}, id={:?}, seed={seed}, backend={:?}, \
-             infrastructure={:?})",
+             program_format={program_format}, infrastructure={:?})",
             self.counts.bind(py).repr()?,
             self.merged_counts.bind(py).repr()?,
             self.id,
@@ -243,23 +252,35 @@ fn outcome_to_train_result(
 
 /// Announce the start of a training run at the default log level.
 ///
-/// The fields are exactly the C-7 manifest data — id, infrastructure, backend,
-/// n_qpus, shots, effective seed — so an operator watching a multi-hour run can
-/// tell from the log alone what was executed where, and with which seed to
-/// replay it. Shared by `train` and `qml_train`, whose start records are
-/// identical; nothing high-volume (no circuit dumps) belongs at this level.
+/// The fields are exactly the C-7 manifest data — id, infrastructure, backend
+/// (and the program format on QMIO), n_qpus, shots, effective seed — so an
+/// operator watching a multi-hour run can tell from the log alone what was
+/// executed where, and with which seed to replay it. Shared by `train` and
+/// `qml_train`, whose start records are identical; nothing high-volume (no
+/// circuit dumps) belongs at this level.
 pub(super) fn log_training_start(
     id: &str,
     infrastructure: &str,
     backend: &str,
+    program_format: Option<&str>,
     n_qpus: u32,
     shots: u32,
     seed: u64,
 ) {
+    let program_format = program_format_field(program_format);
     log::info!(
-        "training run {id} starting: infrastructure={infrastructure}, backend={backend}, \
-         n_qpus={n_qpus}, shots={shots}, seed={seed}"
+        "training run {id} starting: infrastructure={infrastructure}, backend={backend}\
+         {program_format}, n_qpus={n_qpus}, shots={shots}, seed={seed}"
     );
+}
+
+/// The `program_format` of a start log record, after `backend`: on QMIO
+/// `, program_format=<format>`, the format the circuits are sent in (C-7);
+/// nothing elsewhere.
+pub(super) fn program_format_field(program_format: Option<&str>) -> String {
+    program_format
+        .map(|format| format!(", program_format={format}"))
+        .unwrap_or_default()
 }
 
 /// Turn an optimizer result into the value the Python entry point returns.
@@ -346,6 +367,14 @@ pub(super) fn finish_optimization(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start record names the QMIO program format after `backend`, and
+    /// nothing elsewhere (#434).
+    #[test]
+    fn a_start_record_names_the_program_format_on_qmio_only() {
+        assert_eq!(program_format_field(Some("qir")), ", program_format=qir");
+        assert_eq!(program_format_field(None), "");
+    }
 
     /// A configuration the optimizer rejects once the run has started
     /// (`OracleError::Config`) is a `polypus.ConfigurationError`, like every

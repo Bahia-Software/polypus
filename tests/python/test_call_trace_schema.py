@@ -92,8 +92,8 @@ def test_trace_schema(tmp_path):
         paths.append(tmp_path / f"rqc-{n_qpus}.jsonl")
         polypus.run_quantum_circuit(
             polypus.Circuit(2).h(0).measure_all(),
-            100,
-            "local",
+            shots=100,
+            infrastructure="local",
             n_qpus=n_qpus,
             backend="polypus",
             seed=1,

@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict};
 
-use super::backend_config::{checked_dimensions, checked_seed};
+use super::backend_config::{checked_seed, resolved_dimensions};
 use super::callback::validate_callback;
 use super::extract::{
     extract_cost_observable, extract_labels, extract_supervised_objective, RealReader, UnsignedArg,
@@ -19,7 +19,7 @@ use super::optimizer::{
     validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
-use super::prepare::{self, Entry, TargetArgs};
+use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
 use super::{python_log, qml};
@@ -156,6 +156,10 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 /// QML entry point: train a data-encoding VQC where `feature_map` encodes each
 /// training sample and `ansatz` holds the trainable weights.
 ///
+/// Every argument after `method` is keyword-only; `shots`,
+/// `expectation_function` and `id` are required. `dimensions` (default `None`)
+/// is `len(ansatz.parameters)`; given, it must be that number (contract C-8).
+///
 /// Internally, this function:
 /// 1. Composes `feature_map` and `ansatz` into a single circuit.
 /// 2. Pre-binds each row of `x_train` to the feature-map parameters, producing
@@ -267,9 +271,8 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 ///     result = polypus.qml.train(
 ///         feature_map, ansatz, X_train,
 ///         polypus.PSO(generations=50, population_size=20, bounds=(0, np.pi)),
-///         shots=1024, n_qpus=4, dimensions=12,
-///         expectation_function=correct,
-///         infrastructure="local", nodes=1, cores_per_qpu=2, id="qml_run",
+///         shots=1024, n_qpus=4,
+///         expectation_function=correct, id="qml_run",
 ///         y_train=y_train,
 ///     )
 /// ```
@@ -279,9 +282,10 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `nodes`, `cores_per_qpu` or `walltime` given at all, or
 /// `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` (with `nodes` and
-/// `cores_per_qpu`) is required.
-#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, *, y_train=None, initial_point=None, final_shots=None, callback=None, target=None))]
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to
+/// `"local"`.
+// `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
+#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None), text_signature = "(feature_map, ansatz, x_train, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None)")]
 pub fn qml_train<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
@@ -289,12 +293,12 @@ pub fn qml_train<'py>(
     method: Bound<'py, PyAny>,
     shots: UnsignedArg<u32>,
     n_qpus: UnsignedArg<u32>,
-    dimensions: UnsignedArg<u32>,
+    dimensions: Option<UnsignedArg<u32>>,
     expectation_function: Bound<'py, PyAny>,
     infrastructure: Option<String>,
     nodes: Option<UnsignedArg<u32>>,
     cores_per_qpu: Option<UnsignedArg<u32>>,
-    id: Option<String>,
+    id: String,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
@@ -310,22 +314,19 @@ pub fn qml_train<'py>(
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(feature_map.py());
     let start = Instant::now();
-    let selection = prepare::select(
-        Entry::QmlTrain,
-        TargetArgs {
-            target: target.as_ref(),
-            infrastructure,
-            backend,
-            sim_method,
-            noise_model,
-            fusion: None,
-            nodes,
-            cores_per_qpu,
-            walltime,
-        },
-    )?;
-    let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
-    let checked = prepare::check_arguments(Entry::QmlTrain, &selection, &shots, &n_qpus, id)?;
+    let mut selection = prepare::select(TargetArgs {
+        target: target.as_ref(),
+        infrastructure,
+        backend,
+        sim_method,
+        noise_model,
+        fusion: None,
+        nodes,
+        cores_per_qpu,
+        walltime,
+    })?;
+    let infrastructure = selection.infrastructure.clone();
+    let checked = prepare::check_arguments(Entry::QmlTrain, &selection, &shots, &n_qpus, Some(id))?;
     let (id, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     // Native models have their own entry point (plan D4-R).
     qml::reject_native_pieces("train", &feature_map, &ansatz)?;
@@ -340,20 +341,17 @@ pub fn qml_train<'py>(
     // Qiskit path; the native statevector backend cannot consume a Qiskit
     // `QuantumCircuit`, and neither can QMIO. Accept `backend` for API symmetry
     // but reject both.
-    prepare::reject_foreign_circuit(Entry::QmlTrain, &selection, true)?;
+    prepare::place_circuit(Entry::QmlTrain, &mut selection, CircuitKind::Qiskit)?;
     // The optimizer searches a `dimensions`-wide vector and binds it to the
     // ansatz's free parameters; a mismatch surfaces later as a cryptic Qiskit
-    // binding error inside the oracle. Catch it upfront, mirroring how `train`
-    // validates `dimensions` against the circuit's parameter count (contract
-    // C-8). `len()` calls `__len__`, working on Qiskit's ParameterView the same
-    // as on a list. `dimensions` within a `u32` (C-11) first.
-    let dimensions = checked_dimensions(&dimensions)?;
-    let num_ansatz_params = ansatz.getattr("parameters")?.len()?;
-    if num_ansatz_params != dimensions as usize {
-        return Err(configuration_error(format!(
-            "dimensions ({dimensions}) does not match the ansatz's free parameters ({num_ansatz_params})"
-        )));
-    }
+    // binding error inside the oracle. Omitted, it is the ansatz's count;
+    // given, it is checked upfront, as `train` checks it against the circuit
+    // (contract C-8). `len()` calls `__len__`, working on Qiskit's
+    // ParameterView the same as on a list. `dimensions` within a `u32` (C-11)
+    // first.
+    let dimensions = resolved_dimensions(dimensions.as_ref(), "ansatz", || {
+        ansatz.getattr("parameters")?.len()
+    })?;
     validate_method(&method, dimensions, initial_point.as_deref())?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
@@ -419,16 +417,18 @@ pub fn qml_train<'py>(
     // an Aer variant here, which never fuses. Pass `None` (no fusion opinion)
     // rather than `Some(true)` — the latter would trip the "fusion=True on a
     // non-fusing backend" rejection for a value the caller never chose.
-    // `reject_foreign_circuit` above refused every native selection, so this
+    // `place_circuit` above refused every native selection, so this
     // never calibrates the native threshold (pinned by `prepare`'s
     // `every_selection_that_resolves_to_the_native_backend_names_it`).
-    let backend_config = prepare::backend_config(
+    let (backend_config, manifest) = prepare::backend_config(
         py,
         selection,
         checked.allocation,
         options,
         Some(effective_seed),
     )?;
+    // The device the run reports (C-7), as in `run_quantum_circuit`.
+    let backend = manifest.backend;
     // Suffix the caller-supplied `id` with a UUID v4 (see `train` and #75) so
     // concurrent qml.train runs sharing the same `id` never collide on the
     // SLURM family/allocation, temp files or log streams named by
@@ -460,6 +460,7 @@ pub fn qml_train<'py>(
         &effective_id,
         &infrastructure,
         &backend,
+        manifest.program_format,
         n_qpus,
         shots,
         effective_seed,
@@ -501,7 +502,8 @@ pub fn qml_train<'py>(
 /// Batched QML inference: run a trained `qml.train` model on every row of `x` in
 /// one scheduled run, returning a [`RunResult`] whose `counts` holds one dict per
 /// row, in row order, and whose `merged_counts` is `None` (the rows are distinct
-/// circuits, so summing them has no meaning).
+/// circuits, so summing them has no meaning). Every argument after `params` is
+/// keyword-only, and only `shots` is required.
 ///
 /// The circuits are built as in training: each row bound to the feature map, then
 /// `params` (typically `TrainResult.best_params`) bound positionally to the
@@ -536,9 +538,9 @@ pub fn qml_train<'py>(
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `nodes`, `cores_per_qpu` or `walltime` given at all, or
 /// `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` is required.
-// `nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, *, target=None), text_signature = "(feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, *, target=None)")]
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to `"local"`.
+// `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
+#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, *, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, target=None), text_signature = "(feature_map, ansatz, x, params, *, shots, infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, target=None)")]
 pub fn qml_predict<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
@@ -559,26 +561,23 @@ pub fn qml_predict<'py>(
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(feature_map.py());
     let start = Instant::now();
-    let selection = prepare::select(
-        Entry::QmlPredict,
-        TargetArgs {
-            target: target.as_ref(),
-            infrastructure,
-            backend,
-            sim_method,
-            noise_model,
-            fusion: None,
-            nodes,
-            cores_per_qpu,
-            walltime,
-        },
-    )?;
-    let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
+    let mut selection = prepare::select(TargetArgs {
+        target: target.as_ref(),
+        infrastructure,
+        backend,
+        sim_method,
+        noise_model,
+        fusion: None,
+        nodes,
+        cores_per_qpu,
+        walltime,
+    })?;
+    let infrastructure = selection.infrastructure.clone();
     let checked = prepare::check_arguments(Entry::QmlPredict, &selection, &shots, &n_qpus, None)?;
     let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     qml::reject_native_pieces("predict", &feature_map, &ansatz)?;
     // The model is a Qiskit circuit: neither the native backend nor QMIO runs it.
-    prepare::reject_foreign_circuit(Entry::QmlPredict, &selection, true)?;
+    prepare::place_circuit(Entry::QmlPredict, &mut selection, CircuitKind::Qiskit)?;
     // The weights must fill the ansatz exactly (contract C-8).
     let num_ansatz_params = ansatz.getattr("parameters")?.len()?;
     if params.len() != num_ansatz_params {
@@ -624,13 +623,15 @@ pub fn qml_predict<'py>(
     // predict has no `options=`; a `Registered` target brings its own. As in
     // `qml_train`, the native selections were refused above, so this never
     // calibrates the native threshold.
-    let backend_config = prepare::backend_config(
+    let (backend_config, manifest) = prepare::backend_config(
         py,
         selection,
         checked.allocation,
         None,
         Some(effective_seed),
     )?;
+    // The device the run reports (C-7), as in `run_quantum_circuit`.
+    let backend = manifest.backend;
     let config = prepare::execution_config(
         id.clone(),
         shots,
@@ -673,7 +674,8 @@ pub fn qml_predict<'py>(
             merged_counts: py.None(),
             id,
             seed: Some(effective_seed),
-            backend: backend.to_string(),
+            backend,
+            program_format: manifest.program_format.map(str::to_owned),
             infrastructure,
         },
     )

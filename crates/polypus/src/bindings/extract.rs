@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyModule};
 
@@ -24,6 +24,29 @@ pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> CircuitSource {
         CircuitSource::Native(native.native().clone())
     } else {
         CircuitSource::Qiskit(qc.clone().unbind())
+    }
+}
+
+/// The free parameters of `train`'s `qc`, which `source` was read from: a
+/// `polypus.Circuit` counts its own, a Qiskit circuit is `len(qc.parameters)`.
+/// Anything without `parameters` is neither, a `TypeError`; an error reading
+/// them propagates as itself.
+pub(super) fn circuit_parameter_count(
+    qc: &Bound<'_, PyAny>,
+    source: &CircuitSource,
+) -> PyResult<usize> {
+    if let Some(count) = source.num_params() {
+        return Ok(count);
+    }
+    match qc.getattr("parameters") {
+        Ok(parameters) => parameters.len(),
+        Err(err) if err.is_instance_of::<PyAttributeError>(qc.py()) => {
+            Err(PyTypeError::new_err(format!(
+                "qc must be a polypus.Circuit or a Qiskit QuantumCircuit, got {}",
+                qc.get_type().name()?
+            )))
+        }
+        Err(err) => Err(err),
     }
 }
 

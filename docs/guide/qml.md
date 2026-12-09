@@ -40,18 +40,13 @@ result = polypus.qml.train(
     X_train,  # shape (n_samples, 4)
     polypus.DE(generations=50, population_size=20),
     shots=1024,
-    n_qpus=1,
-    dimensions=len(ansatz.parameters),
     expectation_function=correct,  # fitness = expected training accuracy
-    infrastructure="local",
-    nodes=1,
-    cores_per_qpu=1,
     id="qml_classifier",
     y_train=y_train,  # shape (n_samples,): class indices
 )
 ```
 
-Like `train()`, it takes a keyword-only `callback`, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run with what it has reached (see [Watching and stopping a run](training.md#watching-and-stopping-a-run)). Its `evaluations` count candidates, each one circuit per training sample.
+As in `train()`, every argument after `method` is keyword-only, and `dimensions` defaults to `len(ansatz.parameters)`. Like `train()`, it takes a `callback`, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run with what it has reached (see [Watching and stopping a run](training.md#watching-and-stopping-a-run)). Its `evaluations` count candidates, each one circuit per training sample.
 
 ### Cost functions
 
@@ -249,7 +244,7 @@ c2: ═════════════════════════�
                                                                       0   1
 ```
 
-`S†` then `H` rotates `Y` onto `Z`, which is what the measurement reads (`X` needs only the `H`). `model.circuit(x, params)` fixes the trainable angles too, and `trained.circuit(x)` does so with the trained model's own parameters: it is exactly the circuit `trained.run([x])` executes, so `polypus.run_quantum_circuit(trained.circuit(x), shots, "local", backend="polypus", seed=s)` gives the counts of `trained.run([x], shots=shots, seed=s)`. `x` is checked as a row of `fit` is: a feature count the encoders cannot carry or a non-finite value raises `ValueError`.
+`S†` then `H` rotates `Y` onto `Z`, which is what the measurement reads (`X` needs only the `H`). `model.circuit(x, params)` fixes the trainable angles too, and `trained.circuit(x)` does so with the trained model's own parameters: it is exactly the circuit `trained.run([x])` executes, so `polypus.run_quantum_circuit(trained.circuit(x), shots=shots, backend="polypus", seed=s)` gives the counts of `trained.run([x], shots=shots, seed=s)`. `x` is checked as a row of `fit` is: a feature count the encoders cannot carry or a non-finite value raises `ValueError`.
 
 ### Your own training loop: `qml.expval`, `qml.jacobian` and `qml.vjp`
 

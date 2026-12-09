@@ -708,10 +708,6 @@ class TestRunQuantumCircuit:
             _error_of(lambda: _run(target=polypus.Qmio(program_format="qir"))) == plain
         )
 
-    def test_neither_target_nor_infrastructure_is_a_type_error(self):
-        with pytest.raises(TypeError, match="'infrastructure'"):
-            polypus.run_quantum_circuit(_circuit(), shots=10)
-
     def test_a_target_must_be_a_target_class(self):
         with pytest.raises(TypeError, match="target must be polypus.Aer"):
             _run(target="aer")
@@ -742,29 +738,6 @@ class TestTrain:
             infrastructure="cunqa", nodes=2, cores_per_qpu=3, walltime="01:00:00"
         )
         assert typed == plain
-
-    def test_a_positional_call_still_works(self):
-        result = polypus.train(
-            polypus.Circuit(1).ry(0, polypus.Param(0)).measure_all(),
-            polypus.DE(generations=1, population_size=4),
-            16,
-            1,
-            1,
-            lambda bits: float(bits == "1"),
-            "local",
-            1,
-            2,
-            "positional",
-            seed=1,
-        )
-        assert len(result.best_params) == 1
-
-    @pytest.mark.parametrize("missing", ["infrastructure", "nodes", "cores_per_qpu"])
-    def test_a_string_call_still_needs_each_former_positional(self, missing):
-        kwargs = {"infrastructure": "local", "nodes": 1, "cores_per_qpu": 2}
-        del kwargs[missing]
-        with pytest.raises(TypeError, match=f"'{missing}'"):
-            _train(**kwargs)
 
     def test_id_is_still_required(self):
         with pytest.raises(TypeError, match="'id'"):
@@ -862,18 +835,10 @@ class TestExclusivity:
         self, monkeypatch, entry_point, name, value
     ):
         """`nodes`/`cores_per_qpu` belong to `Cunqa`: given at all, they conflict
-        in every entry point, as in `train` where they have no default."""
+        in every entry point, even at their defaults."""
         FakeCunqa().install(monkeypatch)
         call, _ = ENTRY_POINTS[entry_point]
         with pytest.raises(
             polypus.ConfigurationError, match=f"target= cannot be combined with {name}"
         ):
             call(target=polypus.Cunqa(nodes=4), **{name: value})
-
-    @pytest.mark.parametrize(
-        "function", [polypus.run_quantum_circuit, polypus.qml.predict], ids=repr
-    )
-    def test_the_allocation_defaults_are_still_shown(self, function):
-        parameters = inspect.signature(function).parameters
-        assert parameters["nodes"].default == 1
-        assert parameters["cores_per_qpu"].default == 2

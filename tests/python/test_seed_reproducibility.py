@@ -94,6 +94,8 @@ class TestRunQuantumCircuitSeed:
         )
         assert r.seed == 7
         assert r.backend == "polypus"
+        # Only a QMIO run has a program format (the Rust tests pin that one).
+        assert r.program_format is None
         assert r.infrastructure == "local"
         # The id keeps the human-readable `run_{n_qpus}_{infra}_` prefix but is
         # suffixed with a per-call UUID for uniqueness (see test_id_is_unique),

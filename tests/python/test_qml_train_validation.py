@@ -354,24 +354,17 @@ class TestQmlTrainLabels:
 
         _forbid_execution(monkeypatch)
         feature_map, ansatz = _feature_map_ansatz()
-        # The 16 existing parameters positionally, plus y_train as a 17th.
-        with pytest.raises(TypeError):
+        # Every other argument by keyword, y_train positionally after method.
+        with pytest.raises(TypeError, match="takes 4 positional arguments"):
             polypus.qml.train(
                 feature_map,
                 ansatz,
                 self._X,
                 polypus.DE(generations=3, population_size=6),
-                64,
-                1,
-                len(ansatz.parameters),
-                _labelled_correct,
-                "local",
-                1,
-                1,
-                "qml_validation",
-                "automatic",
-                None,
-                "aer",
-                7,
                 [0, 1],
+                shots=64,
+                dimensions=len(ansatz.parameters),
+                expectation_function=_labelled_correct,
+                id="qml_validation",
+                seed=7,
             )

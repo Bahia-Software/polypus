@@ -20,11 +20,19 @@ use crate::exceptions::configuration_error;
 use crate::infrastructure::OptionValue;
 
 /// Entry-point defaults of the string arguments. An argument that differs from
-/// its default is "given", and conflicts with `target=`.
+/// its default is "given", and conflicts with `target=`; `infrastructure`,
+/// `nodes` and `cores_per_qpu` conflict whenever they are given at all.
+pub(crate) const DEFAULT_INFRASTRUCTURE: &str = "local";
 pub(crate) const DEFAULT_BACKEND: &str = "aer";
 pub(crate) const DEFAULT_SIM_METHOD: &str = "automatic";
 pub(crate) const DEFAULT_NODES: u32 = 1;
 pub(crate) const DEFAULT_CORES_PER_QPU: u32 = 2;
+
+/// The `backend` that leaves the device to the entry point, chosen by the
+/// circuit ([`Selection::choose_auto`]).
+pub(crate) const AUTO_BACKEND: &str = "auto";
+/// The `backend` string of the native simulator.
+const NATIVE_BACKEND: &str = "polypus";
 
 /// The program representation submitted to the QMIO QPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +156,17 @@ fn qmio_program_format(backend: &str) -> PyResult<ProgramFormat> {
     }
 }
 
+/// Where a run reports it ran (contract C-7): `RunResult.backend` and
+/// `RunResult.program_format`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Manifest {
+    /// The device: `"qmio"` on QMIO, else the `backend` string the run was
+    /// chosen with.
+    pub(crate) backend: String,
+    /// The program format submitted to QMIO; `None` everywhere else.
+    pub(crate) program_format: Option<&'static str>,
+}
+
 /// Where a run executes and the settings that backend reads.
 pub(crate) enum Target {
     Aer {
@@ -185,15 +204,32 @@ impl Target {
         }
     }
 
-    /// The `backend` string the equivalent string call passes (and the
-    /// result's manifest echoes).
+    /// The `backend` string the equivalent string call passes; the result
+    /// reports [`manifest`](Self::manifest), which on QMIO differs.
     pub(crate) fn backend_label(&self) -> String {
         match self {
-            Self::Native { .. } => "polypus".to_owned(),
+            Self::Native { .. } => NATIVE_BACKEND.to_owned(),
             Self::Qmio { program_format, .. } => program_format.public_name().to_owned(),
             Self::Aer { .. } | Self::Cunqa { .. } | Self::Registered { .. } => {
                 DEFAULT_BACKEND.to_owned()
             }
+        }
+    }
+
+    /// What a run on this target reports, `backend` being the string it was
+    /// chosen with ([`Selection::backend`]). On QMIO that string is a program
+    /// format, or the entry-point default, so the device is `"qmio"` and the
+    /// format is reported apart (#434).
+    pub(crate) fn manifest(&self, backend: &str) -> Manifest {
+        match self {
+            Self::Qmio { program_format, .. } => Manifest {
+                backend: "qmio".to_owned(),
+                program_format: Some(program_format.public_name()),
+            },
+            _ => Manifest {
+                backend: backend.to_owned(),
+                program_format: None,
+            },
         }
     }
 
@@ -538,19 +574,12 @@ fn with_options(target: Target, options: Option<HashMap<String, OptionValue>>) -
     }
 }
 
-/// A `TypeError` like the one Python raises for a missing argument.
-pub(crate) fn require_arg<T>(func: &str, name: &str, value: Option<T>) -> PyResult<T> {
-    value.ok_or_else(|| {
-        pyo3::exceptions::PyTypeError::new_err(format!(
-            "{func}() missing 1 required positional argument: '{name}'"
-        ))
-    })
-}
-
 /// The target an entry point runs on, chosen by `target=` or by the strings.
 pub(crate) struct Selection {
-    /// The infrastructure and backend strings of the manifest: the caller's on
-    /// the string path, those of the equivalent string call with `target=`.
+    /// The infrastructure and backend strings: the caller's on the string
+    /// path (`backend="auto"` until [`choose_auto`](Self::choose_auto)), those
+    /// of the equivalent string call with `target=`. The run reports
+    /// [`Target::manifest`] of them.
     pub(crate) infrastructure: String,
     pub(crate) backend: String,
     typed: Option<Target>,
@@ -584,8 +613,8 @@ impl Selection {
     /// `nodes`, `cores_per_qpu` or `walltime` given, or `backend`/`sim_method`
     /// off its default, is a `ConfigurationError` naming each one: a given
     /// `nodes` or `cores_per_qpu` is a conflict even when it is out of range.
+    /// Without `target`, an omitted `infrastructure` is `"local"`.
     pub(crate) fn new(
-        func: &str,
         target: Option<&Bound<'_, PyAny>>,
         infrastructure: Option<String>,
         backend: &str,
@@ -606,7 +635,7 @@ impl Selection {
         };
         let Some(target) = target else {
             return Ok(Self {
-                infrastructure: require_arg(func, "infrastructure", infrastructure)?,
+                infrastructure: infrastructure.unwrap_or_else(|| DEFAULT_INFRASTRUCTURE.to_owned()),
                 backend: backend.to_owned(),
                 typed: None,
                 strings,
@@ -642,16 +671,6 @@ impl Selection {
         })
     }
 
-    /// For `train`/`qml.train`, where `nodes` and `cores_per_qpu` have no
-    /// default: the string path still requires both.
-    pub(crate) fn require_allocation(&self, func: &str) -> PyResult<()> {
-        if self.typed.is_none() {
-            require_arg(func, "nodes", self.strings.nodes.as_ref())?;
-            require_arg(func, "cores_per_qpu", self.strings.cores_per_qpu.as_ref())?;
-        }
-        Ok(())
-    }
-
     /// Check the CUNQA allocation (defaults where not given), as before
     /// targets, with [`checked_allocation`]: `nodes`, then `cores_per_qpu`,
     /// each its range and then its `>= 1` on `cunqa`, then `walltime`. A
@@ -676,6 +695,28 @@ impl Selection {
             nodes,
             cores_per_qpu,
         })
+    }
+
+    /// Resolve `backend="auto"` once the circuit is known: on `local`, the
+    /// native simulator for a `native_circuit` unless the call asks for what
+    /// only Aer does (a `noise_model`, a `sim_method` other than
+    /// `"automatic"`), Aer otherwise; on every other infrastructure the
+    /// default, `"aer"` (OpenQASM on `qmio`). Any other `backend`, and a
+    /// `target=` (next to which `"auto"` is a conflict), is left as it is.
+    pub(crate) fn choose_auto(&mut self, native_circuit: bool) {
+        if self.typed.is_some() || self.backend != AUTO_BACKEND {
+            return;
+        }
+        let native = self.infrastructure == DEFAULT_INFRASTRUCTURE
+            && native_circuit
+            && self.strings.noise_model.is_none()
+            && self.strings.sim_method == DEFAULT_SIM_METHOD;
+        self.backend = if native {
+            NATIVE_BACKEND
+        } else {
+            DEFAULT_BACKEND
+        }
+        .to_owned();
     }
 
     /// Whether the selection names the native simulator: a `Native` target,
@@ -1158,6 +1199,111 @@ mod tests {
         for (target, (infrastructure, backend)) in cases {
             assert_eq!(target.infrastructure_label(), infrastructure);
             assert_eq!(target.backend_label(), backend);
+        }
+    }
+
+    /// `backend="auto"` picks the native simulator only on `local`, for a
+    /// native circuit, when the call asks for nothing only Aer does; Aer
+    /// otherwise. Any other `backend` is left as given (#434).
+    #[test]
+    fn auto_chooses_the_native_simulator_only_where_it_can_run() {
+        Python::initialize();
+        Python::attach(|py| {
+            let chosen = |infrastructure: &str,
+                          backend: &str,
+                          sim_method: &str,
+                          noisy: bool,
+                          native_circuit: bool| {
+                let noise_model = noisy.then(|| py.None().into_bound(py));
+                let mut selection = Selection::new(
+                    None,
+                    Some(infrastructure.to_owned()),
+                    backend,
+                    sim_method,
+                    noise_model,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                selection.choose_auto(native_circuit);
+                selection.backend
+            };
+            assert_eq!(chosen("local", "auto", "automatic", false, true), "polypus");
+            assert_eq!(chosen("local", "auto", "automatic", false, false), "aer");
+            assert_eq!(chosen("local", "auto", "statevector", false, true), "aer");
+            assert_eq!(chosen("local", "auto", "automatic", true, true), "aer");
+            for infrastructure in ["cunqa", "qmio", "subprocess"] {
+                assert_eq!(
+                    chosen(infrastructure, "auto", "automatic", false, true),
+                    "aer",
+                    "{infrastructure}"
+                );
+            }
+            assert_eq!(
+                chosen("local", "polypus", "automatic", false, false),
+                "polypus"
+            );
+            assert_eq!(chosen("local", "aer", "automatic", false, true), "aer");
+        });
+    }
+
+    /// QMIO is the device a QMIO run reports, whatever `backend` string chose
+    /// its program format, and the format is reported apart (#434).
+    #[test]
+    fn a_qmio_run_reports_qmio_and_its_program_format() {
+        for (program_format, name) in [
+            (ProgramFormat::OpenQasm, "openqasm"),
+            (ProgramFormat::QirText, "qir"),
+            (ProgramFormat::QirBitcode, "qir_bitcode"),
+        ] {
+            let target = Target::Qmio {
+                program_format,
+                options: HashMap::new(),
+            };
+            for backend in ["aer", "openqasm", "qir_compiled"] {
+                let manifest = target.manifest(backend);
+                assert_eq!(manifest.backend, "qmio", "{backend}");
+                assert_eq!(manifest.program_format, Some(name), "{backend}");
+            }
+        }
+    }
+
+    /// Any other run reports the `backend` string it was chosen with, and no
+    /// program format.
+    #[test]
+    fn any_other_run_reports_its_backend_and_no_program_format() {
+        let cases = [
+            (
+                Target::Aer {
+                    sim_method: "automatic".into(),
+                    noise_model: None,
+                },
+                "AerSimulator",
+            ),
+            (Target::Native { fusion: None }, "statevector"),
+            (
+                Target::Cunqa {
+                    nodes: 1,
+                    cores_per_qpu: 2,
+                    walltime: None,
+                    sim_method: "automatic".into(),
+                },
+                "aer",
+            ),
+            (
+                Target::Registered {
+                    name: "subprocess".into(),
+                    options: HashMap::new(),
+                },
+                "aer",
+            ),
+        ];
+        for (target, backend) in cases {
+            let manifest = target.manifest(backend);
+            assert_eq!(manifest.backend, backend);
+            assert_eq!(manifest.program_format, None, "{backend}");
         }
     }
 }
