@@ -1,12 +1,13 @@
 //! Particle Swarm Optimization (PSO) optimizer.
 
+use crate::bounds::{Bounds, BoundsMode};
 use crate::error::OptimizerError;
 use crate::objective::EvaluationOracle;
 use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
 use crate::util::{
-    argmax, check_initial_point, check_oracle_len, population_converged, rows_to_candidates,
+    argmax, check_oracle_len, check_start, population_converged, rows_to_candidates,
 };
 use ndarray::Array2;
 use rand::{Rng, RngExt};
@@ -22,8 +23,10 @@ pub struct AlgorithmPSO;
 /// # Preconditions
 ///
 /// `bounds` must be a non-empty interval (`lb < ub`); positions and velocities
-/// are drawn uniformly from ranges derived from it. `initial_point`, when
-/// given, holds `dimensions` finite values within `[lb, ub]`.
+/// are drawn uniformly from ranges derived from it. `parameter_bounds`, when
+/// given, has one interval per dimension. `initial_point`, when given, holds
+/// `dimensions` finite values within `[lb, ub]`, or within the box when
+/// `parameter_bounds` clips.
 pub struct AlgorithmPSOArgs {
     /// Oracle that maps parameter vectors → fitness values.
     pub oracle: Box<dyn EvaluationOracle>,
@@ -46,18 +49,30 @@ pub struct AlgorithmPSOArgs {
     /// other particles, and the RNG stream, are the same as without it. `None`
     /// draws every position.
     pub initial_point: Option<Vec<f64>>,
+    /// Optional per-parameter box (see [`Bounds`]) that replaces `bounds`:
+    /// positions are drawn from it, each coordinate's velocities scale with
+    /// its own interval as they do with `bounds`, and each new position is
+    /// brought back into it, clamped under [`Clip`](BoundsMode::Clip) as with
+    /// `bounds`, or wrapped under [`Wrap`](BoundsMode::Wrap), where the pull
+    /// towards the personal and global bests and the spread of the
+    /// convergence test take the shortest arc. `initial_point` is wrapped into
+    /// it, or must lie in it under `Clip`. `bounds` is still checked. `None`
+    /// uses `bounds` exactly as before.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 impl AlgorithmPSO {
     /// Check the preconditions of [`AlgorithmPSOArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: `bounds` first, then
-    /// `initial_point` (`dimensions` finite values within `bounds`).
-    /// `train` and `qml.train` call it before any backend exists.
+    /// `parameter_bounds` (one interval per dimension), then `initial_point`
+    /// (`dimensions` finite values within `bounds`, or within a clipping
+    /// box). `train` and `qml.train` call it before any backend exists.
     pub fn check_preconditions(
         dimensions: u32,
         bounds: (f64, f64),
         initial_point: Option<&[f64]>,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         let (lb, ub) = bounds;
         // Positions are drawn from the half-open interval [lb, ub); reject an
@@ -71,7 +86,12 @@ impl AlgorithmPSO {
         }
         // Every position is clamped to [lb, ub], so a point outside would be
         // silently moved: it is rejected.
-        check_initial_point(initial_point, dimensions as usize, Some(bounds))
+        check_start(
+            initial_point,
+            dimensions as usize,
+            parameter_bounds,
+            Some(bounds),
+        )
     }
 
     /// The optimizer's human-readable name.
@@ -103,29 +123,53 @@ impl AlgorithmPSO {
             tolerance,
             seed: _,
             initial_point,
+            parameter_bounds,
         } = args;
 
         let popsize = population_size as usize;
         let max_gen = generations as usize;
         let dims = dimensions as usize;
-        Self::check_preconditions(dimensions, bounds, initial_point.as_deref())?;
+        Self::check_preconditions(
+            dimensions,
+            bounds,
+            initial_point.as_deref(),
+            parameter_bounds.as_ref(),
+        )?;
         let (lb, ub) = bounds;
-        let max_vel = (ub - lb) * 0.2;
-        let vel_range = (ub - lb) * 0.1;
+        // Each coordinate's interval: the box's, or `bounds` for all.
+        let (lower, upper) = match &parameter_bounds {
+            Some(b) => (b.lower().to_vec(), b.upper().to_vec()),
+            None => (vec![lb; dims], vec![ub; dims]),
+        };
+        let max_vel: Vec<f64> = lower
+            .iter()
+            .zip(&upper)
+            .map(|(l, u)| (u - l) * 0.2)
+            .collect();
+        let vel_range: Vec<f64> = lower
+            .iter()
+            .zip(&upper)
+            .map(|(l, u)| (u - l) * 0.1)
+            .collect();
+        // The pull towards a best: the shortest arc in a wrapping box.
+        let towards = |d: usize, delta: f64| match &parameter_bounds {
+            Some(b) => b.difference(d, delta),
+            None => delta,
+        };
 
         // Initialise positions uniformly in [lb, ub)
         let mut positions = Array2::<f64>::zeros((popsize, dims));
         for mut row in positions.outer_iter_mut() {
-            for e in row.iter_mut() {
-                *e = rng.random_range(lb..ub);
+            for (d, e) in row.iter_mut().enumerate() {
+                *e = rng.random_range(lower[d]..upper[d]);
             }
         }
 
         // Initialise velocities uniformly in [-vel_range, vel_range)
         let mut velocities = Array2::<f64>::zeros((popsize, dims));
         for mut row in velocities.outer_iter_mut() {
-            for e in row.iter_mut() {
-                *e = rng.random_range(-vel_range..vel_range);
+            for (d, e) in row.iter_mut().enumerate() {
+                *e = rng.random_range(-vel_range[d]..vel_range[d]);
             }
         }
 
@@ -133,8 +177,11 @@ impl AlgorithmPSO {
         // swarm is drawn, so the other particles and the RNG stream are unchanged.
         if let (Some(point), Some(mut first)) = (&initial_point, positions.outer_iter_mut().next())
         {
-            for (e, &x) in first.iter_mut().zip(point) {
-                *e = x;
+            for (d, (e, &x)) in first.iter_mut().zip(point).enumerate() {
+                *e = match &parameter_bounds {
+                    Some(b) => b.apply_coordinate(d, x),
+                    None => x,
+                };
             }
         }
 
@@ -168,10 +215,13 @@ impl AlgorithmPSO {
                     let new_vel = inertia_weight * velocities[[i, d]]
                         + cognitive_weight
                             * r1
-                            * (personal_best_positions[[i, d]] - positions[[i, d]])
-                        + social_weight * r2 * (global_best_pos[d] - positions[[i, d]]);
-                    let new_vel = new_vel.max(-max_vel).min(max_vel);
-                    let new_pos = (positions[[i, d]] + new_vel).max(lb).min(ub);
+                            * towards(d, personal_best_positions[[i, d]] - positions[[i, d]])
+                        + social_weight * r2 * towards(d, global_best_pos[d] - positions[[i, d]]);
+                    let new_vel = new_vel.max(-max_vel[d]).min(max_vel[d]);
+                    let new_pos = match &parameter_bounds {
+                        Some(b) => b.apply_coordinate(d, positions[[i, d]] + new_vel),
+                        None => (positions[[i, d]] + new_vel).max(lb).min(ub),
+                    };
                     new_velocities[[i, d]] = new_vel;
                     new_positions[[i, d]] = new_pos;
                 }
@@ -211,7 +261,19 @@ impl AlgorithmPSO {
                 stop_reason = StopReason::Callback;
                 break;
             }
-            if population_converged(&positions, tolerance, generation) {
+            // In a wrapping box the spread is measured around the global best,
+            // so a swarm gathered across the seam counts as gathered.
+            let around_best;
+            let spread = match &parameter_bounds {
+                Some(b) if b.mode() == BoundsMode::Wrap => {
+                    around_best = Array2::from_shape_fn((popsize, dims), |(i, d)| {
+                        b.difference(d, positions[[i, d]] - global_best_pos[d])
+                    });
+                    &around_best
+                }
+                _ => &positions,
+            };
+            if population_converged(spread, tolerance, generation) {
                 converged = true;
                 stop_reason = StopReason::ParameterTolerance;
                 break;

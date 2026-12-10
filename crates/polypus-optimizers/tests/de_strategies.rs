@@ -167,6 +167,7 @@ fn args(
         initial_point: None,
         mutation_factor: None,
         crossover_rate: None,
+        parameter_bounds: None,
     }
 }
 
@@ -341,6 +342,7 @@ fn rand1bin_default_matches_its_pinned_outcome() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         };
         let through_trait = AlgorithmDifferentialEvolution
             .optimize(make())
@@ -851,6 +853,7 @@ fn run_cosine(
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             },
         )
         .expect("a valid DE configuration runs");

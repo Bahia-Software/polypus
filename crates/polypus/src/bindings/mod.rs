@@ -8,6 +8,7 @@ pub mod adam;
 mod backend_config;
 #[cfg(test)]
 mod backend_lifecycle_tests;
+mod bounds;
 pub mod calibration;
 mod call_trace;
 pub mod callback;
@@ -36,6 +37,7 @@ pub mod rotosolve;
 mod run;
 mod seeds;
 pub mod spsa;
+mod stop;
 mod targets;
 #[cfg(test)]
 mod test_support;
@@ -58,6 +60,7 @@ use results::{RunResult, TrainResult};
 use rotosolve::Rotosolve;
 use run::run_quantum_circuit;
 use spsa::Spsa;
+use stop::StopCriteria;
 use training::train;
 
 /// Number of backend resource-cleanup (`close`/`Drop`) failures recorded this
@@ -107,6 +110,7 @@ pub fn polypus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RunResult>()?;
     m.add_class::<TrainResult>()?;
     m.add_class::<TrainProgress>()?;
+    m.add_class::<StopCriteria>()?;
     m.add_class::<Qubo>()?;
     m.add_class::<Ising>()?;
     m.add_class::<CachedCost>()?;

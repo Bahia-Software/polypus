@@ -94,6 +94,10 @@ pub(super) fn train_with<'py>(
         callback,
         None,
         None,
+        None,
+        "wrap",
+        None,
+        false,
     )
 }
 
@@ -169,5 +173,9 @@ pub(super) fn qml_train_with<'py>(
         final_shots,
         callback,
         None,
+        None,
+        "wrap",
+        None,
+        false,
     )
 }

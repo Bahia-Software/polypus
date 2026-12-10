@@ -1,5 +1,6 @@
 //! [`FiniteDifferenceGradient`]: a [`GradientOracle`] for any [`EvaluationOracle`].
 
+use crate::bounds::{slope, Bounds};
 use crate::error::OptimizerError;
 use crate::objective::{EvaluationOracle, GradientOracle};
 use std::ops::Range;
@@ -45,10 +46,14 @@ pub fn check_step(step: f64) -> Result<(), OptimizerError> {
 /// [`Arc`](std::sync::Arc) (an [`EvaluationOracle`] too): Adam reports the
 /// value `value_and_gradient` returns for `θ` as a fitness it measured
 /// (contract C-5), so it must be that oracle's.
+///
+/// [`with_bounds`](Self::with_bounds) keeps every candidate in a box: give it
+/// the optimizer's own `parameter_bounds`.
 #[derive(Debug, Clone)]
 pub struct FiniteDifferenceGradient<O> {
     oracle: O,
     step: f64,
+    bounds: Option<Bounds>,
 }
 
 impl<O: EvaluationOracle> FiniteDifferenceGradient<O> {
@@ -56,7 +61,25 @@ impl<O: EvaluationOracle> FiniteDifferenceGradient<O> {
     /// finite and `> 0` ([`OptimizerError::InvalidConfig`] otherwise).
     pub fn new(oracle: O, step: f64) -> Result<Self, OptimizerError> {
         check_step(step)?;
-        Ok(FiniteDifferenceGradient { oracle, step })
+        Ok(FiniteDifferenceGradient {
+            oracle,
+            step,
+            bounds: None,
+        })
+    }
+
+    /// The same gradient with every candidate brought into `bounds` (see
+    /// [`Bounds`]): `θ`, and each probe `θ ± h·eᵢ`, wrapped or clamped. Under
+    /// [`Clip`](crate::BoundsMode::Clip) a component divides by its clamped
+    /// probes' own spacing, so it is one-sided at a bound (`0` if neither
+    /// probe can move); under [`Wrap`](crate::BoundsMode::Wrap) by `2h`, as
+    /// without bounds. Give it the box of the optimizer it feeds, whose `θ`
+    /// then never needs moving.
+    pub fn with_bounds(self, bounds: Bounds) -> Self {
+        FiniteDifferenceGradient {
+            bounds: Some(bounds),
+            ..self
+        }
     }
 
     /// The finite-difference step `h`.
@@ -80,17 +103,34 @@ impl<O: EvaluationOracle> FiniteDifferenceGradient<O> {
             return (f64::NAN, Vec::new());
         }
         let h = self.step;
-        let candidates: Vec<Vec<f64>> = with_theta
-            .then(|| theta.to_vec())
-            .into_iter()
-            .chain(indices.flat_map(|i| {
-                let mut plus = theta.to_vec();
-                let mut minus = theta.to_vec();
-                plus[i] += h;
-                minus[i] -= h;
-                [plus, minus]
-            }))
-            .collect();
+        // The candidates, and with a box the spacing of each probe pair.
+        let (candidates, spacing): (Vec<Vec<f64>>, Option<Vec<f64>>) = match &self.bounds {
+            Some(bounds) => {
+                let mut centre = theta.to_vec();
+                bounds.apply(&mut centre);
+                let (probes, spacing) = bounds.stencil(theta, indices, h);
+                let candidates = with_theta
+                    .then_some(centre)
+                    .into_iter()
+                    .chain(probes)
+                    .collect();
+                (candidates, Some(spacing))
+            }
+            None => {
+                let candidates = with_theta
+                    .then(|| theta.to_vec())
+                    .into_iter()
+                    .chain(indices.flat_map(|i| {
+                        let mut plus = theta.to_vec();
+                        let mut minus = theta.to_vec();
+                        plus[i] += h;
+                        minus[i] -= h;
+                        [plus, minus]
+                    }))
+                    .collect();
+                (candidates, None)
+            }
+        };
         let values = self.oracle.evaluate_batch(&candidates);
         if values.len() != candidates.len() {
             log::error!(
@@ -101,10 +141,14 @@ impl<O: EvaluationOracle> FiniteDifferenceGradient<O> {
             return (f64::NAN, Vec::new());
         }
         let (centre, shifted) = values.split_at(usize::from(with_theta));
-        let gradient = shifted
-            .chunks_exact(2)
-            .map(|pair| (pair[0] - pair[1]) / (2.0 * h))
-            .collect();
+        let pairs = shifted.chunks_exact(2);
+        let gradient = match spacing {
+            Some(spacing) => pairs
+                .zip(spacing)
+                .map(|(pair, spacing)| slope(pair[0], pair[1], spacing))
+                .collect(),
+            None => pairs.map(|pair| (pair[0] - pair[1]) / (2.0 * h)).collect(),
+        };
         (centre.first().copied().unwrap_or(f64::NAN), gradient)
     }
 }

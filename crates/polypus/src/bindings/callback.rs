@@ -41,8 +41,10 @@ pub struct TrainProgress {
     /// Rotosolve, and an ask/tell batch of `External`.
     #[pyo3(get)]
     pub iteration: usize,
-    /// The best fitness so far (higher is better): the entry this iteration
-    /// leaves in `TrainResult.fitness_history`, so it never falls. Under a
+    /// The best fitness so far (higher is better, lower with
+    /// `minimize=True`): the entry this iteration leaves in
+    /// `TrainResult.fitness_history`, so it never falls (never rises with
+    /// `minimize=True`). Under a
     /// minibatch (`Model.fit` with `batch_size`), a minibatch estimate, except
     /// for Adam, which tracks its best on every sample.
     #[pyo3(get)]
@@ -173,7 +175,7 @@ fn answer(returned: &Bound<'_, PyAny>) -> PyResult<ControlFlow<()>> {
 
 /// `value`'s `repr` and type for an error message, or a fixed text when the
 /// `repr` fails.
-fn shown(value: &Bound<'_, PyAny>) -> String {
+pub(crate) fn shown(value: &Bound<'_, PyAny>) -> String {
     let kind = value
         .get_type()
         .name()

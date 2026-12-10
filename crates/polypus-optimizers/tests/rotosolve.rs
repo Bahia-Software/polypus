@@ -130,6 +130,7 @@ fn rotosolve_args(oracle: &Recorder, seed: u64) -> AlgorithmRotosolveArgs {
         dimensions: TARGET.len() as u32,
         seed: Some(seed),
         initial_point: None,
+        parameter_bounds: None,
     }
 }
 
