@@ -94,6 +94,7 @@ pub(super) fn train_with<'py>(
         callback,
         None,
         None,
+        "raise",
     )
 }
 
@@ -169,5 +170,6 @@ pub(super) fn qml_train_with<'py>(
         final_shots,
         callback,
         None,
+        "raise",
     )
 }

@@ -35,6 +35,7 @@
 pub mod dispatch;
 mod final_batch;
 pub mod flow;
+mod incumbent;
 pub mod progress;
 pub mod scheduler;
 #[cfg(test)]
@@ -47,6 +48,8 @@ pub use dispatch::{
     ExternalConfig, Method, OracleError, OracleErrorSlot, Oracles, PsoConfig, QngConfig,
     RotosolveConfig, SpsaConfig,
 };
-pub use flow::{FinalEvaluation, Flow, OracleFactory, RunCircuitFlow, TrainFlow, TrainOutcome};
+pub use flow::{
+    FinalEvaluation, Flow, OracleFactory, RunCircuitFlow, TrainFailure, TrainFlow, TrainOutcome,
+};
 pub use progress::{TrainObserver, TrainProgress};
 pub use scheduler::{Resources, Scheduler};

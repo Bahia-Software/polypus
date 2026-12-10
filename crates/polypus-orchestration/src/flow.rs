@@ -12,10 +12,11 @@ use std::sync::Arc;
 use polypus_infrastructure::{
     BoundCircuit, CancelToken, CircuitTask, Counts, InfrastructureError, Planner,
 };
-use polypus_optimizers::{EvaluationOracle, OptimizationOutcome, OptimizerError};
+use polypus_optimizers::{EvaluationOracle, OptimizationOutcome, OptimizerError, StopReason};
 
 use crate::dispatch::{dispatch_optimizer_observed, Method, OracleError, OracleErrorSlot, Oracles};
 use crate::final_batch::{final_batch, EliteRecorder};
+use crate::incumbent::KeepIncumbent;
 use crate::progress::{counted, TrainObserver};
 use crate::scheduler::Resources;
 use crate::trace::{CallTracer, TracingObserver, TracingPlanner, TracingVariance};
@@ -166,8 +167,8 @@ pub struct TrainFlow<F: OracleFactory> {
     /// the run, which then returns what it has reached and still sends the
     /// final batch of [`final_shots`](Self::final_shots). An error it records
     /// in [`errors`](Self::errors) is the run's, and skips the final batch.
-    /// `None` runs exactly as before, unless the run is
-    /// [traced](Self::trace). See [`TrainObserver`].
+    /// See [`TrainObserver`]. Every run is observed, with or without one, to
+    /// keep what it has reached should it fail ([`TrainFailure::partial`]).
     pub observer: Option<Box<dyn TrainObserver>>,
     /// Shared failure slot: the oracle records into it, `dispatch_optimizer` takes
     /// it, and the edge downcasts + re-raises.
@@ -180,16 +181,11 @@ pub struct TrainFlow<F: OracleFactory> {
     /// then shows it to [`observer`](Self::observer), if there is one. `None`
     /// installs nothing.
     ///
-    /// The trace never changes the run's outcome or its error: a traced run is
-    /// observed even without an `observer`, and an observer that never stops
-    /// the run leaves its outcome bit for bit the same (contract C-5). Nor
-    /// does it change the run's calls to the backend, as long as the run's
-    /// oracles stop running circuits once [`errors`](Self::errors) holds a
-    /// failure, as those of `polypus-evaluation` do: an observed run stops at
-    /// the end of the iteration in which a failure was recorded (contract
-    /// C-5), while an untraced run without an `observer` goes on to the
-    /// optimizer's end, so an oracle that keeps running circuits after a
-    /// failure runs those of the later iterations only untraced.
+    /// The trace never changes the run's outcome or its error: every run is
+    /// observed, and an observer that never stops the run leaves its outcome
+    /// bit for bit the same (contract C-5). Nor does it change the run's calls
+    /// to the backend: every run stops at the end of the iteration in which a
+    /// failure was recorded (contract C-5).
     ///
     /// The flow does not close the trace: whoever created the tracer calls
     /// [`CallTracer::finish`] once the run returns.
@@ -211,6 +207,30 @@ pub struct TrainOutcome {
     /// of `best_params` on every sample after its last iteration. The final
     /// batch is not included.
     pub n_evaluations: u64,
+}
+
+/// How a [`TrainFlow`] run failed, and what it had reached by then.
+#[non_exhaustive]
+pub struct TrainFailure {
+    /// The run's error.
+    pub error: OracleError,
+    /// What the run had reached: at the end of its last iteration before the
+    /// failure, with [`StopReason::Failed`], `converged` false and no final
+    /// evaluation; after a failed final batch, the optimizer's outcome with
+    /// `StopReason::Failed`. `None` when the run failed before an iteration
+    /// ended (a rejected configuration, a failure in the first iteration).
+    /// Boxed, so that a `Result` holding a `TrainFailure` stays small.
+    pub partial: Option<Box<TrainOutcome>>,
+}
+
+impl From<OracleError> for TrainFailure {
+    /// A failure with nothing reached.
+    fn from(error: OracleError) -> Self {
+        Self {
+            error,
+            partial: None,
+        }
+    }
 }
 
 /// The final batch of a [`TrainFlow`] with
@@ -237,15 +257,20 @@ pub struct FinalEvaluation {
 
 impl<F: OracleFactory> Flow for TrainFlow<F> {
     type Output = TrainOutcome;
-    type Error = OracleError;
+    type Error = TrainFailure;
 
-    fn run(self, resources: &Resources, cancel: &CancelToken) -> Result<TrainOutcome, OracleError> {
+    fn run(
+        self,
+        resources: &Resources,
+        cancel: &CancelToken,
+    ) -> Result<TrainOutcome, TrainFailure> {
         // A Rust caller can pass anything; the Python edge rejects it earlier.
         if self.final_shots == Some(0) {
             return Err(OracleError::Config(OptimizerError::InvalidConfig {
                 parameter: "final_shots",
                 reason: "must be >= 1, got 0".to_string(),
-            }));
+            })
+            .into());
         }
         // Build the oracle now (not at the edge): only here do the run's `Resources`
         // and the per-run `CancelToken` both exist, so the oracle captures the exact
@@ -257,7 +282,7 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
         // each call, and records each iteration before its own observer, if it
         // has one, sees it. The walltime watch below reads the run's own
         // backend either way. An untraced run installs none of them.
-        let (oracles, method, mut observer) = match &self.trace {
+        let (oracles, method, observer) = match &self.trace {
             None => (
                 self.factory.build(resources, cancel, &self.errors),
                 self.method,
@@ -304,6 +329,8 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
         // Counting changes no call, value or RNG draw of the run (C-7).
         let evaluations = Arc::new(AtomicU64::new(0));
         let oracles = counted(oracles, &evaluations);
+        // Every run is observed, to keep what it has reached should it fail.
+        let mut observer = KeepIncumbent::new(observer);
         let Some(final_shots) = self.final_shots else {
             let optimization = dispatch_optimizer_observed(
                 method,
@@ -312,8 +339,12 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
                 &self.errors,
                 self.seed,
                 self.initial_point,
-                observer.as_deref_mut().map(|o| o as &mut dyn TrainObserver),
-            )?;
+                Some(&mut observer),
+            )
+            .map_err(|error| TrainFailure {
+                error,
+                partial: observer.partial().map(Box::new),
+            })?;
             return Ok(TrainOutcome {
                 optimization,
                 final_evaluation: None,
@@ -346,13 +377,17 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
             &self.errors,
             self.seed,
             self.initial_point,
-            observer.as_deref_mut().map(|o| o as &mut dyn TrainObserver),
-        )?;
+            Some(&mut observer),
+        )
+        .map_err(|error| TrainFailure {
+            error,
+            partial: observer.partial().map(Box::new),
+        })?;
         let n_evaluations = evaluations.load(Ordering::Relaxed);
-        // A failure or an interrupt in the final batch is the run's error, and
-        // the optimizer's result is not returned: log it first, at full
-        // precision (`{:?}` prints the shortest exact `f64`), and again on
-        // failure, where a default logging setup shows it.
+        // A failure or an interrupt in the final batch is the run's error, with
+        // the optimizer's result as its partial outcome: log that first, at
+        // full precision (`{:?}` prints the shortest exact `f64`), and again
+        // on failure, where a default logging setup shows it.
         let run_id = &resources.config.id;
         log::info!(
             "run {run_id}: the optimizer stopped after {} iteration(s) at \
@@ -362,21 +397,34 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
             optimization.best_params
         );
         let candidates = elite.final_candidates(&optimization.best_params, count);
-        let final_evaluation = final_batch(
+        let final_evaluation = match final_batch(
             evaluation.as_ref(),
             candidates,
             final_shots,
             &self.errors,
             run_id,
-        )
-        .inspect_err(|_| {
-            log::warn!(
-                "run {run_id}: the final batch failed, so the run returns no result; \
-                 the optimizer had reached best_fitness {:?} at best_params {:?}",
-                optimization.best_fitness,
-                optimization.best_params
-            );
-        })?;
+        ) {
+            Ok(final_evaluation) => final_evaluation,
+            Err(error) => {
+                log::warn!(
+                    "run {run_id}: the final batch failed; the optimizer had reached \
+                     best_fitness {:?} at best_params {:?}",
+                    optimization.best_fitness,
+                    optimization.best_params
+                );
+                return Err(TrainFailure {
+                    error,
+                    partial: Some(Box::new(TrainOutcome {
+                        optimization: OptimizationOutcome {
+                            stop_reason: StopReason::Failed,
+                            ..optimization
+                        },
+                        final_evaluation: None,
+                        n_evaluations,
+                    })),
+                });
+            }
+        };
         Ok(TrainOutcome {
             optimization,
             final_evaluation: Some(final_evaluation),
@@ -385,6 +433,8 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
     }
 }
 
+#[cfg(test)]
+mod partial_tests;
 #[cfg(test)]
 mod trace_tests;
 
@@ -1029,7 +1079,8 @@ mod tests {
             trace: None,
         });
         scheduler.close();
-        result
+        // What the run had reached is checked in `partial_tests`.
+        result.map_err(|failure| failure.error)
     }
 
     /// The `count` best distinct finite candidates of `calls`, computed
@@ -1209,8 +1260,8 @@ mod tests {
         assert_eq!(
             logged_for(run_id),
             [format!(
-                "run {run_id}: the final batch failed, so the run returns no result; \
-                 the optimizer had reached best_fitness {:?} at best_params {:?}",
+                "run {run_id}: the final batch failed; the optimizer had reached \
+                 best_fitness {:?} at best_params {:?}",
                 best.best_fitness, best.best_params
             )]
         );
@@ -1414,7 +1465,7 @@ mod tests {
     }
 
     /// An error the observer records is the run's: no more batches, no final
-    /// batch, no result.
+    /// batch.
     #[test]
     fn an_observer_error_is_the_runs_and_skips_the_final_batch() {
         for (name, method) in every_method() {

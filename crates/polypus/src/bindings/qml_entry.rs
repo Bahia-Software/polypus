@@ -19,6 +19,7 @@ use super::optimizer::{
     validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
+use super::partial::validate_on_failure;
 use super::prepare::{self, Entry, TargetArgs};
 use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
@@ -228,7 +229,8 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 /// Interruption: same behaviour as [`train`] — Ctrl+C stops the optimization
 /// promptly and raises `KeyboardInterrupt` rather than waiting for the run to
 /// finish, and an exception raised by `expectation_function` propagates as
-/// itself.
+/// itself. As in [`train`], the error carries `partial_result`, and
+/// `on_failure="return"` (keyword-only) returns it instead of raising.
 ///
 /// `nodes` and `cores_per_qpu` size the SLURM allocation and are consumed only
 /// by `infrastructure="cunqa"`; `local`/`qmio` accept but ignore them. For
@@ -281,7 +283,7 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 /// `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` (with `nodes` and
 /// `cores_per_qpu`) is required.
-#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, *, y_train=None, initial_point=None, final_shots=None, callback=None, target=None))]
+#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, *, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, on_failure="raise"))]
 pub fn qml_train<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
@@ -306,6 +308,7 @@ pub fn qml_train<'py>(
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     target: Option<Bound<'py, PyAny>>,
+    on_failure: &str,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(feature_map.py());
@@ -357,6 +360,7 @@ pub fn qml_train<'py>(
     validate_method(&method, dimensions, initial_point.as_deref())?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
+    let on_failure = validate_on_failure(on_failure)?;
     // Type-checked before any circuit is composed; the count is checked once
     // `x_train` has been read (contract C-8).
     let labels = y_train
@@ -495,7 +499,10 @@ pub fn qml_train<'py>(
             Ok(out)
         })
         .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
-    finish_optimization(py, result, effective_seed, effective_id, start)
+    on_failure.apply(
+        py,
+        finish_optimization(py, result, effective_seed, effective_id, start),
+    )
 }
 
 /// Batched QML inference: run a trained `qml.train` model on every row of `x` in

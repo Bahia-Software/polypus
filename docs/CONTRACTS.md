@@ -1027,7 +1027,8 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     result, whatever stopped it (its budget, convergence, a `callback` that
     returned `True`); an optimizer error, an interrupt or an exception from
     the `callback` skips it, and a failure or an interrupt in the batch is
-    raised as in any batch, with no result. `TrainResult.final_params` is the
+    raised as in any batch, with the optimizer's result as its
+    `partial_result` (see "A run that fails" below). `TrainResult.final_params` is the
     candidate with the highest re-evaluated value (the earlier on a tie, so
     `best_params`; a `NaN` never wins over a number) and `final_fitness` that
     value; if every value is `NaN`, which only a custom Rust oracle can
@@ -1040,8 +1041,7 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     optimizer measured for `best_params`), `fitness_history`,
     `iterations_run` and `converged` are the optimizer's, unchanged; before
     the batch, the run logs them (`best_params` and `best_fitness` at full
-    precision) at `INFO`, and again as a `WARNING` if the batch fails, since
-    the run then returns no result; in Rust,
+    precision) at `INFO`, and again as a `WARNING` if the batch fails; in Rust,
     `TrainOutcome::optimization` is the `OptimizationOutcome` and
     `FinalEvaluation` holds the batch (`candidates`, `values`, `shots`) and
     its choice. The batch comes after every circuit the optimizer sent, so
@@ -1130,8 +1130,8 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
   - Return value: `True`, or a NumPy `bool_` that is true, stops the run after
     that iteration; `None` and `False` (and a false `bool_`) let it go on. Any
     other value (an `int`, a `float`, a `list`, a NumPy number) is a
-    `TypeError` naming it, raised as the run's error with no result, on that
-    same iteration.
+    `TypeError` naming it, raised as the run's error on that same iteration,
+    with that iteration as its `partial_result`.
   - Postconditions of a stop: the run returns a `TrainResult` with
     `iterations_run` the iteration that stopped it, `len(fitness_history) ==
     iterations_run`, `converged = False` and `stop_reason = "callback"` (also
@@ -1150,8 +1150,9 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
   - An exception the callback raises propagates unchanged, class and message,
     `KeyboardInterrupt` included: it is recorded in the run's
     `OracleErrorSlot` as `EvaluationError::Python`, the run stops at once (no
-    further call, no oracle call, no `final_shots` batch) and returns no
-    result (C-1 "Failure modes"). Once the slot holds any failure (an oracle,
+    further call, no oracle call, no `final_shots` batch) and raises it, with
+    that iteration as its `partial_result` (C-1 "Failure modes", and "A run
+    that fails" below). Once the slot holds any failure (an oracle,
     a backend, a Ctrl+C the planner caught between waves or during a wave it
     watches (QMIO, or a long enough native one)), the run stops at the end of
     that iteration without calling the callback. With the interpreter
@@ -1197,6 +1198,72 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     Ctrl+C inside a long native wave of `train`, ADR 0010).
     `tests/python/test_determinism_baseline.py` and the
     pinned `"rand1bin"` outcome are unchanged.
+- **A run that fails (`partial_result`, `on_failure`, #436).** A training run
+  that fails keeps what it had reached. In Rust, `TrainFlow::Error` is
+  `TrainFailure { error, partial }`: `error` is the run's `OracleError`, and
+  `partial` the `TrainOutcome` of the last iteration the run completed before
+  the failure, or `None`. Every run is observed for this (`KeepIncumbent`,
+  around the `callback`'s observer, if any). In Python, `train`, `qml.train`
+  and `Model.fit` raise the error as before, with `partial_result` set on it:
+  that outcome as a `TrainResult`, or `None`.
+  - Preconditions: `on_failure` (keyword-only in `train` and `qml.train`,
+    default `"raise"`) is `"raise"` or `"return"`. Any other type is a
+    `TypeError` when the arguments are read, and any other `str` a
+    `polypus.ConfigurationError` right after the `callback` check; both come
+    before anything runs (no backend, no CUNQA allocation).
+  - What the partial result is: the iteration the last observer call saw,
+    `best_params`, `best_fitness`, `fitness_history` (one entry per iteration
+    up to it), `iterations_run` and `n_evaluations` (`evaluations` then), with
+    `converged = False` (except after a failed `final_shots` batch, below),
+    `interrupted = True`, `final_params` and `final_fitness` `None`,
+    `stop_reason = "interrupted"` when the error is a `KeyboardInterrupt` and
+    `"failed"` otherwise, `error` the raised exception itself, and the run's
+    `seed` and `id`. With a minibatch, `best_fitness` is the value the
+    observer saw, the minibatch estimate except for Adam (see "Minibatches"
+    below), never re-scored. The run stops at the end of the iteration in
+    which a failure was recorded without showing it to the observer, so the
+    finite values an oracle returns for a failed batch (`OracleErrorSlot`)
+    never reach it: a run whose fitness is negative everywhere does not get a
+    `0.0`. An exception from the `callback` comes after its iteration was
+    kept, so that iteration is the partial result. When only the
+    `final_shots` batch fails, `partial` is the optimizer's outcome,
+    `converged` included, its `stop_reason` `Failed`, with no final
+    evaluation.
+  - `None` when no iteration was completed: a failure before the end of the
+    first, a configuration the optimizer rejects before it included. An
+    optimizer error later in the run (`OracleError::Config`, such as
+    `InvalidCandidate` or `NonFiniteGradient`) carries the partial result like
+    any failure. Errors raised before the run (argument checks, the backend's
+    creation) carry no `partial_result`. An error whose own `__setattr__`
+    refuses the attribute gets it through `object.__setattr__`.
+  - `on_failure="return"` returns the error's `partial_result` instead of
+    raising, `KeyboardInterrupt` included, and raises when it is `None`. Any
+    other error that is not an `Exception` (`SystemExit`, which asks the
+    program to end) is raised, with its `partial_result`. A trace still ends
+    with how the run ended (C-12(b)).
+  - `TrainResult.interrupted` is whether the run did not complete: its
+    `stop_reason` is `"failed"` or `"interrupted"`. A failed `final_shots`
+    batch makes it `True` too, after an optimizer that finished.
+  - `TrainResult.error` and the error's `partial_result` refer to each other;
+    `TrainResult` takes part in Python's garbage collection (`__traverse__` of
+    `error`), so both are freed. A result whose run did not fail has
+    `error = None` and `interrupted = False`, and is otherwise unchanged:
+    a run that does not fail returns bit for bit what it returned before.
+  - Enforced by `crates/polypus-orchestration/src/flow/partial_tests.rs` (a
+    failure in the third iteration gives back the second, against the
+    iterations of the same run without the failure; the sentinel of a failed
+    batch never becomes the best; nothing for a failure in the first
+    iteration or a rejected configuration; the optimizer's outcome for a
+    failed final batch; a run that does not fail is unchanged), the traced
+    and untraced failed runs of `flow/trace_tests.rs`, and
+    `every_optimizer_gives_back_its_last_iteration_and_stops_after_the_failing_one`
+    there (every optimizer, untraced, against the iterations an observer of
+    the unfailing run saw, and no call after the failing iteration), and
+    `tests/python/test_partial_result.py` (`train` and `qml.train` against
+    the iterations a `callback` sees; `KeyboardInterrupt`; `SystemExit`
+    raised under `"return"`; an error that refuses attributes; `on_failure`
+    checked before the CUNQA seam; `Model.fit`; the garbage collection of
+    the pair; `repr`).
 - **DE early stopping — fitness stagnation.** DE stops early on *best-fitness
   stagnation*, not on population-spread collapse. With `fitness_history[g]` the
   best fitness at the end of generation `g` (0-indexed; DE maximises, so this
@@ -3646,13 +3713,15 @@ check with `check_trace` (`tests/python/call_trace.py`).
 - **(b) The trace changes nothing.** With or without a trace, a run returns the
   same result, bit for bit (`TrainResult`, `RunResult`), raises the same error
   and makes the same calls to its backend, with the same arguments, seeds
-  included, in the same order. A traced run is always observed: it gets a
-  `TracingObserver` even without a `callback`, so it takes C-5's observed path,
-  whose outcome an observer that never stops the run leaves bit for bit the
-  same. Its calls to the backend stay the same as long as the run's oracles
-  stop running circuits once a failure is recorded, as those of
-  `polypus-evaluation` do: an observed run stops at the end of the iteration
-  in which a failure was recorded (C-5).
+  included, in the same order. Every training run is observed (since #436, to
+  keep its `partial_result`, C-5), traced or not: a traced run's
+  `TracingObserver` wraps the `callback`, if any, and an observer that never
+  stops the run leaves its outcome bit for bit the same. Every run stops at the
+  end of the iteration in which a failure was recorded (C-5), so its calls to
+  the backend are the same traced or not, whatever its oracles do after the
+  failure. The `end` line's `status` is how the run ended, also when
+  `on_failure="return"` returns its `partial_result`: `"error"`, or
+  `"cancelled"` for a `KeyboardInterrupt`.
 - **(c) Every method is forwarded.** Each decorator forwards every method of
   its trait to what it wraps, with the same arguments, and returns what that
   returns, error included, the methods the trait gives a default included:

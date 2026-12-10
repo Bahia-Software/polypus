@@ -14,6 +14,7 @@ use super::optimizer::{
     validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
+use super::partial::validate_on_failure;
 use super::prepare::{self, Entry, TargetArgs};
 use super::results::{finish_optimization, log_training_start};
 use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
@@ -98,8 +99,8 @@ use crate::orchestration::TrainFlow;
 /// with `iterations_run` that iteration, `converged=False` and every other
 /// field as after any stop, and the `final_shots` batch is still sent.
 /// Returning `None` or `False` lets the run go on; any other value raises
-/// `TypeError` and the run returns no result. An exception the callback
-/// raises propagates as itself, with no result and no `final_shots` batch
+/// `TypeError`. An exception the callback raises propagates as itself, with
+/// no `final_shots` batch
 /// (contract C-5). Without a callback, or with one that never stops the run,
 /// a seeded run returns exactly the same result. A `callback` that is neither
 /// callable nor `None` raises `TypeError` before anything runs.
@@ -127,6 +128,18 @@ use crate::orchestration::TrainFlow;
 /// optimization promptly and raises `KeyboardInterrupt` in Python, instead of
 /// waiting for the run to finish, with or without a `callback`. An exception
 /// raised by `expectation_function` propagates the same way, as itself.
+///
+/// A run that fails (an exception, a backend error, Ctrl+C) keeps what it had
+/// reached: the error carries `partial_result`, the `TrainResult` of the last
+/// iteration the run completed before the failure, with `interrupted=True`,
+/// `stop_reason` `"interrupted"` for a `KeyboardInterrupt` and `"failed"`
+/// otherwise, and `error` the error itself; or `None` when no iteration
+/// completed. When only the `final_shots` batch fails, it is the optimizer's
+/// result. `on_failure` (keyword-only, default `"raise"`) set to `"return"`
+/// returns that result instead of raising, Ctrl+C included, and still raises
+/// when it is `None` or for an error that asks the program to end, such as
+/// `SystemExit`; any other value raises `polypus.ConfigurationError` before
+/// anything runs (#436, contract C-5).
 ///
 /// `nodes` and `cores_per_qpu` size the SLURM allocation and are consumed only
 /// by `infrastructure="cunqa"`; `local`/`qmio` accept but ignore them. For
@@ -174,7 +187,7 @@ use crate::orchestration::TrainFlow;
 /// all, or `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` (with `nodes` and
 /// `cores_per_qpu`) is required.
-#[pyfunction(signature = (qc, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, *, callback=None, trace=None, target=None))]
+#[pyfunction(signature = (qc, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, *, callback=None, trace=None, target=None, on_failure="raise"))]
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
@@ -198,6 +211,7 @@ pub fn train<'py>(
     callback: Option<Bound<'py, PyAny>>,
     trace: Option<PathBuf>,
     target: Option<Bound<'py, PyAny>>,
+    on_failure: &str,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
@@ -243,6 +257,7 @@ pub fn train<'py>(
     validate_method(&method, dimensions, initial_point.as_deref())?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
+    let on_failure = validate_on_failure(on_failure)?;
     // The native statevector backend runs pure-Rust circuits only, and QMIO
     // serialises GIL-free: neither can read a Qiskit template, which only the
     // interpreter can.
@@ -364,6 +379,7 @@ pub fn train<'py>(
         .map_err(crate::exceptions::infrastructure_error_to_pyerr)
         .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     let out = finish_optimization(py, result, effective_seed, effective_id, start);
+    // The trace ends with how the run ended, whatever `on_failure` returns.
     call_trace::close(py, tracer.as_ref(), &out);
-    out
+    on_failure.apply(py, out)
 }
