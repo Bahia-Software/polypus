@@ -40,7 +40,9 @@ use super::backend_config::{
 };
 use super::callback::validate_callback;
 use super::circuit::Circuit;
-use super::extract::{extract_labels, extract_unsigned, OutOfRangeCount, RealReader, UnsignedArg};
+use super::extract::{
+    extract_labels, extract_unsigned, real_arg, OutOfRangeCount, RealReader, UnsignedArg,
+};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
@@ -411,7 +413,9 @@ pub struct PyObservable {
 #[pymethods]
 impl PyObservable {
     #[new]
-    fn new(terms: Vec<(f64, Bound<'_, PyAny>)>) -> PyResult<Self> {
+    fn new(
+        #[pyo3(from_py_with = real_arg::terms)] terms: Vec<(f64, Bound<'_, PyAny>)>,
+    ) -> PyResult<Self> {
         let mut parsed = Vec::with_capacity(terms.len());
         for (at, (coefficient, term)) in terms.iter().enumerate() {
             let factors = term_factors(term, ("term", at))?;
@@ -915,7 +919,7 @@ impl PyReadout {
     fn new(
         observables: Vec<Bound<'_, PyAny>>,
         decision: &str,
-        threshold: Option<f64>,
+        #[pyo3(from_py_with = real_arg::threshold)] threshold: Option<f64>,
     ) -> PyResult<Self> {
         let decision = parse_decision(decision, threshold)?;
         let observables = observables
@@ -1028,7 +1032,7 @@ impl PyDataset {
     #[pyo3(signature = (test_fraction, seed=None))]
     fn train_test_split(
         &self,
-        test_fraction: f64,
+        #[pyo3(from_py_with = real_arg::test_fraction)] test_fraction: f64,
         seed: Option<UnsignedArg<u64>>,
     ) -> PyResult<(Self, Self)> {
         // A builder: a plain `ValueError`, as `test_fraction`'s (C-11).
@@ -1054,7 +1058,11 @@ impl PyDataset {
     /// Min–max scale every feature in place into `[lo, hi]`, with ranges taken
     /// from this dataset. A constant feature maps to `lo`. `[0, π]` suits angle
     /// encoding.
-    fn scale_features_to(&mut self, lo: f64, hi: f64) {
+    fn scale_features_to(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::lo)] lo: f64,
+        #[pyo3(from_py_with = real_arg::hi)] hi: f64,
+    ) {
         self.inner.scale_features_to(lo, hi);
     }
 
@@ -1067,7 +1075,12 @@ impl PyDataset {
     /// Min–max scale every feature in place into `[lo, hi]` with the given
     /// `ranges` (one per feature, else `ValueError`). Values outside a range map
     /// linearly outside `[lo, hi]`, as a frozen scaler should.
-    fn scale_features_with(&mut self, ranges: Vec<(f64, f64)>, lo: f64, hi: f64) -> PyResult<()> {
+    fn scale_features_with(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::ranges)] ranges: Vec<(f64, f64)>,
+        #[pyo3(from_py_with = real_arg::lo)] lo: f64,
+        #[pyo3(from_py_with = real_arg::hi)] hi: f64,
+    ) -> PyResult<()> {
         self.inner
             .scale_features_with(&ranges, lo, hi)
             .map_err(validation_to_py_err)
@@ -1218,8 +1231,13 @@ impl Model {
 
     /// Bind trained parameters (typically a `TrainResult.best_params`) into a
     /// [`TrainedModel`] for inference. There must be exactly `num_params` of
-    /// them, all finite. The model itself is unchanged.
-    fn bind(&self, params: Vec<f64>) -> PyResult<TrainedModel> {
+    /// them, all finite (a `ValueError` otherwise), and real: a complex one,
+    /// Python's or NumPy's, whatever its imaginary part, is a `TypeError`
+    /// naming its position (`params[i]`). The model itself is unchanged.
+    fn bind(
+        &self,
+        #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
+    ) -> PyResult<TrainedModel> {
         let inner = polypus_qml::TrainedModel::new(self.spec.clone(), params)
             .map_err(validation_to_py_err)?;
         Ok(TrainedModel { inner })
@@ -1237,7 +1255,11 @@ impl Model {
     /// not finite, is a `ValueError`; a complex value (Python's or NumPy's,
     /// whatever its imaginary part) is a `TypeError` naming its position.
     #[pyo3(signature = (x, params=None))]
-    fn circuit(&self, x: &Bound<'_, PyAny>, params: Option<Vec<f64>>) -> PyResult<Circuit> {
+    fn circuit(
+        &self,
+        x: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
+    ) -> PyResult<Circuit> {
         match params {
             None => sample_circuit(&self.spec, x, None),
             Some(params) => self.bind(params)?.circuit(x),
@@ -1264,7 +1286,8 @@ impl Model {
     ///   reported `best_fitness` is always on the whole training set (C-5).
     /// - **`initial_point`** starts the optimizer from a given point, such as
     ///   the `params` of a `TrainedModel` read back with `qml.load` to keep
-    ///   training it: `num_params` finite numbers, with `train`'s rules (C-5).
+    ///   training it: `num_params` finite numbers, with `train`'s rules (C-5);
+    ///   a complex one is a `TypeError` naming its position.
     /// - **`final_shots`** re-evaluates the best candidates with that many
     ///   shots once the optimizer has stopped, as in `train`, on every training
     ///   sample even with `batch_size`, into `TrainResult.final_params` and
@@ -1326,7 +1349,7 @@ impl Model {
         id: &str,
         exact: bool,
         batch_size: Option<BatchSizeArg>,
-        initial_point: Option<Vec<f64>>,
+        #[pyo3(from_py_with = real_arg::initial_point)] initial_point: Option<Vec<f64>>,
         final_shots: Option<UnsignedArg<u32>>,
         callback: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
@@ -3308,7 +3331,7 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 /// - **`model`** is a `polypus.qml.Model` (anything else is a `TypeError`);
 ///   **`x`** is rows of features or a `Dataset` (its labels are not used);
 ///   **`params`** is a list, tuple or NumPy array of exactly `num_params` finite
-///   values, as `Model.bind` takes them.
+///   values, as `Model.bind` takes them, each a real number.
 /// - **Every observable**, whatever the readout's decision: one column per class
 ///   for `"argmax"`, the weighted sum for an `Observable`.
 /// - **Execution** takes `TrainedModel.run`'s arguments with its rules: with
@@ -3323,10 +3346,12 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 ///   whole call, with the GIL released; Ctrl+C stops it between blocks.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
-/// rows of real numbers (a complex value, Python's or NumPy's, whatever its
-/// imaginary part, names its position) and a `bool` or another non-integer as
-/// `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a `TypeError`.
+/// `polypus.ConfigurationError` (a `ValueError`), except a complex value in
+/// `params` (the first error, raised as the arguments are read), an `x` that
+/// is not rows of real numbers (a complex value, Python's or NumPy's, whatever
+/// its imaginary part, names its position) and a `bool` or another
+/// non-integer as `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a
+/// `TypeError`.
 #[pyfunction(
     name = "expval",
     signature = (
@@ -3343,7 +3368,7 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 pub fn expval<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
-    params: Vec<f64>,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
     shots: UnsignedArg<u32>,
     infrastructure: &str,
     n_qpus: UnsignedArg<u32>,
@@ -3413,10 +3438,12 @@ pub fn expval<'py>(
 ///   circuit.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
-/// rows of real numbers (a complex value, Python's or NumPy's, whatever its
-/// imaginary part, names its position) and a `bool` or another non-integer as
-/// `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a `TypeError`.
+/// `polypus.ConfigurationError` (a `ValueError`), except a complex value in
+/// `params` (the first error, raised as the arguments are read), an `x` that
+/// is not rows of real numbers (a complex value, Python's or NumPy's, whatever
+/// its imaginary part, names its position) and a `bool` or another
+/// non-integer as `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a
+/// `TypeError`.
 #[pyfunction(
     name = "jacobian",
     signature = (
@@ -3433,7 +3460,7 @@ pub fn expval<'py>(
 pub fn jacobian<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
-    params: Vec<f64>,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
     wrt: &str,
     shots: UnsignedArg<u32>,
     infrastructure: &str,
@@ -3623,10 +3650,11 @@ fn cotangent_values(
 ///   [`jacobian`]'s, with its rules.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
-/// rows of real numbers ([`expval`]'s `TypeError`), a cotangent value that is
-/// not a real number (the `TypeError` `x` raises for one), and a `bool` or
-/// another non-integer as an execution integer: a `TypeError`.
+/// `polypus.ConfigurationError` (a `ValueError`), except a complex value in
+/// `params` (the first error, raised as the arguments are read), an `x` that
+/// is not rows of real numbers ([`expval`]'s `TypeError`), a cotangent value
+/// that is not a real number (the `TypeError` `x` raises for one), and a
+/// `bool` or another non-integer as an execution integer: a `TypeError`.
 #[pyfunction(
     name = "vjp",
     signature = (
@@ -3643,7 +3671,7 @@ fn cotangent_values(
 pub fn vjp<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
-    params: Vec<f64>,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
     cotangent: &Bound<'py, PyAny>,
     wrt: &str,
     shots: UnsignedArg<u32>,

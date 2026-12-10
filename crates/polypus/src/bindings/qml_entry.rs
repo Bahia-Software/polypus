@@ -10,7 +10,8 @@ use pyo3::types::{IntoPyDict, PyDict};
 use super::backend_config::{checked_dimensions, checked_seed};
 use super::callback::validate_callback;
 use super::extract::{
-    extract_cost_observable, extract_labels, extract_supervised_objective, RealReader, UnsignedArg,
+    extract_cost_observable, extract_labels, extract_supervised_objective, real_arg, RealReader,
+    UnsignedArg,
 };
 use super::interrupt::interruptible_token;
 use super::observable::SampleCost;
@@ -206,8 +207,9 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 ///
 /// `initial_point` (keyword-only, default `None`) starts the search from a
 /// given point of the ansatz weights, as in [`train`]: `dimensions` finite
-/// numbers, otherwise `ValueError` before anything runs. `polypus.External`
-/// refuses it, as in [`train`].
+/// numbers, otherwise `ValueError` before anything runs (a complex one is a
+/// `TypeError`, as in [`train`]). `polypus.External` refuses it, as in
+/// [`train`].
 ///
 /// With `method=polypus.Rotosolve(...)`, every ansatz parameter must be the
 /// angle of exactly one single-Pauli rotation, as `±θ + c`; the feature map's
@@ -302,7 +304,7 @@ pub fn qml_train<'py>(
     options: Option<OptionsArg>,
     walltime: Option<String>,
     y_train: Option<Bound<'py, PyAny>>,
-    initial_point: Option<Vec<f64>>,
+    #[pyo3(from_py_with = real_arg::initial_point)] initial_point: Option<Vec<f64>>,
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     target: Option<Bound<'py, PyAny>>,
@@ -511,7 +513,8 @@ pub fn qml_train<'py>(
 /// rejected, since the model is a Qiskit circuit. Row width, real, finite values
 /// of `x` (a complex one is a `TypeError`, a `NaN`/`inf` a `ValueError`, both
 /// naming `x[r][c]`), the number and finiteness of `params`, and a non-empty `x`
-/// are checked before anything runs (contract C-8).
+/// are checked before anything runs (contract C-8); a complex value in `params`
+/// is a `TypeError` naming its position, raised as the arguments are read.
 ///
 /// `nodes`, `cores_per_qpu` and `walltime` size the SLURM allocation and are
 /// consumed only by `infrastructure="cunqa"`, with the same rules as in
@@ -543,7 +546,7 @@ pub fn qml_predict<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
     x: Bound<'py, PyAny>,
-    params: Vec<f64>,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
     shots: UnsignedArg<u32>,
     infrastructure: Option<String>,
     n_qpus: UnsignedArg<u32>,

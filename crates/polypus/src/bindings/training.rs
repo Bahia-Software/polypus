@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 
 use super::backend_config::{checked_dimensions, checked_seed};
 use super::callback::validate_callback;
-use super::extract::{extract_circuit_source, extract_cost_observable, UnsignedArg};
+use super::extract::{extract_circuit_source, extract_cost_observable, real_arg, UnsignedArg};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     check_rotosolve_circuit, is_rotosolve, method_from_pyclass, training_observer,
@@ -59,7 +59,10 @@ use crate::orchestration::TrainFlow;
 ///
 /// `initial_point` (default `None`) starts the search from a given point, such
 /// as the `best_params` of an earlier run: a list, tuple or NumPy array of
-/// `dimensions` finite numbers, otherwise `ValueError` before anything runs.
+/// `dimensions` finite numbers, otherwise `ValueError` before anything runs; a
+/// complex one, Python's or NumPy's, whatever its imaginary part, is a
+/// `TypeError` naming its position (`initial_point[i]`), raised as the
+/// arguments are read.
 /// DE (every `strategy`) evaluates it, wrapped into `[0, 2π)`, as the first
 /// member of its initial population; PSO as its first particle, which must lie
 /// within the PSO `bounds`; QNG and Adam start from it as θ₀; CMA-ES centres
@@ -193,7 +196,7 @@ pub fn train<'py>(
     fusion: Option<bool>,
     options: Option<OptionsArg>,
     walltime: Option<String>,
-    initial_point: Option<Vec<f64>>,
+    #[pyo3(from_py_with = real_arg::initial_point)] initial_point: Option<Vec<f64>>,
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     trace: Option<PathBuf>,

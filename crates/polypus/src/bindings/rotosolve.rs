@@ -1,5 +1,7 @@
 use pyo3::prelude::*;
 
+use super::extract::real_arg;
+
 /// Rotosolve optimizer configuration: Ostaszewski, Grant and Benedetti's
 /// closed-form coordinate update, with the value reuse of Nakanishi, Fujii and
 /// Todo.
@@ -40,7 +42,7 @@ pub struct Rotosolve {
     /// The least improvement of the best measured fitness over a sweep that
     /// counts as progress, in the objective's units, finite and `>= 0`.
     /// Defaults to `0.01`; `0` never stops early.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub tolerance: f64,
     /// Consecutive sweeps without progress that stop the run, at least 1.
     /// Defaults to 2.
@@ -62,7 +64,7 @@ impl Rotosolve {
     pub fn new(
         sweeps: u32,
         reevaluate_every: u32,
-        tolerance: f64,
+        #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64,
         patience: u32,
         seed: Option<u64>,
     ) -> Self {
@@ -73,5 +75,10 @@ impl Rotosolve {
             patience,
             seed,
         }
+    }
+
+    #[setter]
+    fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
+        self.tolerance = tolerance;
     }
 }
