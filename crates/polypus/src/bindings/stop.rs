@@ -6,6 +6,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
 use super::callback::shown;
+use super::extract::UnsignedArg;
+use crate::exceptions::configuration_error;
 
 /// When a training run stops, besides its optimizer's own rule. Pass it as
 /// `train(..., stop=...)` or `qml.train(..., stop=...)`; each criterion is
@@ -19,15 +21,21 @@ use super::callback::shown;
 ///   narrower than it over the last `patience` iterations
 ///   (`"parameter_tolerance"`).
 /// - `patience`: the iterations both tolerances look back over, at least 1;
-///   20 when unset. A tolerance stops a run no earlier than iteration
-///   `patience + 1`.
+///   20 when unset with a tolerance, `None` without one. A tolerance stops a
+///   run no earlier than iteration `patience + 1`. With `SPSA`, which
+///   measures its best every `eval_interval` iterations, it must be at least
+///   `eval_interval`.
 /// - `max_evaluations`: the candidates scored so far, as
 ///   `TrainProgress.evaluations` counts them, reached it
-///   (`"evaluation_budget"`). It is checked after each iteration, so a run
-///   can pass it by up to one iteration's batch.
+///   (`"evaluation_budget"`). It is checked after each iteration, so a run can
+///   pass it by up to that iteration's evaluations (the first iteration of
+///   `DE` and `PSO` also scores the initial population, `SPSA`'s its
+///   calibration batch).
 ///
-/// A negative or non-finite tolerance, a `patience` of 0 or without a
-/// tolerance, and a `max_evaluations` of 0 raise `ConfigurationError`.
+/// A negative or non-finite tolerance, a `patience` or `max_evaluations`
+/// below 1 or too large, and a `patience` without a tolerance raise
+/// `ConfigurationError`; a `patience` or `max_evaluations` that is not an
+/// integer (a `bool` too) raises `TypeError`.
 #[pyclass(
     module = "polypus",
     name = "StopCriteria",
@@ -46,10 +54,19 @@ impl StopCriteria {
     #[pyo3(signature = (*, fitness_tolerance = None, patience = None, parameter_tolerance = None, max_evaluations = None))]
     fn new(
         fitness_tolerance: Option<f64>,
-        patience: Option<u32>,
+        patience: Option<UnsignedArg<u32>>,
         parameter_tolerance: Option<f64>,
-        max_evaluations: Option<u64>,
+        max_evaluations: Option<UnsignedArg<u64>>,
     ) -> PyResult<Self> {
+        // Read as every integer of the binding is (contract C-11).
+        let patience = patience
+            .map(|p| p.at_least_one("patience", u32::MAX))
+            .transpose()
+            .map_err(configuration_error)?;
+        let max_evaluations = max_evaluations
+            .map(|m| m.at_least_one("max_evaluations", u64::MAX))
+            .transpose()
+            .map_err(configuration_error)?;
         Criteria::new(
             fitness_tolerance,
             patience,
@@ -57,7 +74,7 @@ impl StopCriteria {
             max_evaluations,
         )
         .map(|inner| StopCriteria { inner })
-        .map_err(|e| crate::exceptions::configuration_error(e.to_string()))
+        .map_err(|e| configuration_error(e.to_string()))
     }
 
     /// The fitness tolerance, or `None`.
@@ -66,10 +83,13 @@ impl StopCriteria {
         self.inner.fitness_tolerance()
     }
 
-    /// The iterations the tolerances look back over (20 when not given).
+    /// The iterations the tolerances look back over (20 when not given), or
+    /// `None` without a tolerance.
     #[getter]
-    fn patience(&self) -> u32 {
-        self.inner.patience()
+    fn patience(&self) -> Option<u32> {
+        let tolerance =
+            self.inner.fitness_tolerance().is_some() || self.inner.parameter_tolerance().is_some();
+        tolerance.then(|| self.inner.patience())
     }
 
     /// The parameter tolerance, or `None`.
@@ -90,7 +110,7 @@ impl StopCriteria {
             "StopCriteria(fitness_tolerance={}, patience={}, parameter_tolerance={}, \
              max_evaluations={})",
             show(self.inner.fitness_tolerance().map(|v| format!("{v:?}"))),
-            self.inner.patience(),
+            show(self.patience().map(|v| v.to_string())),
             show(self.inner.parameter_tolerance().map(|v| format!("{v:?}"))),
             show(self.inner.max_evaluations().map(|v| v.to_string())),
         )

@@ -118,7 +118,8 @@ pub struct TrainResult {
     /// Best parameter vector found.
     #[pyo3(get)]
     pub best_params: Vec<f64>,
-    /// Fitness of [`best_params`](Self::best_params) (higher is better).
+    /// Fitness of [`best_params`](Self::best_params) (higher is better, lower
+    /// with `minimize=True`).
     #[pyo3(get)]
     pub best_fitness: f64,
     /// Generations/iterations actually executed (below the budget when an
@@ -126,9 +127,10 @@ pub struct TrainResult {
     /// and told.
     #[pyo3(get)]
     pub iterations_run: usize,
-    /// Whether the optimizer's convergence criterion was satisfied; for
-    /// `External`, whether the external optimizer ended the run with an empty
-    /// `ask()` (`False` when `max_evaluations` stopped it).
+    /// Whether the optimizer's convergence criterion, or a tolerance of
+    /// `stop`, was satisfied; for `External`, also whether the external
+    /// optimizer ended the run with an empty `ask()` (`False` when its
+    /// `max_evaluations` stopped it).
     #[pyo3(get)]
     pub converged: bool,
     /// Best fitness recorded at the end of each generation/iteration, in order

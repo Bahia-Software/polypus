@@ -1251,7 +1251,9 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     units, radians for angles), finite and `>= 0`; `patience` `>= 1`, 20 when
     unset, given only with a tolerance; `max_evaluations` `>= 1`. Anything
     else is `InvalidConfig`, `polypus.ConfigurationError` when the object is
-    created. A `stop` that is not a `StopCriteria` or `None` is a
+    created; in Python `patience` and `max_evaluations` are read as every
+    execution integer (C-11: a `bool` or non-integer is a `TypeError`, an
+    integer out of range a `ConfigurationError` naming it). A `stop` that is not a `StopCriteria` or `None` is a
     `TypeError`, checked after `callback` and before any backend or CUNQA
     allocation exists.
   - The flow shows each iteration to the run's observer (`callback`, trace)
@@ -1264,7 +1266,12 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     spanned less than it over the last `patience + 1` values (a `NaN` never
     meets either; neither before iteration `patience + 1`), and
     `max_evaluations` when `evaluations >= max_evaluations`, checked after the
-    iteration, so the run passes it by less than one iteration's batch.
+    iteration, so the run passes it by less than that iteration's evaluations
+    (the first iteration of DE and PSO also scores the initial population,
+    SPSA's its calibration batch). SPSA measures its parameters every
+    `eval_interval` iterations, so with SPSA a tolerance needs `patience >=
+    eval_interval` (`StopCriteria::check_method`): `InvalidConfig`, checked by
+    `TrainFlow` and, before any backend exists, by `train` and `qml.train`.
   - Postconditions of a stop: those of a `callback` stop, with `stop_reason`
     `"fitness_tolerance"`, `"parameter_tolerance"` or `"evaluation_budget"`,
     the first in that order when several are met on one iteration, and
@@ -2255,7 +2262,8 @@ The effective `seed` on both result types is what lets a caller log a run and
 replay it exactly. A run started from an `initial_point` (contract C-5) replays
 only with the same point too: the result does not echo it, so a caller that
 passes one logs it alongside the seed. The same holds for `bounds` and
-`bounds_mode` (C-5): a run with a box replays only with the same box and mode.
+`bounds_mode` (C-5): a run with a box replays only with the same box and mode,
+and for `stop` and `minimize` (C-5).
 
 **Enforcing test:** `tests/python/test_seed_reproducibility.py` (public-API
 end-to-end: native and Aer reproducibility, entropy variation, the `qmio`

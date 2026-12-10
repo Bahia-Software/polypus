@@ -723,7 +723,7 @@ An exception raised in the callback propagates as itself, `KeyboardInterrupt` in
 
 The criteria are checked at the end of every iteration (as [defined for `callback`](#watching-and-stopping-a-run)), after the `callback`. The first one met stops the run, which returns what it has reached, as after a callback's stop, and still sends the [final re-evaluation](#final-re-evaluation). A tolerance sets `converged`; the budget does not. When several are met at the same iteration, `stop_reason` names the first in the table; a `callback` that stops the run at that iteration wins, with `"callback"`.
 
-A tolerance can stop the run at iteration `patience + 1` at the earliest. `max_evaluations` is a soft budget: it is checked after each iteration, so the run can pass it by up to one iteration's batch, such as a whole generation of `DE`. `External`'s `max_evaluations` and L-SHADE's schedule are hard budgets.
+A tolerance can stop the run at iteration `patience + 1` at the earliest. `SPSA` measures its parameters, and so can improve its best, only every `eval_interval` iterations: with `SPSA`, a tolerance needs a `patience` of at least `eval_interval`, or `train` raises `ConfigurationError` before anything runs. `max_evaluations` is a soft budget: it is checked after each iteration, so the run can pass it by up to that iteration's evaluations, such as a whole generation of `DE`; the first iteration of `DE` and `PSO` also scores the initial population, and `SPSA`'s its calibration batch. `External`'s `max_evaluations` and L-SHADE's schedule are hard budgets.
 
 ```python
 stop = polypus.StopCriteria(fitness_tolerance=1e-4, patience=10, max_evaluations=20_000)
@@ -731,14 +731,16 @@ result = polypus.train(qc, polypus.DE(generations=500), ..., stop=stop)
 result.stop_reason  # "fitness_tolerance", "evaluation_budget" or "iteration_budget"
 ```
 
-A negative or non-finite tolerance, a `patience` of 0 or without a tolerance, and a `max_evaluations` of 0 raise `ConfigurationError` when the `StopCriteria` is created. A `stop` that is not a `StopCriteria` or `None` raises `TypeError` before anything runs. Criteria that never stop a run leave its result unchanged: a seeded run returns the same `TrainResult` with and without them. `qml.Model.fit` does not take `stop`; its `callback` can stop it.
+A negative or non-finite tolerance, a `patience` or `max_evaluations` below 1, and a `patience` without a tolerance raise `ConfigurationError` when the `StopCriteria` is created; a `patience` or `max_evaluations` that is not an integer, such as `True` or `10.0`, raises `TypeError`. Without a tolerance, `patience` reads `None`. A `stop` that is not a `StopCriteria` or `None` raises `TypeError` before anything runs. Criteria that never stop a run leave its result unchanged: a seeded run returns the same `TrainResult` with and without them. `qml.Model.fit` does not take `stop`; its `callback` can stop it.
 
 ## Minimizing
 
 Every optimizer maximises. `minimize=True`, a keyword argument of `train` and `qml.train`, minimises `expectation_function` instead: the optimizer is handed the negated fitness, and the negated gradient where it has an exact one, and everything the run reports is in the sign of `expectation_function`: `best_fitness`, `fitness_history`, `final_params` and `final_fitness`, what the `callback` sees and what the trace writes. A `fitness_tolerance` then measures a decrease. An [external optimizer](#external-optimizers) maximises like the others, so its `tell()` receives the negated values.
 
 ```python
-result = polypus.train(qc, polypus.Adam(), ..., expectation_function=energy, minimize=True)
+result = polypus.train(
+    qc, polypus.Adam(), ..., expectation_function=energy, minimize=True
+)
 result.best_fitness  # the lowest energy found
 ```
 

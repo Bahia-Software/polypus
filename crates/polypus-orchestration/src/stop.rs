@@ -8,6 +8,7 @@ use std::ops::ControlFlow;
 
 use polypus_optimizers::{OptimizationOutcome, OptimizerError, StopReason};
 
+use crate::dispatch::Method;
 use crate::progress::{TrainObserver, TrainProgress};
 
 /// The iterations a tolerance looks back over when `patience` is unset: 20,
@@ -29,9 +30,14 @@ pub const DEFAULT_PATIENCE: u32 = 20;
 /// - `max_evaluations`: the candidates scored so far, as
 ///   [`TrainProgress::evaluations`] counts them, reached it
 ///   ([`StopReason::EvaluationBudget`]). It is checked after each iteration,
-///   so a run can pass it by up to one iteration's batch.
+///   so a run can pass it by up to that iteration's evaluations (the first
+///   iteration of DE and PSO also scores the initial population, SPSA's its
+///   calibration batch).
 ///
-/// A tolerance needs `patience + 1` iterations before it can stop the run.
+/// A tolerance needs `patience + 1` iterations before it can stop the run;
+/// with SPSA, `patience` must be at least its `eval_interval`
+/// ([`check_method`](Self::check_method)), which a [`TrainFlow`](crate::TrainFlow)
+/// checks before anything runs.
 /// When several criteria are met at the same iteration, the first in the
 /// order above names the stop.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,6 +111,29 @@ impl StopCriteria {
     pub fn max_evaluations(&self) -> Option<u64> {
         self.max_evaluations
     }
+
+    /// Whether the criteria suit `method`, or [`OptimizerError::InvalidConfig`]
+    /// naming the field that does not: SPSA measures its parameters, and so
+    /// can change its best, only every `eval_interval` iterations, so a
+    /// tolerance needs a `patience` of at least `eval_interval`, or it would
+    /// stop the run between two measurements.
+    pub fn check_method(&self, method: &Method) -> Result<(), OptimizerError> {
+        let tolerance = self.fitness_tolerance.is_some() || self.parameter_tolerance.is_some();
+        match method {
+            Method::Spsa(config) if tolerance && self.patience < config.eval_interval => {
+                Err(OptimizerError::InvalidConfig {
+                    parameter: "patience",
+                    reason: format!(
+                        "SPSA measures its best every eval_interval ({every}) iterations, so \
+                         a tolerance needs patience >= {every}, got {}",
+                        self.patience,
+                        every = config.eval_interval,
+                    ),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The observer of a run with [`StopCriteria`]: it shows each iteration to the
@@ -145,7 +174,9 @@ impl StopWatch {
     }
 
     fn check(&mut self, progress: &TrainProgress<'_>) -> Option<StopReason> {
-        let window = self.criteria.patience as usize + 1;
+        // `patience + 1` values: the window's two ends are `patience` apart.
+        let window = usize::try_from(self.criteria.patience)
+            .map_or(usize::MAX, |patience| patience.saturating_add(1));
         let mut met = None;
         if let Some(tolerance) = self.criteria.fitness_tolerance {
             push_within(&mut self.fitness, progress.best_fitness, window);
@@ -216,6 +247,7 @@ impl TrainObserver for StopWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SpsaConfig;
 
     fn invalid(parameter: &'static str, reason: &str) -> OptimizerError {
         OptimizerError::InvalidConfig {
@@ -347,6 +379,47 @@ mod tests {
             stops_at(c, &iterations),
             Some((5, StopReason::ParameterTolerance))
         );
+    }
+
+    #[test]
+    fn a_nan_parameter_never_meets_a_tolerance() {
+        let iterations: Vec<_> = (0..5).map(|_| (0.0, vec![0.0, f64::NAN], 1)).collect();
+        let c = StopCriteria::new(None, Some(1), Some(0.1), None).unwrap();
+        assert_eq!(stops_at(c, &iterations), None);
+    }
+
+    fn spsa(eval_interval: u32) -> Method {
+        Method::Spsa(SpsaConfig {
+            max_iters: 10,
+            resamplings: 1,
+            perturbation: 0.1,
+            target_step: 0.63,
+            alpha: 0.602,
+            gamma: 0.101,
+            stability_constant: 0.0,
+            eval_interval,
+        })
+    }
+
+    /// SPSA's best changes only every `eval_interval` iterations, so a
+    /// shorter window would see a stall that is not one.
+    #[test]
+    fn a_tolerance_needs_spsas_eval_interval_as_patience() {
+        let tolerance = |patience| StopCriteria::new(Some(0.1), Some(patience), None, None);
+        let parameters = |patience| StopCriteria::new(None, Some(patience), Some(0.1), None);
+        for c in [tolerance(4).unwrap(), parameters(4).unwrap()] {
+            assert_eq!(
+                c.check_method(&spsa(5)),
+                Err(invalid(
+                    "patience",
+                    "SPSA measures its best every eval_interval (5) iterations, so a \
+                     tolerance needs patience >= 5, got 4"
+                ))
+            );
+            assert_eq!(c.check_method(&spsa(4)), Ok(()));
+        }
+        let budget = StopCriteria::new(None, None, None, Some(10)).unwrap();
+        assert_eq!(budget.check_method(&spsa(50)), Ok(()));
     }
 
     #[test]

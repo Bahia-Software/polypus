@@ -77,7 +77,7 @@ use crate::orchestration::TrainFlow;
 /// optimizer has stopped, in one more batch with that many shots per circuit:
 /// `best_params` and, for DE, PSO, CMA-ES and `External`, the four best other
 /// distinct candidates they scored. `TrainResult.final_params` is the one with the
-/// highest re-evaluated value (`best_params` on a tie) and `final_fitness`
+/// highest re-evaluated value (the lowest with `minimize=True`; `best_params` on a tie) and `final_fitness`
 /// that value; both are `None` without it, and `best_params`, `best_fitness`
 /// and `fitness_history` are the same with and without it, seeded runs
 /// included (contract C-5). It must be an integer from 1 to 4294967295,
@@ -199,8 +199,9 @@ use crate::orchestration::TrainFlow;
 /// `stop_reason`. `minimize=True` (keyword-only) minimises the fitness: every
 /// optimizer maximises, so it is handed the negated fitness, and the result,
 /// the callback and the trace show every value in the caller's sign. A
-/// `stop` that is not a `StopCriteria` or `None` raises `TypeError` before
-/// anything runs. Without them, runs are unchanged.
+/// `stop` that is not a `StopCriteria` or `None` raises `TypeError`, and a
+/// tolerance with `SPSA` and a `patience` below its `eval_interval`
+/// `ConfigurationError`, before anything runs. Without them, runs are unchanged.
 #[pyfunction(signature = (qc, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, *, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap", stop=None, minimize=false))]
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
@@ -332,6 +333,10 @@ pub fn train<'py>(
     // it requests a SLURM allocation (issue #418).
     let observable = extract_cost_observable(&expectation_function)?;
     let method_enum = method_from_pyclass(&method, dimensions, &errors, &effective_id)?;
+    if let Some(stop) = &stop {
+        stop.check_method(&method_enum)
+            .map_err(|e| configuration_error(e.to_string()))?;
+    }
     // The `&str` device selector is what belongs in the manifest record, not
     // the constructed backend object.
     log_training_start(

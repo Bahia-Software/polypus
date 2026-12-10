@@ -31,25 +31,32 @@ impl EvaluationOracle for SignedBowl {
     }
 }
 
-/// The exact gradient of [`SignedBowl`], which also scores `θ`.
-struct SignedBowlGradient(f64);
+/// The exact gradient of [`SignedBowl`], which also scores `θ` when
+/// `scores_theta`; otherwise Adam scores `θ` itself and asks for the
+/// gradient alone.
+struct SignedBowlGradient {
+    sign: f64,
+    scores_theta: bool,
+}
 
 impl GradientOracle for SignedBowlGradient {
     fn gradient(&self, theta: &[f64], param_index: usize) -> f64 {
-        self.0 * 2.0 * (theta[param_index] - 1.0)
+        self.sign * 2.0 * (theta[param_index] - 1.0)
     }
 
     fn value_and_gradient(&self, theta: &[f64], dims: usize) -> Option<(f64, Vec<f64>)> {
-        Some((bowl(self.0, theta), self.gradient_batch(theta, dims)))
+        self.scores_theta
+            .then(|| (bowl(self.sign, theta), self.gradient_batch(theta, dims)))
     }
 
     fn scores_theta(&self) -> bool {
-        true
+        self.scores_theta
     }
 }
 
 struct BowlFactory {
     sign: f64,
+    scores_theta: bool,
     calls: Calls,
 }
 
@@ -60,7 +67,10 @@ impl OracleFactory for BowlFactory {
                 sign: self.sign,
                 calls: self.calls,
             }),
-            gradient: Some(Box::new(SignedBowlGradient(self.sign))),
+            gradient: Some(Box::new(SignedBowlGradient {
+                sign: self.sign,
+                scores_theta: self.scores_theta,
+            })),
             full_evaluation: None,
         }
     }
@@ -80,6 +90,8 @@ struct Setup {
     /// The iteration at which that observer stops the run.
     observer_stops_at: Option<usize>,
     trace: Option<Arc<CallTracer>>,
+    /// Whether the exact gradient scores `θ` itself (the default).
+    gradient_only: bool,
 }
 
 struct Run {
@@ -91,6 +103,15 @@ struct Run {
 /// Trains `method` over two parameters with seed 7: a maximising run on
 /// `-Σ (xᵢ − 1)²`, or a minimising one on `Σ (xᵢ − 1)²`.
 fn run(method: Method, setup: Setup) -> Run {
+    match try_run(method, setup) {
+        Ok(run) => run,
+        // `OracleError` does not implement `Debug`, so match rather than `.expect`.
+        Err(_) => panic!("the train flow must run"),
+    }
+}
+
+/// [`run`], or the run's error.
+fn try_run(method: Method, setup: Setup) -> Result<Run, OracleError> {
     let sign = if setup.minimize { 1.0 } else { -1.0 };
     let calls = Calls::default();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -120,6 +141,7 @@ fn run(method: Method, setup: Setup) -> Run {
     let flow = TrainFlow {
         factory: BowlFactory {
             sign,
+            scores_theta: !setup.gradient_only,
             calls: Arc::clone(&calls),
         },
         method,
@@ -134,31 +156,64 @@ fn run(method: Method, setup: Setup) -> Run {
         stop: setup.stop,
         minimize: setup.minimize,
     };
-    // `OracleError` does not implement `Debug`, so match rather than `.expect`.
-    let outcome = match Scheduler::ephemeral(resources).run(flow) {
-        Ok(outcome) => outcome,
-        Err(_) => panic!("the train flow must run"),
-    };
+    let outcome = Scheduler::ephemeral(resources).run(flow)?;
     let seen = seen.lock().unwrap().clone();
     let calls = calls.lock().unwrap().clone();
-    Run {
+    Ok(Run {
         outcome,
         seen,
         calls,
-    }
+    })
 }
 
 fn labels() -> Vec<&'static str> {
     every_method().into_iter().map(|(label, _)| label).collect()
 }
 
-/// The run of [`every_method`] named `label`.
+/// The run of [`every_method`] named `label`, with SPSA measuring its
+/// parameters every iteration, so that a tolerance with any `patience`
+/// suits it.
 fn method(label: &str) -> Method {
-    every_method()
+    let method = every_method()
         .into_iter()
         .find(|(l, _)| *l == label)
         .map(|(_, method)| method)
-        .unwrap()
+        .unwrap();
+    match method {
+        Method::Spsa(config) => Method::Spsa(crate::SpsaConfig {
+            eval_interval: 1,
+            ..config
+        }),
+        method => method,
+    }
+}
+
+/// A tolerance with a `patience` below SPSA's `eval_interval` is refused.
+#[test]
+fn a_tolerance_spsa_cannot_see_is_refused_before_anything_runs() {
+    let spsa = every_method()
+        .into_iter()
+        .find(|(label, _)| *label == "spsa")
+        .map(|(_, method)| method)
+        .unwrap();
+    let Method::Spsa(config) = &spsa else {
+        unreachable!()
+    };
+    assert_eq!(config.eval_interval, 2);
+    let stop = StopCriteria::new(Some(0.1), Some(1), None, None).unwrap();
+    let error = try_run(
+        spsa,
+        Setup {
+            stop: Some(stop),
+            ..Setup::default()
+        },
+    );
+    match error {
+        Err(OracleError::Config(OptimizerError::InvalidConfig { parameter, .. })) => {
+            assert_eq!(parameter, "patience")
+        }
+        _ => panic!("refused"),
+    }
 }
 
 /// Criteria that never stop a run change nothing in it, observed or not.
@@ -274,17 +329,22 @@ fn negated(values: &[f64]) -> Vec<f64> {
 }
 
 /// Minimising `Σ (xᵢ − 1)²` runs exactly as maximising `-Σ (xᵢ − 1)²`, with
-/// or without stop criteria, and reports every value in the caller's sign:
-/// the outcome, the final batch and what the observer is shown.
+/// or without stop criteria and a final batch, and reports every value in
+/// the caller's sign: the outcome, the final batch and what the observer is
+/// shown.
 #[test]
 fn a_minimising_run_is_the_maximising_run_of_the_negated_fitness() {
     let criteria = StopCriteria::new(Some(1e-3), Some(2), Some(1e-3), None).unwrap();
     for label in labels() {
-        for stop in [None, Some(criteria)] {
+        for (stop, final_shots) in [
+            (None, Some(100)),
+            (Some(criteria), Some(100)),
+            (Some(criteria), None),
+        ] {
             let setup = |minimize| Setup {
                 stop,
                 minimize,
-                final_shots: Some(100),
+                final_shots,
                 observed: true,
                 ..Setup::default()
             };
@@ -301,15 +361,19 @@ fn a_minimising_run_is_the_maximising_run_of_the_negated_fitness() {
                 "{label}"
             );
             assert_eq!(min.outcome.n_evaluations, max.outcome.n_evaluations);
-            let fa = max.outcome.final_evaluation.as_ref().unwrap();
-            let fb = min.outcome.final_evaluation.as_ref().unwrap();
-            assert_eq!(
-                (&fb.params, &fb.candidates, fb.shots),
-                (&fa.params, &fa.candidates, fa.shots),
-                "{label}"
-            );
-            assert_eq!(fb.fitness, -fa.fitness, "{label}");
-            assert_eq!(fb.values, negated(&fa.values), "{label}");
+            match (&max.outcome.final_evaluation, &min.outcome.final_evaluation) {
+                (Some(fa), Some(fb)) => {
+                    assert_eq!(
+                        (&fb.params, &fb.candidates, fb.shots),
+                        (&fa.params, &fa.candidates, fa.shots),
+                        "{label}"
+                    );
+                    assert_eq!(fb.fitness, -fa.fitness, "{label}");
+                    assert_eq!(fb.values, negated(&fa.values), "{label}");
+                }
+                (None, None) => assert_eq!(final_shots, None),
+                _ => panic!("{label}: one final batch"),
+            }
             let flipped: Vec<Seen> = max
                 .seen
                 .iter()
@@ -345,4 +409,26 @@ fn a_minimising_runs_trace_is_in_the_callers_sign() {
         assert!(!max.is_empty(), "{label}");
         assert_eq!(written(label, true), negated(&max), "{label}");
     }
+}
+
+/// Adam's exact gradient, without the `θ` it scores itself, is negated too.
+#[test]
+fn a_minimising_adam_negates_a_gradient_alone() {
+    let setup = |minimize| Setup {
+        minimize,
+        observed: true,
+        gradient_only: true,
+        ..Setup::default()
+    };
+    let max = run(method("adam"), setup(false));
+    let min = run(method("adam"), setup(true));
+    assert_eq!(min.calls, max.calls);
+    assert_eq!(
+        min.outcome.optimization.best_params,
+        max.outcome.optimization.best_params
+    );
+    assert_eq!(
+        min.outcome.optimization.fitness_history,
+        negated(&max.outcome.optimization.fitness_history)
+    );
 }

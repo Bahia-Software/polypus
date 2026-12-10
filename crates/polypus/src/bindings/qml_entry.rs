@@ -472,6 +472,10 @@ pub fn qml_train<'py>(
         None => QmlObjective::Unsupervised(extract_cost_observable(&expectation_function)?),
     };
     let method_enum = method_from_pyclass(&method, dimensions, &errors, &effective_id)?;
+    if let Some(stop) = &stop {
+        stop.check_method(&method_enum)
+            .map_err(|e| configuration_error(e.to_string()))?;
+    }
     // As in `train`: the device selector string is the manifest value, not the
     // constructed backend object.
     log_training_start(

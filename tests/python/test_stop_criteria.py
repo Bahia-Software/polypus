@@ -28,13 +28,24 @@ from test_callback import (
     SHOTS,
     _assert_same_result,
     _circuit,
-    _method,
     _probability,
     _qml_candidate,
     _Stop,
     _vqc_candidate,
     _Watcher,
 )
+from test_callback import _method as _callback_method
+
+
+def _method(name):
+    """The optimizer ``name`` of ``test_callback.py``, with SPSA measuring its
+    parameters every iteration, so that a tolerance with any ``patience`` suits
+    it."""
+    import polypus
+
+    if name == "spsa":
+        return polypus.SPSA(max_iters=4, eval_interval=1)
+    return _callback_method(name)
 
 
 def _all_ones(bitstring):
@@ -159,11 +170,30 @@ def test_unset_fields_never_stop_and_patience_defaults_to_twenty():
     assert stop.fitness_tolerance is None
     assert stop.parameter_tolerance is None
     assert stop.max_evaluations is None
-    assert stop.patience == 20
+    # Without a tolerance, nothing looks back.
+    assert stop.patience is None
     assert repr(stop) == (
-        "StopCriteria(fitness_tolerance=None, patience=20, "
+        "StopCriteria(fitness_tolerance=None, patience=None, "
         "parameter_tolerance=None, max_evaluations=None)"
     )
+    assert polypus.StopCriteria(fitness_tolerance=0.1).patience == 20
+    assert polypus.StopCriteria(parameter_tolerance=0.1).patience == 20
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"fitness_tolerance": 0.1},
+        {"parameter_tolerance": 1e-3, "patience": 4},
+        {"fitness_tolerance": 1e-3, "max_evaluations": 50},
+    ],
+)
+def test_the_repr_builds_the_same_criteria(kwargs):
+    import polypus
+
+    stop = polypus.StopCriteria(**kwargs)
+    assert eval(repr(stop), {"StopCriteria": polypus.StopCriteria}) == stop
 
 
 def test_fields_read_back_and_compare_by_value():
@@ -221,13 +251,27 @@ def test_fields_are_keyword_only_and_read_only():
         ),
         (
             {"fitness_tolerance": 0.1, "patience": 0},
-            "invalid patience: must be at least 1, got 0",
+            "patience must be an integer >= 1, got 0",
+        ),
+        (
+            {"fitness_tolerance": 0.1, "patience": -1},
+            "patience must be an integer >= 1, got -1",
+        ),
+        (
+            {"fitness_tolerance": 0.1, "patience": 2**32},
+            "patience must be at most 4294967295, got 4294967296",
+        ),
+        ({"max_evaluations": -1}, "max_evaluations must be an integer >= 1, got -1"),
+        (
+            {"max_evaluations": 2**64},
+            "max_evaluations must be at most 18446744073709551615, "
+            "got 18446744073709551616",
         ),
         (
             {"patience": 3, "max_evaluations": 10},
             "invalid patience: needs fitness_tolerance or parameter_tolerance",
         ),
-        ({"max_evaluations": 0}, "invalid max_evaluations: must be at least 1, got 0"),
+        ({"max_evaluations": 0}, "max_evaluations must be an integer >= 1, got 0"),
     ],
 )
 def test_an_invalid_field_raises_configuration_error(kwargs, message):
@@ -237,11 +281,18 @@ def test_an_invalid_field_raises_configuration_error(kwargs, message):
         polypus.StopCriteria(**kwargs)
 
 
-@pytest.mark.parametrize("kwargs", [{"patience": -1}, {"max_evaluations": -1}])
-def test_a_negative_count_raises_overflow_error(kwargs):
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"fitness_tolerance": 0.1, "patience": True},
+        {"max_evaluations": True},
+        {"max_evaluations": 10.0},
+    ],
+)
+def test_a_count_that_is_not_an_integer_raises_type_error(kwargs):
     import polypus
 
-    with pytest.raises(OverflowError):
+    with pytest.raises(TypeError):
         polypus.StopCriteria(**kwargs)
 
 
@@ -285,6 +336,49 @@ class TestValidation:
             run(polypus.DE(), infrastructure="cunqa", minimize=value)
         assert "unexpected keyword" not in str(raised.value)
         assert seam_calls == []
+
+    @pytest.mark.parametrize(
+        "stop",
+        [
+            {"fitness_tolerance": 1e-3, "patience": 5},
+            {"parameter_tolerance": 1e-3, "patience": 19},
+        ],
+    )
+    def test_a_tolerance_spsa_cannot_see_raises_before_anything_runs(
+        self, seam_calls, entry, stop
+    ):
+        import polypus
+
+        run, _, _ = ENTRY_POINTS[entry]
+        patience = stop["patience"]
+        message = (
+            "invalid patience: SPSA measures its best every eval_interval (20) "
+            f"iterations, so a tolerance needs patience >= 20, got {patience}"
+        )
+        with pytest.raises(polypus.ConfigurationError, match=re.escape(message)):
+            run(
+                polypus.SPSA(eval_interval=20),
+                infrastructure="cunqa",
+                stop=polypus.StopCriteria(**stop),
+            )
+        assert seam_calls == []
+
+    @pytest.mark.parametrize(
+        "stop",
+        [{"fitness_tolerance": 1e-3}, {"max_evaluations": 5}],
+    )
+    def test_a_stop_spsa_can_see_gets_to_the_seam(self, seam_calls, entry, stop):
+        # The control for the test above: patience 20 by default.
+        import polypus
+
+        run, _, _ = ENTRY_POINTS[entry]
+        with pytest.raises(_Stop):
+            run(
+                polypus.SPSA(eval_interval=20),
+                infrastructure="cunqa",
+                stop=polypus.StopCriteria(**stop),
+            )
+        assert seam_calls == ["cunqa"]
 
     @pytest.mark.parametrize("minimize", [False, True])
     @pytest.mark.parametrize("stop", [None, "criteria"])

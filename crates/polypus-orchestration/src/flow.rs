@@ -173,7 +173,8 @@ pub struct TrainFlow<F: OracleFactory> {
     /// final batch of [`final_shots`](Self::final_shots). An error it records
     /// in [`errors`](Self::errors) is the run's, and skips the final batch.
     /// `None` runs exactly as before, unless the run is
-    /// [traced](Self::trace). See [`TrainObserver`].
+    /// [traced](Self::trace) or has [`stop`](Self::stop) criteria. See
+    /// [`TrainObserver`].
     pub observer: Option<Box<dyn TrainObserver>>,
     /// Shared failure slot: the oracle records into it, `dispatch_optimizer` takes
     /// it, and the edge downcasts + re-raises.
@@ -193,8 +194,8 @@ pub struct TrainFlow<F: OracleFactory> {
     /// oracles stop running circuits once [`errors`](Self::errors) holds a
     /// failure, as those of `polypus-evaluation` do: an observed run stops at
     /// the end of the iteration in which a failure was recorded (contract
-    /// C-5), while an untraced run without an `observer` goes on to the
-    /// optimizer's end, so an oracle that keeps running circuits after a
+    /// C-5), while an untraced run without an `observer` or
+    /// [`stop`](Self::stop) goes on to the optimizer's end, so an oracle that keeps running circuits after a
     /// failure runs those of the later iterations only untraced.
     ///
     /// The flow does not close the trace: whoever created the tracer calls
@@ -202,7 +203,9 @@ pub struct TrainFlow<F: OracleFactory> {
     pub trace: Option<Arc<CallTracer>>,
     /// Criteria that stop the run on top of its optimizer's own rule
     /// (contract C-5), checked at the end of every iteration after
-    /// [`observer`](Self::observer), whose stop wins. A run they stop returns
+    /// [`observer`](Self::observer), whose stop wins. Criteria that do not
+    /// suit [`method`](Self::method) ([`StopCriteria::check_method`]) are an
+    /// `InvalidConfig` error before anything runs. A run they stop returns
     /// what it reached, with the criterion as its `stop_reason` and
     /// `converged` set for a tolerance, and still sends the final batch of
     /// [`final_shots`](Self::final_shots). `None` runs exactly as before.
@@ -222,8 +225,11 @@ pub struct TrainFlow<F: OracleFactory> {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct TrainOutcome {
-    /// The optimizer's outcome, as it returned it: the final batch changes
-    /// none of its fields (contract C-5).
+    /// The optimizer's outcome, as it returned it, except that a stop by
+    /// [`TrainFlow::stop`] names its criterion in `stop_reason` and
+    /// `converged`, and that under [`TrainFlow::minimize`] its values are in
+    /// the caller's sign. The final batch changes none of its fields
+    /// (contract C-5).
     pub optimization: OptimizationOutcome,
     /// The final batch, when the flow had [`final_shots`](TrainFlow::final_shots).
     pub final_evaluation: Option<FinalEvaluation>,
@@ -269,6 +275,10 @@ impl<F: OracleFactory> Flow for TrainFlow<F> {
                 parameter: "final_shots",
                 reason: "must be >= 1, got 0".to_string(),
             }));
+        }
+        if let Some(stop) = &self.stop {
+            stop.check_method(&self.method)
+                .map_err(OracleError::Config)?;
         }
         // Build the oracle now (not at the edge): only here do the run's `Resources`
         // and the per-run `CancelToken` both exist, so the oracle captures the exact
