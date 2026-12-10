@@ -1,8 +1,10 @@
 //! The Qiskit half of the circuit boundary: [`QiskitCircuit`], the concrete
 //! [`ForeignCircuit`] that carries a Qiskit `QuantumCircuit` through the pyo3-free
-//! [`BoundCircuit`] enum, and [`to_py_object`], the GIL-holding conversion the
-//! Python-backed backends (Aer/CUNQA) use to hand a [`BoundCircuit`] to the
-//! `polypus_python` seam.
+//! [`BoundCircuit`] enum, and [`to_py_object`], the GIL-holding conversion of a
+//! [`BoundCircuit`] to what the `polypus_python` seam takes. The Python-backed
+//! backends (Aer/CUNQA) do the same in two steps, so that writing OpenQASM,
+//! which needs no interpreter, happens before they attach: `prepare_for_seal`
+//! and then `seal_list`.
 //!
 //! This is where PyO3 re-enters after `polypus-backend`'s clean, provider-agnostic
 //! contract: `polypus-backend` knows only `Native`/`Qasm2`/`Foreign(Box<dyn
@@ -15,6 +17,9 @@ use std::sync::Arc;
 
 use polypus_backend::{BackendError, BoundCircuit, ForeignCircuit};
 use pyo3::prelude::*;
+use pyo3::types::PyList;
+
+use crate::transpiler::{TranspileOptions, Transpiler};
 
 /// Box a Python exception from the `polypus_python` seam into the pyo3-free
 /// [`BackendError::External`] variant, so it crosses the backend contract
@@ -104,37 +109,178 @@ pub fn as_qiskit(circuit: &BoundCircuit) -> Option<&Py<PyAny>> {
 /// declared in OpenQASM 3 whose body uses `arcsin`, say), which would otherwise
 /// panic in the export.
 pub fn to_py_object(circuit: &BoundCircuit, py: Python<'_>) -> Result<Py<PyAny>, BackendError> {
-    let conv = |e: PyErr| BackendError::Conversion(e.to_string());
-    match circuit {
-        BoundCircuit::Foreign(_) => {
-            let qc = as_qiskit(circuit).ok_or_else(|| {
-                BackendError::UnsupportedCircuit(
-                    "this backend received a foreign circuit it does not recognise; the Aer/CUNQA \
-                     backends can only submit a Qiskit QuantumCircuit, a polypus.Circuit or an \
-                     OpenQASM 2.0 string"
-                        .to_string(),
-                )
-            })?;
-            Ok(qc.clone_ref(py))
+    SealCircuit::of(circuit)?.into_object(py)
+}
+
+/// A circuit as the `polypus_python` seam takes it, obtained without the
+/// interpreter: an OpenQASM 2.0 program, or a shared handle on a Qiskit
+/// circuit. Turned into the Python object under the GIL by
+/// [`into_object`](Self::into_object).
+pub(crate) enum SealCircuit {
+    /// An OpenQASM 2.0 program, sent as a `str`.
+    Qasm(String),
+    /// A Qiskit `QuantumCircuit`, sent as is. Cloning the [`Arc`] needs no
+    /// interpreter, as in [`QiskitCircuit::clone_boxed`].
+    Qiskit(Arc<Py<PyAny>>),
+}
+
+impl SealCircuit {
+    /// `circuit` as the seam takes it; the errors of [`to_py_object`].
+    fn of(circuit: &BoundCircuit) -> Result<Self, BackendError> {
+        match circuit {
+            BoundCircuit::Foreign(foreign) => foreign
+                .as_any()
+                .downcast_ref::<QiskitCircuit>()
+                .map(|qc| SealCircuit::Qiskit(Arc::clone(&qc.0)))
+                .ok_or_else(|| {
+                    BackendError::UnsupportedCircuit(
+                        "this backend received a foreign circuit it does not recognise; the \
+                         Aer/CUNQA backends can only submit a Qiskit QuantumCircuit, a \
+                         polypus.Circuit or an OpenQASM 2.0 string"
+                            .to_string(),
+                    )
+                }),
+            BoundCircuit::Qasm2(qasm) => Ok(SealCircuit::Qasm(qasm.clone())),
+            // Native circuits reach a Python backend (Aer/CUNQA) as OpenQASM 2.0,
+            // exactly like the `Qasm2` variant; the conversion is pure Rust.
+            BoundCircuit::Native(circuit) => {
+                circuit.try_to_qasm2().map(SealCircuit::Qasm).map_err(|e| {
+                    BackendError::UnsupportedCircuit(format!(
+                        "the Aer/CUNQA backends run circuits as OpenQASM 2.0, and this one cannot be written in it: {e}"
+                    ))
+                })
+            }
         }
-        BoundCircuit::Qasm2(qasm) => Ok(qasm
-            .into_pyobject(py)
-            .map_err(|e| conv(e.into()))?
-            .into_any()
-            .unbind()),
-        // Native circuits reach a Python backend (Aer/CUNQA) as OpenQASM 2.0,
-        // exactly like the `Qasm2` variant; the conversion is pure Rust.
-        BoundCircuit::Native(circuit) => Ok(circuit
-            .try_to_qasm2()
-            .map_err(|e| {
-                BackendError::UnsupportedCircuit(format!(
-                    "the Aer/CUNQA backends run circuits as OpenQASM 2.0, and this one cannot be written in it: {e}"
-                ))
-            })?
-            .into_pyobject(py)
-            .map_err(|e| conv(e.into()))?
-            .into_any()
-            .unbind()),
+    }
+
+    /// The Python object for the seam.
+    fn into_object(self, py: Python<'_>) -> Result<Py<PyAny>, BackendError> {
+        match self {
+            SealCircuit::Qasm(qasm) => Ok(qasm
+                .into_pyobject(py)
+                .map_err(|e| BackendError::Conversion(PyErr::from(e).to_string()))?
+                .into_any()
+                .unbind()),
+            SealCircuit::Qiskit(qc) => Ok(qc.clone_ref(py)),
+        }
+    }
+}
+
+/// Every circuit of `qcs` as the seam takes it, in order, prepared without
+/// the interpreter: each one transpiled with `transpiler` (a Qiskit circuit
+/// passes through untouched) and a native one written as OpenQASM 2.0. The
+/// Python-backed backends call it before they attach, so the export does not
+/// hold the GIL (docs/ENGINEERING.md §3, #430), and report its error only after
+/// the checks they make once attached, in the order they always did. The error
+/// is the first circuit's that cannot be prepared, that of [`to_py_object`].
+pub(crate) fn prepare_for_seal(
+    qcs: &[BoundCircuit],
+    transpiler: &dyn Transpiler,
+    opts: &TranspileOptions,
+) -> Result<Vec<SealCircuit>, BackendError> {
+    qcs.iter()
+        .map(|qc| SealCircuit::of(&qc.transpiled(transpiler, opts)))
+        .collect()
+}
+
+/// The Python list of the prepared `circuits`, in order: the `qcs` the seam
+/// receives.
+pub(crate) fn seal_list(
+    py: Python<'_>,
+    circuits: Vec<SealCircuit>,
+) -> Result<Bound<'_, PyList>, BackendError> {
+    let objects = circuits
+        .into_iter()
+        .map(|circuit| circuit.into_object(py))
+        .collect::<Result<Vec<_>, _>>()?;
+    PyList::new(py, objects).map_err(|e| BackendError::Conversion(e.to_string()))
+}
+
+/// Test support for the tests that the Python-backed backends write OpenQASM
+/// without holding the GIL (#430).
+#[cfg(test)]
+pub(crate) mod gil_probe {
+    use super::*;
+    use polypus_circuit::{ConcreteCircuit, ParameterizedCircuit};
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    /// How long the probe waits for its thread to attach: long enough that
+    /// another test of this binary holding the GIL for a while (importing a
+    /// package, say) does not fail it in a run where the backend lets go of
+    /// the GIL; only a backend that holds it while transpiling waits it out.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// What a [`GilProbe`] saw, shared with the test that installed it.
+    #[derive(Default)]
+    pub(crate) struct Seen {
+        /// Whether the probe's thread attached while the backend transpiled,
+        /// once the probe has run.
+        attached: Mutex<Option<bool>>,
+        thread: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl Seen {
+        /// Whether the probe's thread could attach while the backend was
+        /// transpiling, after joining that thread (which a held GIL only
+        /// delays until the backend lets go of it). `None` if the probe never
+        /// ran.
+        pub(crate) fn attached(&self) -> Option<bool> {
+            let thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(thread) = thread {
+                thread.join().expect("the probe's thread does not panic");
+            }
+            *self.attached.lock().unwrap_or_else(|p| p.into_inner())
+        }
+    }
+
+    /// A transpiler that, while it runs, starts a thread that attaches to the
+    /// interpreter and notes whether it got in within [`WAIT`]: it can only if
+    /// the backend does not hold the GIL while it transpiles, which is when it
+    /// also writes the OpenQASM. It returns a circuit OpenQASM 2.0 cannot
+    /// express, so the backend fails with `UnsupportedCircuit` before reaching
+    /// `polypus_python`.
+    pub(crate) struct GilProbe(pub(crate) std::sync::Arc<Seen>);
+
+    impl Transpiler for GilProbe {
+        fn transpile(&self, _: &ConcreteCircuit, _: &TranspileOptions) -> ConcreteCircuit {
+            let (sender, receiver) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                Python::attach(|_py| {
+                    // The probe stops listening once it gives up; that is
+                    // the failure the test reports, not this thread's.
+                    let _ = sender.send(());
+                });
+            });
+            let attached = receiver.recv_timeout(WAIT).is_ok();
+            *self.0.attached.lock().unwrap_or_else(|p| p.into_inner()) = Some(attached);
+            *self.0.thread.lock().unwrap_or_else(|p| p.into_inner()) = Some(thread);
+            inexpressible()
+        }
+    }
+
+    /// A circuit OpenQASM 2.0 cannot express: a declared gate whose body uses
+    /// `arcsin`.
+    pub(crate) fn inexpressible() -> ConcreteCircuit {
+        ParameterizedCircuit::from_qasm3(
+            "OPENQASM 3.0;\ninclude \"stdgates.inc\";\ngate g(t) a { rx(arcsin(t)) a; }\nqubit[1] q;\ng(0.5) q[0];\n",
+        )
+        .expect("the program parses")
+        .assign_parameters(&[])
+        .expect("it has no parameters")
+    }
+
+    /// A one-qubit native circuit for the probe to transpile.
+    pub(crate) fn one_qubit() -> BoundCircuit {
+        BoundCircuit::Native(
+            ParameterizedCircuit::new(1)
+                .x(0)
+                .measure_all()
+                .assign_parameters(&[])
+                .expect("it has no parameters"),
+        )
     }
 }
 
