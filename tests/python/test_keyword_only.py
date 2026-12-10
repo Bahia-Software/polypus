@@ -144,9 +144,10 @@ def test_the_shown_defaults(function):
         name: parameters[name].default
         for name in ("infrastructure", "n_qpus", "nodes", "cores_per_qpu")
     }
+    # `n_qpus=None`: 1, or a `scheduler=`'s (#437).
     assert shown == {
         "infrastructure": "local",
-        "n_qpus": 1,
+        "n_qpus": None,
         "nodes": 1,
         "cores_per_qpu": 2,
     }
