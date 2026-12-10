@@ -103,10 +103,12 @@ on the Rust side (C-7) and forwarded as is; the seal refuses a `seeds` whose
 length is not the number of circuits (`ValueError`), and an unseeded run sends
 none.
 
-`family_id` is the run id (`RunParams::id`, derived from
-`ExecutionConfig::id`), whose charset is constrained by C-9; only CUNQA receives
-it, as the name of the family to run on. The local seal receives no run id: it
-creates nothing named after the run, and the id reaches the caller in
+`family_id` is the id of the run that raised the family (`ExecutionConfig::id`
+when the backend was built), whose charset is constrained by C-9; only CUNQA
+receives it, as the name of the family to run on. A run on a
+`polypus.Scheduler`'s backend has an id of its own but runs on the family the
+scheduler raised, `session_{n_qpus}_cunqa_<uuid>`. The local seal receives no
+run id: it creates nothing named after the run, and the id reaches the caller in
 `RunResult.id`. Neither seal receives a `backend` kwarg: the local seal always
 runs Aer's `AerSimulator` (the caller's `backend="aer"` / `"polypus"` choice is
 resolved on the Rust side before any seam call), and CUNQA picks no simulator
@@ -2098,6 +2100,11 @@ share shot noise, and the same seed replays the whole sequence:
 - A third-party backend receives the base seed in `RunParams::seed` on every
   call and gives each call its own stream, with `CallSeeds` or its own
   derivation (`docs/backends.md`).
+- Calls are numbered per run: `QuantumBackend::begin_run` starts each run, and
+  a backend shared by several runs (a `polypus.Scheduler`, #437) restarts its
+  numbering there (`CallSeeds::restart`; the native backend restarts its
+  circuit index and takes the run's seed). A run is then seeded as on a fresh
+  backend.
 
 Until #411, Aer, CUNQA and the bridge received the base seed on every call,
 so batch slot `i` was sampled with the same random numbers in every

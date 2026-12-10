@@ -78,11 +78,7 @@ class TestTypes:
 
     @pytest.mark.parametrize(
         ("entry", "argument"),
-        [
-            (entry, argument)
-            for entry in QISKIT_ENTRY_POINTS
-            for argument in ["shots", "n_qpus"]
-        ],
+        [(entry, argument) for entry in QISKIT_ENTRY_POINTS for argument in ["shots"]],
     )
     def test_none_is_a_type_error_where_the_argument_does_not_take_it(
         self, monkeypatch, entry, argument
@@ -103,6 +99,14 @@ class TestNone:
         assert fake.names()[0] == "qraise"
         qraise = fake.calls[0][1]
         assert (qraise["n_nodes"], qraise["cores_per_qpu"]) == (1, 2)
+
+    @pytest.mark.parametrize("entry", sorted(QISKIT_ENTRY_POINTS))
+    def test_none_n_qpus_raises_one_qpu(self, monkeypatch, entry):
+        # `n_qpus=None` is the default since #437: one QPU without a scheduler.
+        fake = FakeCunqa().install(monkeypatch)
+        QISKIT_ENTRY_POINTS[entry](n_qpus=None)
+        assert fake.names()[0] == "qraise"
+        assert fake.calls[0][1]["n"] == 1
 
 
 class TestNumpyIntegers:
@@ -376,11 +380,11 @@ class TestSignatures:
         [
             (
                 polypus.run_quantum_circuit,
-                {"n_qpus": 1, "nodes": 1, "cores_per_qpu": 2, "seed": None},
+                {"n_qpus": None, "nodes": 1, "cores_per_qpu": 2, "seed": None},
             ),
             (
                 polypus.qml.predict,
-                {"n_qpus": 1, "nodes": 1, "cores_per_qpu": 2, "seed": None},
+                {"n_qpus": None, "nodes": 1, "cores_per_qpu": 2, "seed": None},
             ),
             (
                 polypus.train,

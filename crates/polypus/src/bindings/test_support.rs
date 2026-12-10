@@ -79,7 +79,7 @@ pub(super) fn train_with<'py>(
         qc,
         method,
         UnsignedArg::of(16),
-        UnsignedArg::of(1),
+        Some(UnsignedArg::of(1)),
         Some(UnsignedArg::of(1)),
         expectation_function,
         Some(infrastructure.to_string()),
@@ -96,6 +96,7 @@ pub(super) fn train_with<'py>(
         None,
         final_shots,
         callback,
+        None,
         None,
         None,
     )
@@ -155,7 +156,7 @@ pub(super) fn qml_train_with<'py>(
         rows,
         method,
         UnsignedArg::of(16),
-        UnsignedArg::of(1),
+        Some(UnsignedArg::of(1)),
         Some(UnsignedArg::of(1)),
         expectation_function,
         Some(infrastructure.to_string()),
@@ -172,6 +173,7 @@ pub(super) fn qml_train_with<'py>(
         None,
         final_shots,
         callback,
+        None,
         None,
     )
 }

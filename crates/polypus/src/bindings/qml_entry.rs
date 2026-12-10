@@ -22,6 +22,7 @@ use super::options::OptionsArg;
 use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
+use super::session::Session;
 use super::{python_log, qml};
 use crate::evaluation::{OracleErrorSlot, QmlObjective, QmlOracleFactory, QmlSource};
 use crate::exceptions::configuration_error;
@@ -284,15 +285,21 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 /// `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` defaults to
 /// `"local"`.
+///
+/// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
+/// backend the call runs on, used instead of `target`, the strings, the
+/// provider arguments and `options`. `n_qpus` defaults to the scheduler's, or 1
+/// without one; next to a scheduler, another value raises
+/// `ConfigurationError`.
 // `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None), text_signature = "(feature_map, ansatz, x_train, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None)")]
+#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, *, shots, n_qpus=None, dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, scheduler=None), text_signature = "(feature_map, ansatz, x_train, method, *, shots, n_qpus=None, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, scheduler=None)")]
 pub fn qml_train<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
     x_train: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
     shots: UnsignedArg<u32>,
-    n_qpus: UnsignedArg<u32>,
+    n_qpus: Option<UnsignedArg<u32>>,
     dimensions: Option<UnsignedArg<u32>>,
     expectation_function: Bound<'py, PyAny>,
     infrastructure: Option<String>,
@@ -310,21 +317,29 @@ pub fn qml_train<'py>(
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     target: Option<Bound<'py, PyAny>>,
+    scheduler: Option<Bound<'py, Session>>,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(feature_map.py());
     let start = Instant::now();
-    let mut selection = prepare::select(TargetArgs {
-        target: target.as_ref(),
-        infrastructure,
-        backend,
-        sim_method,
-        noise_model,
-        fusion: None,
-        nodes,
-        cores_per_qpu,
-        walltime,
-    })?;
+    let session = scheduler.as_ref().map(Bound::get);
+    let n_qpus = prepare::call_qpus(n_qpus, session)?;
+    let mut selection = prepare::select_on(
+        feature_map.py(),
+        session,
+        TargetArgs {
+            target: target.as_ref(),
+            infrastructure,
+            backend,
+            sim_method,
+            noise_model,
+            fusion: None,
+            nodes,
+            cores_per_qpu,
+            walltime,
+        },
+        options.is_some(),
+    )?;
     let infrastructure = selection.infrastructure.clone();
     let checked = prepare::check_arguments(Entry::QmlTrain, &selection, &shots, &n_qpus, Some(id))?;
     let (id, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
@@ -486,13 +501,20 @@ pub fn qml_train<'py>(
     // §3): the Qiskit binding + Aer calls re-acquire it, and the run token's
     // `check_signals`-backed interrupt guard — which the pyo3-free planner calls
     // between waves — keeps Ctrl+C prompt. As in `train`, the backend is
-    // created, run, closed and dropped inside that `detach` (#657).
+    // created, run, closed and dropped inside that `detach` (#657), and a
+    // scheduler's lease drops there too.
+    // The scheduler's backend, built here on its first use, or `None` for a
+    // backend of the call's own.
+    let lease = session.map(|session| session.lease(py)).transpose()?;
     let token = interruptible_token();
     let result = py
         .detach(|| -> Result<_, InfrastructureError> {
-            let scheduler = prepare::scheduler(&config, None)?;
+            let lease = lease;
+            let scheduler = prepare::scheduler(&config, None, lease.as_ref())?;
             let out = scheduler.run_cancellable(flow, &token);
-            scheduler.close();
+            if lease.is_none() {
+                scheduler.close();
+            }
             Ok(out)
         })
         .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
@@ -539,8 +561,14 @@ pub fn qml_train<'py>(
 /// `noise_model`, `nodes`, `cores_per_qpu` or `walltime` given at all, or
 /// `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` defaults to `"local"`.
+///
+/// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
+/// backend the call runs on, used instead of `target`, the strings and the
+/// provider arguments. `n_qpus` defaults to the scheduler's, or 1
+/// without one; next to a scheduler, another value raises
+/// `ConfigurationError`.
 // `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, *, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, target=None), text_signature = "(feature_map, ansatz, x, params, *, shots, infrastructure=\"local\", n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, target=None)")]
+#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, *, shots, infrastructure=None, n_qpus=None, nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, target=None, scheduler=None), text_signature = "(feature_map, ansatz, x, params, *, shots, infrastructure=\"local\", n_qpus=None, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, target=None, scheduler=None)")]
 pub fn qml_predict<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
@@ -548,7 +576,7 @@ pub fn qml_predict<'py>(
     params: Vec<f64>,
     shots: UnsignedArg<u32>,
     infrastructure: Option<String>,
-    n_qpus: UnsignedArg<u32>,
+    n_qpus: Option<UnsignedArg<u32>>,
     nodes: Option<UnsignedArg<u32>>,
     cores_per_qpu: Option<UnsignedArg<u32>>,
     sim_method: &str,
@@ -557,21 +585,29 @@ pub fn qml_predict<'py>(
     seed: Option<UnsignedArg<u64>>,
     walltime: Option<String>,
     target: Option<Bound<'py, PyAny>>,
+    scheduler: Option<Bound<'py, Session>>,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(feature_map.py());
     let start = Instant::now();
-    let mut selection = prepare::select(TargetArgs {
-        target: target.as_ref(),
-        infrastructure,
-        backend,
-        sim_method,
-        noise_model,
-        fusion: None,
-        nodes,
-        cores_per_qpu,
-        walltime,
-    })?;
+    let session = scheduler.as_ref().map(Bound::get);
+    let n_qpus = prepare::call_qpus(n_qpus, session)?;
+    let mut selection = prepare::select_on(
+        feature_map.py(),
+        session,
+        TargetArgs {
+            target: target.as_ref(),
+            infrastructure,
+            backend,
+            sim_method,
+            noise_model,
+            fusion: None,
+            nodes,
+            cores_per_qpu,
+            walltime,
+        },
+        false,
+    )?;
     let infrastructure = selection.infrastructure.clone();
     let checked = prepare::check_arguments(Entry::QmlPredict, &selection, &shots, &n_qpus, None)?;
     let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
@@ -649,8 +685,11 @@ pub fn qml_predict<'py>(
     // One run, GIL released. The default planner (never the shot-distributing one)
     // sends the rows in waves of the backend's concurrency; Ctrl+C is honoured
     // between waves.
+    // The scheduler's backend, built here on its first use, or `None` for a
+    // backend of the call's own.
+    let lease = session.map(|session| session.lease(py)).transpose()?;
     let counts_result = py.detach(move || -> Result<Vec<Counts>, InfrastructureError> {
-        let scheduler = prepare::scheduler(&config, None)?;
+        let scheduler = prepare::scheduler(&config, None, lease.as_ref())?;
         let out = scheduler.run_cancellable(
             RunCircuitFlow {
                 circuits,
@@ -659,7 +698,9 @@ pub fn qml_predict<'py>(
             },
             &interruptible_token(),
         );
-        scheduler.close();
+        if lease.is_none() {
+            scheduler.close();
+        }
         out
     });
     let counts_vec = counts_result.map_err(crate::exceptions::infrastructure_error_to_pyerr)?;

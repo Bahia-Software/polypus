@@ -15,6 +15,7 @@
 # Qiskit's source.
 
 from os import PathLike
+from types import TracebackType
 from typing import (
     Any,
     Callable,
@@ -86,6 +87,7 @@ __all__ = [
     "Cunqa",
     "Qmio",
     "Registered",
+    "Scheduler",
     "train",
     "run_quantum_circuit",
     "statevector",
@@ -640,6 +642,27 @@ class Registered:
 
 _Target = Union[Aer, Native, Cunqa, Qmio, Registered]
 
+@final
+class Scheduler:
+    def __new__(
+        cls, target: Union[Aer, Native, Cunqa], *, n_qpus: int = 1
+    ) -> Scheduler: ...
+    @property
+    def target(self) -> Union[Aer, Native, Cunqa]: ...
+    @property
+    def n_qpus(self) -> int: ...
+    @property
+    def closed(self) -> bool: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Scheduler: ...
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_value: Optional[BaseException],
+        traceback: Optional[TracebackType],
+        /,
+    ) -> None: ...
+
 # ── Entry points ────────────────────────────────────────────────────────────
 
 def train(
@@ -647,7 +670,7 @@ def train(
     method: _Method,
     *,
     shots: int,
-    n_qpus: int = 1,
+    n_qpus: Optional[int] = None,
     dimensions: Optional[int] = None,
     expectation_function: _CostFunction,
     infrastructure: str = "local",
@@ -666,13 +689,14 @@ def train(
     callback: Optional[_TrainCallback] = None,
     trace: Optional[Union[str, PathLike[str]]] = None,
     target: Optional[_Target] = None,
+    scheduler: Optional[Scheduler] = None,
 ) -> TrainResult: ...
 def run_quantum_circuit(
     qc: Union[QuantumCircuit, Circuit, str],
     *,
     shots: int,
     infrastructure: str = "local",
-    n_qpus: int = 1,
+    n_qpus: Optional[int] = None,
     nodes: int = 1,
     cores_per_qpu: int = 2,
     sim_method: str = "automatic",
@@ -684,6 +708,7 @@ def run_quantum_circuit(
     walltime: Optional[str] = None,
     trace: Optional[Union[str, PathLike[str]]] = None,
     target: Optional[_Target] = None,
+    scheduler: Optional[Scheduler] = None,
 ) -> RunResult: ...
 def statevector(
     qc: Circuit, params: Optional[_FloatVector] = None, fusion: bool = True

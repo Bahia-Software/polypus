@@ -20,7 +20,8 @@ use super::calibration;
 use super::extract::UnsignedArg;
 use super::options::OptionsArg;
 use super::seeds::check_seed_for_backend;
-use super::targets::{Allocation, Manifest, Selection};
+use super::session::{Lease, Session};
+use super::targets::{Allocation, Manifest, Selection, DEFAULT_BACKEND, DEFAULT_SIM_METHOD};
 use crate::evaluation::CircuitSource;
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{
@@ -146,6 +147,79 @@ pub(super) fn select(args: TargetArgs<'_, '_>) -> PyResult<Selection> {
         args.cores_per_qpu,
         args.walltime,
     )
+}
+
+/// [`select`], or with `session` the selection of its target. Next to
+/// `scheduler=`, `target=`, a string argument or `options=` (`options`
+/// given) is a `ConfigurationError` naming each one: the scheduler's target
+/// chose the backend.
+pub(super) fn select_on(
+    py: Python<'_>,
+    session: Option<&Session>,
+    args: TargetArgs<'_, '_>,
+    options: bool,
+) -> PyResult<Selection> {
+    let Some(session) = session else {
+        return select(args);
+    };
+    let given = [
+        ("target", args.target.is_some()),
+        ("infrastructure", args.infrastructure.is_some()),
+        ("backend", args.backend != DEFAULT_BACKEND),
+        ("sim_method", args.sim_method != DEFAULT_SIM_METHOD),
+        ("noise_model", args.noise_model.is_some()),
+        ("fusion", args.fusion.is_some()),
+        ("nodes", args.nodes.is_some()),
+        ("cores_per_qpu", args.cores_per_qpu.is_some()),
+        ("walltime", args.walltime.is_some()),
+        ("options", options),
+    ];
+    let conflicts: Vec<&str> = given
+        .iter()
+        .filter_map(|&(name, set)| set.then_some(name))
+        .collect();
+    if !conflicts.is_empty() {
+        return Err(configuration_error(format!(
+            "scheduler= cannot be combined with {}; the scheduler's target already selects \
+             the infrastructure, the backend and their settings",
+            conflicts.join(", ")
+        )));
+    }
+    let target = session.target_object(py);
+    select(TargetArgs {
+        target: Some(&target),
+        infrastructure: None,
+        backend: DEFAULT_BACKEND,
+        sim_method: DEFAULT_SIM_METHOD,
+        noise_model: None,
+        fusion: None,
+        nodes: None,
+        cores_per_qpu: None,
+        walltime: None,
+    })
+}
+
+/// The `n_qpus` of a call: as given, or when omitted the scheduler's, or 1
+/// without one. Given next to `scheduler=`, it must be the scheduler's.
+pub(super) fn call_qpus(
+    n_qpus: Option<UnsignedArg<u32>>,
+    session: Option<&Session>,
+) -> PyResult<UnsignedArg<u32>> {
+    match (n_qpus, session) {
+        (None, None) => Ok(UnsignedArg::of(1)),
+        (None, Some(session)) => Ok(UnsignedArg::of(session.qpus())),
+        (Some(n_qpus), None) => Ok(n_qpus),
+        // An `n_qpus` out of range is left to `check_arguments`, which says
+        // what the setting takes.
+        (Some(n_qpus), Some(session)) => match n_qpus.at_least_one("n_qpus", u32::MAX) {
+            Ok(value) if value != session.qpus() => Err(configuration_error(format!(
+                "n_qpus={value} differs from the scheduler's n_qpus={}; omit it to run \
+                 on the scheduler's QPUs",
+                session.qpus()
+            ))),
+            _ => Ok(n_qpus),
+        },
+    }
 }
 
 /// What [`check_arguments`] checked: the prefix of the run id, `shots` and
@@ -312,19 +386,30 @@ pub(super) fn execution_config(
     }
 }
 
-/// Create the backend `config` selects and a single-run scheduler over it,
-/// with `planner`, or the backend's default planner when `None`, paired and
+/// Create the backend `config` selects, or with `lease` take the scheduler's,
+/// start a run of `config` on it, and build a single-run scheduler over it, with
+/// `planner`, or the backend's default planner when `None`, paired and
 /// checked up front. Creating the backend is what requests a CUNQA
-/// allocation, so every argument check comes before this. In tests, each
-/// call counts as one attempt to build a backend on its thread, failed ones
-/// included, which `take_backend_builds` reads.
+/// allocation, so every argument check comes before this. A leased backend is
+/// the scheduler's to close. In tests, each call without a lease counts as
+/// one attempt to build a backend on its thread, failed ones included, which
+/// `take_backend_builds` reads.
 pub(super) fn scheduler(
     config: &ExecutionConfig,
     planner: Option<Arc<dyn Planner>>,
+    lease: Option<&Lease>,
 ) -> Result<Scheduler, InfrastructureError> {
-    #[cfg(test)]
-    BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
-    let backend = Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?;
+    let backend = match lease {
+        Some(lease) => lease.begin_run(&config.run_params()),
+        None => {
+            #[cfg(test)]
+            BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
+            let backend =
+                Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?;
+            backend.begin_run(&config.run_params());
+            backend
+        }
+    };
     let resources = Resources::new(backend, planner, Arc::new(config.run_params()))?;
     Ok(Scheduler::ephemeral(resources))
 }

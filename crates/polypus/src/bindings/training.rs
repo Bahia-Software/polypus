@@ -19,6 +19,7 @@ use super::options::OptionsArg;
 use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{finish_optimization, log_training_start};
 use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
+use super::session::Session;
 use super::{call_trace, python_log, python_version};
 use crate::evaluation::{OracleErrorSlot, VqcOracleFactory};
 use crate::exceptions::configuration_error;
@@ -181,13 +182,19 @@ use crate::orchestration::TrainFlow;
 /// all, or `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` defaults to
 /// `"local"`.
+///
+/// `scheduler` (keyword-only, default `None`) is a `polypus.Scheduler` whose
+/// backend the training runs on, used instead of `target`, the strings, the
+/// provider arguments and `options`. `n_qpus` defaults to the scheduler's,
+/// or 1 without one; next to a scheduler, another value raises
+/// `ConfigurationError`.
 // `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(signature = (qc, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None), text_signature = "(qc, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None)")]
+#[pyfunction(signature = (qc, method, *, shots, n_qpus=None, dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, scheduler=None), text_signature = "(qc, method, *, shots, n_qpus=None, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, scheduler=None)")]
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
     shots: UnsignedArg<u32>,
-    n_qpus: UnsignedArg<u32>,
+    n_qpus: Option<UnsignedArg<u32>>,
     dimensions: Option<UnsignedArg<u32>>,
     expectation_function: Bound<'py, PyAny>,
     infrastructure: Option<String>,
@@ -206,21 +213,29 @@ pub fn train<'py>(
     callback: Option<Bound<'py, PyAny>>,
     trace: Option<PathBuf>,
     target: Option<Bound<'py, PyAny>>,
+    scheduler: Option<Bound<'py, Session>>,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
     let start = Instant::now();
-    let mut selection = prepare::select(TargetArgs {
-        target: target.as_ref(),
-        infrastructure,
-        backend,
-        sim_method,
-        noise_model,
-        fusion,
-        nodes,
-        cores_per_qpu,
-        walltime,
-    })?;
+    let session = scheduler.as_ref().map(Bound::get);
+    let n_qpus = prepare::call_qpus(n_qpus, session)?;
+    let mut selection = prepare::select_on(
+        qc.py(),
+        session,
+        TargetArgs {
+            target: target.as_ref(),
+            infrastructure,
+            backend,
+            sim_method,
+            noise_model,
+            fusion,
+            nodes,
+            cores_per_qpu,
+            walltime,
+        },
+        options.is_some(),
+    )?;
     let infrastructure = selection.infrastructure.clone();
     let checked = prepare::check_arguments(Entry::Train, &selection, &shots, &n_qpus, Some(id))?;
     let (id, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
@@ -327,6 +342,14 @@ pub fn train<'py>(
         seed: Some(effective_seed),
     };
     let tracer = py.detach(|| call_trace::open(trace, header));
+    // The scheduler's backend, or `None` for a backend of the call's own.
+    // Built here on the scheduler's first use, so the trace counts the
+    // build and closes with its error, as it does for a backend of the
+    // call's own.
+    let lease = session
+        .map(|session| session.lease(py))
+        .transpose()
+        .map_err(|err| call_trace::close_on_error(py, tracer.as_ref(), err))?;
     let flow = TrainFlow {
         factory: VqcOracleFactory {
             circuit: circuit_source,
@@ -352,14 +375,20 @@ pub fn train<'py>(
     // The backend lives entirely inside that `detach`, created, run, closed and
     // dropped there, as in `run_quantum_circuit`: its `close` or `Drop` may wait
     // for a thread that attaches or logs, and with `polypus.log_to_python()`
-    // logging attaches, so holding the GIL there would deadlock (#657).
+    // logging attaches, so holding the GIL there would deadlock (#657). A
+    // scheduler's backend is the scheduler's to close; its lease drops in there
+    // too, since it closes and drops the backend when the scheduler was closed
+    // during the call.
     let token = interruptible_token();
     let result = py.detach(|| -> Result<_, InfrastructureError> {
+        let lease = lease;
         // Pair the backend with its default planner (the wave-by-wave
         // SequentialPlanner) and validate the pairing up front.
-        let scheduler = prepare::scheduler(&config, None)?;
+        let scheduler = prepare::scheduler(&config, None, lease.as_ref())?;
         let out = scheduler.run_cancellable(flow, &token);
-        scheduler.close();
+        if lease.is_none() {
+            scheduler.close();
+        }
         Ok(out)
     });
     // A backend that could not be created closes the trace as an error (C-12).

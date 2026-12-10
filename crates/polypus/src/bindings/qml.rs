@@ -1474,13 +1474,14 @@ impl Model {
 }
 
 /// One scheduler over `backend`, with its default planner, for a run that
-/// owns the backend. Should the pairing fail (`Resources::new`), the backend
-/// is closed before the error returns, so no allocation it holds (a CUNQA
-/// `qraise`) outlives the call.
+/// owns the backend, started on it ([`QuantumBackend::begin_run`]). Should the
+/// pairing fail (`Resources::new`), the backend is closed before the error
+/// returns, so no allocation it holds (a CUNQA `qraise`) outlives the call.
 fn scheduler_over(
     backend: Arc<dyn QuantumBackend>,
     params: RunParams,
 ) -> Result<Scheduler, InfrastructureError> {
+    backend.begin_run(&params);
     match Resources::new(Arc::clone(&backend), None, Arc::new(params)) {
         Ok(resources) => Ok(Scheduler::ephemeral(resources)),
         Err(e) => {

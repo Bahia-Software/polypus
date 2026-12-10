@@ -20,6 +20,12 @@ fn params(seed: Option<u64>) -> RunParams {
 /// The seeds the worker received in `calls` calls of one bridge, read from the
 /// log the reference worker appends to under `WORKER_SEED_LOG`.
 fn worker_seeds(python: &str, seed: Option<u64>, calls: usize, tag: &str) -> Vec<String> {
+    worker_seeds_of_runs(python, seed, &[calls], tag)
+}
+
+/// [`worker_seeds`] for runs of `runs[i]` calls each on one bridge, every run
+/// started with `begin_run`.
+fn worker_seeds_of_runs(python: &str, seed: Option<u64>, runs: &[usize], tag: &str) -> Vec<String> {
     let log = std::env::temp_dir().join(format!(
         "polypus-seed-streams-{}-{tag}.log",
         std::process::id()
@@ -32,10 +38,13 @@ fn worker_seeds(python: &str, seed: Option<u64>, calls: usize, tag: &str) -> Vec
         &[("WORKER_SEED_LOG", log_path)],
     ))
     .expect("worker spawns and handshakes");
-    for _ in 0..calls {
-        backend
-            .run_circuits(&[common::native(1), common::native(2)], &params(seed))
-            .expect("the run returns counts");
+    for &calls in runs {
+        backend.begin_run(&params(seed));
+        for _ in 0..calls {
+            backend
+                .run_circuits(&[common::native(1), common::native(2)], &params(seed))
+                .expect("the run returns counts");
+        }
     }
     backend.close();
     let seeds = std::fs::read_to_string(&log)
@@ -68,4 +77,17 @@ fn no_seed_stays_absent() {
         return;
     };
     assert_eq!(worker_seeds(&python, None, 3, "none"), ["None"; 3]);
+}
+
+/// #437: a bridge shared by several runs (a `polypus.Scheduler`) seeds each
+/// run's calls as a fresh bridge would.
+#[test]
+fn every_run_on_a_shared_bridge_starts_from_the_base_seed() {
+    let Some(python) = common::resolve_python() else {
+        eprintln!("skipping: no Python interpreter found (set POLYPUS_BRIDGE_PYTHON)");
+        return;
+    };
+    let seeds = worker_seeds_of_runs(&python, Some(7), &[2, 2], "runs");
+    assert_eq!(seeds.len(), 4);
+    assert_eq!(seeds[2..], seeds[..2]);
 }

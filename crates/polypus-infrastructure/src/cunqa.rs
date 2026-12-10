@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The QPU-release operation, boxed so it can capture the CUNQA family handle
 /// obtained at construction, and injectable so the panic-safety of `Drop` can be
@@ -105,6 +105,9 @@ pub struct CunqaBackend {
     n_qpus: u32,
     /// SLURM walltime the QPUs were raised with (see [`QuantumBackend::walltime`]).
     walltime: Option<Duration>,
+    /// When the QPUs were raised, so [`QuantumBackend::walltime`] can tell a
+    /// later run on them what is left of `walltime` (#437).
+    raised_at: Instant,
     /// Native-circuit transpiler applied before submission. CUNQA's simulated
     /// QPUs transpile internally, so this defaults to the no-op
     /// [`IdentityTranspiler`] and the observable behavior is unchanged.
@@ -117,6 +120,10 @@ pub struct CunqaBackend {
     /// and the call's index (contract C-7). QPU `k` of a call runs with
     /// [`qpu_seed`]`(call seed, k)`.
     seeds: CallSeeds,
+    /// The name the QPUs were raised under, which every call runs on: the
+    /// `id` of the run that built the backend, not that of each call, which
+    /// differ when a `polypus.Scheduler` shares the backend (#437).
+    family_id: String,
 }
 
 /// The seed CUNQA runs QPU `qpu` of a call with, from the call's seed `c`
@@ -190,7 +197,9 @@ impl CunqaBackend {
                 let module = PyModule::import(py, "polypus_python").map_err(crate::seam_error)?;
                 let kwargs = PyDict::new(py);
                 let conv = |e: PyErr| BackendError::Conversion(e.to_string());
-                kwargs.set_item("family_id", &config.id).map_err(conv)?;
+                kwargs
+                    .set_item("family_id", &self.family_id)
+                    .map_err(conv)?;
                 kwargs.set_item("qcs", qcs_pylist).map_err(conv)?;
                 kwargs.set_item("shots", config.shots).map_err(conv)?;
                 // Where this call's circuits start among the family's QPUs, so the
@@ -232,6 +241,11 @@ impl CunqaBackend {
 }
 
 impl QuantumBackend for CunqaBackend {
+    /// Numbers the run's calls from 0 (C-7, #437).
+    fn begin_run(&self, _params: &RunParams) {
+        self.seeds.restart();
+    }
+
     fn run_circuits(
         &self,
         qcs: &[BoundCircuit],
@@ -280,9 +294,10 @@ impl QuantumBackend for CunqaBackend {
         Some(self.n_qpus)
     }
 
-    /// The QPUs are released when their SLURM walltime runs out.
+    /// The QPUs are released when their SLURM walltime runs out: what is
+    /// left of it, since a `polypus.Scheduler` runs several calls on them.
     fn walltime(&self) -> Option<Duration> {
-        self.walltime
+        self.walltime_at(Instant::now())
     }
 
     fn close(&self) {
@@ -322,6 +337,16 @@ impl Drop for CunqaBackend {
 }
 
 impl CunqaBackend {
+    /// What is left at `now` of the walltime the QPUs were raised with, in
+    /// whole seconds rounded up, so a run that starts as they come up reports
+    /// the walltime they were raised with.
+    fn walltime_at(&self, now: Instant) -> Option<Duration> {
+        self.walltime.map(|walltime| {
+            let left = walltime.saturating_sub(now.saturating_duration_since(self.raised_at));
+            Duration::from_secs(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+        })
+    }
+
     pub fn new(
         n_qpus: u32,
         nodes: u32,
@@ -336,6 +361,7 @@ impl CunqaBackend {
             "Raising QPUs in CUNQA: n_qpus={n_qpus}, nodes={nodes}, id={id}, cores_per_qpu={cores_per_qpu}, walltime={walltime}"
         );
         let family = raise_qpus(n_qpus, nodes, id, cores_per_qpu, walltime)?;
+        let raised_at = Instant::now();
         // The edge validated the string; one that does not parse here only loses
         // the overrun warning, never the run.
         let walltime = parse_walltime(walltime).ok();
@@ -348,9 +374,11 @@ impl CunqaBackend {
             sim_method,
             n_qpus,
             walltime,
+            raised_at,
             transpiler: Box::new(IdentityTranspiler),
             release,
             seeds: CallSeeds::new(),
+            family_id: id.to_owned(),
         })
     }
 
@@ -365,9 +393,11 @@ impl CunqaBackend {
             sim_method: String::new(),
             n_qpus: 1,
             walltime: None,
+            raised_at: Instant::now(),
             transpiler: Box::new(IdentityTranspiler),
             release,
             seeds: CallSeeds::new(),
+            family_id: String::new(),
         }
     }
 }
@@ -718,5 +748,31 @@ mod tests {
             !RELEASE_RAN.load(Ordering::SeqCst),
             "the release operation must not run without an interpreter"
         );
+    }
+
+    /// A later run on a scheduler's QPUs sees what is left of the allocation,
+    /// not the walltime it was raised with (#437).
+    #[test]
+    fn walltime_is_what_is_left_of_the_allocation() {
+        let mut backend = CunqaBackend::with_releaser(Box::new(|_py| Ok(())));
+        backend.walltime = Some(Duration::from_secs(3600));
+        let raised = backend.raised_at;
+        assert_eq!(
+            backend.walltime_at(raised + Duration::from_secs(600)),
+            Some(Duration::from_secs(3000))
+        );
+        assert_eq!(
+            backend.walltime_at(raised + Duration::from_secs(7200)),
+            Some(Duration::ZERO)
+        );
+        // Whole seconds, rounded up: a run that starts as the QPUs come up
+        // reports the walltime they were raised with.
+        assert_eq!(
+            backend.walltime_at(raised + Duration::from_millis(300)),
+            Some(Duration::from_secs(3600))
+        );
+        let left = backend.walltime().expect("a walltime");
+        assert!(left <= Duration::from_secs(3600), "{left:?}");
+        assert!(left > Duration::from_secs(3500), "{left:?}");
     }
 }

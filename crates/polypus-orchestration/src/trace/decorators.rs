@@ -192,6 +192,10 @@ where
         self.inner.close();
     }
 
+    fn begin_run(&self, params: &RunParams) {
+        self.inner.begin_run(params);
+    }
+
     fn cancel(&self) {
         self.inner.cancel();
     }
@@ -691,6 +695,10 @@ mod tests {
             self.note("close");
         }
 
+        fn begin_run(&self, _params: &RunParams) {
+            self.note("begin_run");
+        }
+
         fn cancel(&self) {
             self.note("cancel");
         }
@@ -880,6 +888,7 @@ mod tests {
             [counts("sd", 4), counts("sd", 3), counts("sd", 3)]
         );
         traced.close();
+        traced.begin_run(&params());
         traced.cancel();
         assert!(traced.wants_cancel_watcher());
         let caps = traced.capabilities();
@@ -903,6 +912,7 @@ mod tests {
                 "run_circuits",
                 "run_shots_distributed",
                 "close",
+                "begin_run",
                 "cancel",
                 "wants_cancel_watcher",
                 "capabilities",

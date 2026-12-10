@@ -123,6 +123,11 @@ call: batch slot `i` would then get the same random numbers in every
 generation. The subprocess bridge does this for its worker, which receives
 each call's seed in the `run` request.
 
+A backend can serve several runs: a `polypus.Scheduler` builds it once and
+calls `QuantumBackend::begin_run(params)` at the start of each run. Restart
+your per-run state there (`self.seeds.restart()`), so each run is seeded as on
+a fresh backend. The default `begin_run` does nothing.
+
 ### Reporting failure: `BackendError`
 
 Never panic across the boundary — return a `BackendError`:
@@ -200,9 +205,10 @@ own validation rather than call `check_statevector_fits`.
 ### Allocation walltime
 
 A backend whose execution units expire overrides `walltime()` to return how long
-they live. CUNQA returns the `walltime` its QPUs were raised with (`HH:MM:SS`,
-default `10:00:00`); SLURM releases them when it runs out, even mid-run. Every other
-built-in backend keeps the default `None`.
+they have left. CUNQA returns what is left of the `walltime` its QPUs were raised
+with (`HH:MM:SS`, default `10:00:00`), which a `polypus.Scheduler` shares across
+calls; SLURM releases them when it runs out, even mid-run. Every other built-in
+backend keeps the default `None`.
 
 When a training run (`polypus.train`, `polypus.qml.train`) uses such a backend, it
 times the first generation (the initial population for DE and PSO, the first
@@ -212,7 +218,7 @@ projection exceeds the walltime:
 
 ```text
 run my-run: the first of up to 101 generations took 0:02:00, so the optimisation
-may take up to 3:22:00, beyond the 3:00:00 walltime; the QPUs are released when it
+may take up to 3:22:00, beyond the 3:00:00 left of the walltime; the QPUs are released when it
 runs out. Raise `walltime` or lower the generations.
 ```
 

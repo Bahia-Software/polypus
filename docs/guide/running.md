@@ -105,6 +105,20 @@ result = polypus.run_quantum_circuit(bell, shots=1000, target=polypus.Native(), 
 
 `run_quantum_circuit`, `train`, `qml.train` and `qml.predict` accept `target=`. With it, passing `infrastructure`, `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` at all, or `backend` or `sim_method` with a value other than its default, raises `ConfigurationError`; `backend="aer"` and `sim_method="automatic"` are ignored. `options=` still applies: it configures `Qmio` (for example its `endpoint`) and `Registered`, but not both `Registered(..., options=...)` and `options=` at once. The strings remain as shorthand, and a seeded run with `target=` gives the same counts as the equivalent string call; `RunResult.backend` and `infrastructure` are those of the "Same as" column, except that on QMIO `backend` is `"qmio"` and the format is `RunResult.program_format`.
 
+## Sharing a backend across calls
+
+Each call builds its backend and closes it when it returns; on CUNQA that is one `qraise` and one `qdrop` per call. A `polypus.Scheduler` keeps one backend for several calls:
+
+```python
+with polypus.Scheduler(polypus.Cunqa(nodes=1), n_qpus=4) as scheduler:
+    first = polypus.train(qc, polypus.DE(), shots=1000, expectation_function=cost, id="a", scheduler=scheduler)
+    second = polypus.train(qc, polypus.CMAES(), shots=1000, expectation_function=cost, id="b", scheduler=scheduler)
+```
+
+The QPUs are raised when the `with` block starts and dropped when it ends, also when it raises. Without `with`, the backend is built on first use and released by `scheduler.close()`, when the scheduler is garbage-collected, or at interpreter exit. `close()` while another thread runs a call on the scheduler releases it when that call returns. On CUNQA the QPUs keep the walltime they were raised with, so a later call's walltime warning counts what is left of it. `Scheduler` takes `polypus.Aer`, `polypus.Native` and `polypus.Cunqa` targets.
+
+`run_quantum_circuit`, `train`, `qml.train` and `qml.predict` accept `scheduler=`. With it, passing `target=`, `infrastructure`, `noise_model`, `fusion`, `nodes`, `cores_per_qpu`, `walltime` or `options=` at all, or `backend` or `sim_method` with a value other than its default, raises `ConfigurationError`. `n_qpus` defaults to the scheduler's (1 without one); another value raises `ConfigurationError`. A call on a closed scheduler, or on one another thread is running a call on, raises `ConfigurationError`. A call that fails with an internal error (`PanicException`) closes the scheduler, since its backend may be left in any state. After `atexit` has closed the open schedulers, a scheduler that has not built its backend yet refuses to build it. A seeded call gives the same result with or without a scheduler.
+
 ## Tracing a circuit run
 
 `run_quantum_circuit` takes the same keyword-only `trace` argument as `train`, a path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12), and follows `POLYPUS_CALL_TRACE` and `POLYPUS_CALL_TRACE_MAX_MB` as `train` does, its file in the variable's directory being named after the run's effective id, `RunResult.id`; see [Tracing the calls of a run](training.md#tracing-the-calls-of-a-run). The header line has `"flow": "run_circuit"`, `null` as `method` and `dims`, the run's `id` and its effective `seed` (`null` on `"qmio"`). The run is one `batch` line, with `"op": "execute_replicas"`, `n` equal to 1 and the run's `shots`, written after one `wave` line per call to the backend. With `n_qpus=1` that is one `run_circuits` call with every shot. With `n_qpus > 1` the shots are split into one replica per QPU, run by `run_shots_distributed` calls, and each `wave` line lists in `replicas` the shots of each replica it ran; over all the waves they add up to `shots`.

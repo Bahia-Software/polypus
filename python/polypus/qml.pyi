@@ -30,6 +30,7 @@ from . import (
     Qubo,
     RunResult,
     SampleCost,
+    Scheduler,
     TrainResult,
     _FloatVector,
     _Method,
@@ -537,7 +538,7 @@ def train(
     method: _Method,
     *,
     shots: int,
-    n_qpus: int = 1,
+    n_qpus: Optional[int] = None,
     dimensions: Optional[int] = None,
     expectation_function: _QmlObjective,
     infrastructure: str = "local",
@@ -555,6 +556,7 @@ def train(
     final_shots: Optional[SupportsIndex] = None,
     callback: Optional[_TrainCallback] = None,
     target: Optional[_Target] = None,
+    scheduler: Optional[Scheduler] = None,
 ) -> TrainResult: ...
 def predict(
     feature_map: QuantumCircuit,
@@ -564,7 +566,7 @@ def predict(
     *,
     shots: int,
     infrastructure: str = "local",
-    n_qpus: int = 1,
+    n_qpus: Optional[int] = None,
     nodes: int = 1,
     cores_per_qpu: int = 2,
     sim_method: str = "automatic",
@@ -573,4 +575,5 @@ def predict(
     seed: Optional[int] = None,
     walltime: Optional[str] = None,
     target: Optional[_Target] = None,
+    scheduler: Optional[Scheduler] = None,
 ) -> RunResult: ...
