@@ -5,7 +5,7 @@ use crate::transpiler::{IdentityTranspiler, TranspileOptions, Transpiler};
 use crate::{record_cleanup_failure, BoundCircuit, CallSeeds, QuantumBackend, RunParams};
 use polypus_backend::{shot_groups, stream_seed};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -167,25 +167,24 @@ impl CunqaBackend {
         if qcs.is_empty() {
             return Ok(Vec::new());
         }
+        // Native circuits are transpiled in pure Rust and written as OpenQASM
+        // 2.0 before attaching, so the export does not hold the GIL (#430);
+        // Qiskit circuits pass through untouched. An error here is reported
+        // once attached, after the interpreter check, as it always was.
+        let prepared = crate::circuit::prepare_for_seal(
+            qcs,
+            self.transpiler.as_ref(),
+            &TranspileOptions {
+                level: config.opt_level,
+            },
+        );
         // Called while the run is detached, so this attach is a fresh one: an
         // unreachable interpreter is a typed error, never a panic or a hang
         // (docs/ENGINEERING.md §9).
         attach_or(
             || Err(InterpreterUnavailable.into()),
             |py| {
-                // Native circuits are transpiled in pure Rust before submission;
-                // Qiskit circuits pass through untouched and every native circuit
-                // travels to Python as OpenQASM 2.0.
-                let opts = TranspileOptions {
-                    level: config.opt_level,
-                };
-                let qcs_pylist = PyList::empty(py);
-                for qc in qcs {
-                    let qc = qc.transpiled(self.transpiler.as_ref(), &opts);
-                    qcs_pylist
-                        .append(crate::to_py_object(&qc, py)?)
-                        .map_err(|e| BackendError::Conversion(e.to_string()))?;
-                }
+                let qcs_pylist = crate::circuit::seal_list(py, prepared?)?;
 
                 let module = PyModule::import(py, "polypus_python").map_err(crate::seam_error)?;
                 let kwargs = PyDict::new(py);
@@ -432,6 +431,36 @@ mod tests {
     use pyo3::exceptions::PyValueError;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
+
+    /// The CUNQA backend transpiles and writes its circuits as OpenQASM
+    /// without holding the GIL (#430): another thread attaches while it does.
+    #[test]
+    fn openqasm_is_written_without_the_gil() {
+        use crate::circuit::gil_probe::{one_qubit, GilProbe, Seen};
+        use crate::OptLevel;
+        pyo3::Python::initialize();
+        let seen = Arc::new(Seen::default());
+        let mut backend = CunqaBackend::with_releaser(Box::new(|_py| Ok(())));
+        backend.transpiler = Box::new(GilProbe(Arc::clone(&seen)));
+        let params = RunParams {
+            id: "cunqa-test".to_string(),
+            shots: 8,
+            seed: Some(1),
+            opt_level: OptLevel::default(),
+        };
+
+        let result = backend.run_circuits(&[one_qubit()], &params);
+
+        assert_eq!(
+            seen.attached(),
+            Some(true),
+            "another thread must attach while the backend writes OpenQASM"
+        );
+        assert!(
+            matches!(result, Err(BackendError::UnsupportedCircuit(_))),
+            "{result:?}"
+        );
+    }
 
     /// QPU 0 runs with the call's seed, so a one-call run replays on it with
     /// the seed it reports; every seed is below 2**63 (contract C-7, #635).
