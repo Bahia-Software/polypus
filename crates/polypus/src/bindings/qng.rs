@@ -1,18 +1,20 @@
 use pyo3::prelude::*;
 
+use super::extract::real_arg;
+
 /// Quantum Natural Gradient optimizer configuration.
 #[pyclass(module = "polypus")]
 #[allow(clippy::upper_case_acronyms)]
 pub struct QNG {
     #[pyo3(get, set)]
     pub max_iters: u32,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub bounds: (f64, f64),
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub learning_rate: f64,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub finite_difference_step: f64,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub tikhonov_reg: f64,
     #[pyo3(get, set)]
     pub variance_function: Py<PyAny>,
@@ -31,10 +33,10 @@ impl QNG {
     pub fn new(
         variance_function: Py<PyAny>,
         max_iters: u32,
-        bounds: (f64, f64),
-        learning_rate: f64,
-        finite_difference_step: f64,
-        tikhonov_reg: f64,
+        #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64),
+        #[pyo3(from_py_with = real_arg::learning_rate)] learning_rate: f64,
+        #[pyo3(from_py_with = real_arg::finite_difference_step)] finite_difference_step: f64,
+        #[pyo3(from_py_with = real_arg::tikhonov_reg)] tikhonov_reg: f64,
         seed: Option<u64>,
     ) -> Self {
         QNG {
@@ -46,5 +48,34 @@ impl QNG {
             tikhonov_reg,
             seed,
         }
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64)) {
+        self.bounds = bounds;
+    }
+
+    #[setter]
+    fn set_learning_rate(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::learning_rate)] learning_rate: f64,
+    ) {
+        self.learning_rate = learning_rate;
+    }
+
+    #[setter]
+    fn set_finite_difference_step(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::finite_difference_step)] finite_difference_step: f64,
+    ) {
+        self.finite_difference_step = finite_difference_step;
+    }
+
+    #[setter]
+    fn set_tikhonov_reg(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::tikhonov_reg)] tikhonov_reg: f64,
+    ) {
+        self.tikhonov_reg = tikhonov_reg;
     }
 }

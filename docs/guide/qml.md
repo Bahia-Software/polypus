@@ -183,7 +183,7 @@ The `Ansatz` may also re-encode the data between its trainable layers (data re-u
 
 ### Training
 
-`model.fit(x, y=None, *, method, loss=None, ...)` takes rows of features (a list or a NumPy array of real numbers: a complex feature or label, even a NumPy one with no imaginary part, is a `TypeError` naming its position) or a `qml.Dataset`, and any optimizer: `polypus.Adam` gets the exact gradient, and `DE`, `PSO`, `QNG`, `CMAES`, `SPSA` and `polypus.External` work as in `train()`. `polypus.Rotosolve` needs a fitness that is a sinusoid of each parameter, so it takes only `loss="expectation"` and models whose trainable parameters each sit in one rotation: a `conv` or `pool` layer over more than one pair shares its parameters, and `fit` raises `polypus.ConfigurationError` for it before anything runs.
+`model.fit(x, y=None, *, method, loss=None, ...)` takes rows of features (a list or a NumPy array of real numbers: a complex feature or label, even a NumPy one with no imaginary part, is a `TypeError` naming its position, and so is one in `initial_point` or in the `params` of `model.bind`) or a `qml.Dataset`, and any optimizer: `polypus.Adam` gets the exact gradient, and `DE`, `PSO`, `QNG`, `CMAES`, `SPSA` and `polypus.External` work as in `train()`. `polypus.Rotosolve` needs a fitness that is a sinusoid of each parameter, so it takes only `loss="expectation"` and models whose trainable parameters each sit in one rotation: a `conv` or `pool` layer over more than one pair shares its parameters, and `fit` raises `polypus.ConfigurationError` for it before anything runs.
 
 | `loss` | Labels | Scores `⟨O₀⟩` (or all `⟨O_k⟩`) as |
 |---|---|---|
@@ -258,7 +258,7 @@ c2: ═════════════════════════�
 - `qml.expval(model, x, params)` returns the expectation of **every** readout observable, shape `(rows, observables)`, whatever the decision: one column per class for `"argmax"`.
 - `qml.jacobian(model, x, params, wrt="params")` returns their derivatives with respect to the parameters, shape `(rows, observables, num_params)`. `wrt="inputs"` differentiates with respect to the features instead, shape `(rows, observables, features)`, and `wrt="both"` returns the two arrays as a tuple.
 
-Both take `params` as a list or an array of `num_params` values and the execution arguments of `run` (with `exact=True`, the exact values; with shots, estimates). The Jacobian is that of the expectations, not of a loss, so the chain rule is yours. For a squared error:
+Both take `params` as a list or an array of `num_params` real values (a complex one, even a NumPy one with no imaginary part, is a `TypeError` naming its position, as for `x`) and the execution arguments of `run` (with `exact=True`, the exact values; with shots, estimates). The Jacobian is that of the expectations, not of a loss, so the chain rule is yours. For a squared error:
 
 ```python
 params = np.zeros(model.num_params)

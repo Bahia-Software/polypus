@@ -1,6 +1,8 @@
 use polypus_optimizers::{AdamRule, OptimizerError};
 use pyo3::prelude::*;
 
+use super::extract::real_arg;
+
 /// Adam optimizer configuration: Kingma and Ba's Adam with bias correction,
 /// climbing the fitness along its gradient, or Polyak's heavy-ball momentum
 /// with `rule="momentum"`.
@@ -24,27 +26,27 @@ pub struct Adam {
     /// weights, so with `rule="adam"` each parameter moves about 0.1 rad per
     /// iteration. With `rule="momentum"` the step also scales with the
     /// gradient, so the rate that works depends on the scale of the cost.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub learning_rate: f64,
     /// Decay of the first-moment estimate, in `[0, 1)`; the momentum with
     /// `rule="momentum"`. Defaults to `0.9`.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub beta1: f64,
     /// Decay of the second-moment estimate, in `[0, 1)`. Defaults to `0.999`.
     /// Unused by `rule="momentum"`.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub beta2: f64,
     /// Added to the denominator for numerical stability, finite and `> 0`.
     /// Defaults to `1e-8`. Unused by `rule="momentum"`.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub epsilon: f64,
     /// Range the initial parameters are drawn from, finite with
     /// `lower < upper`. Defaults to `(-π, π)`. The run is not confined to it.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub bounds: (f64, f64),
     /// Minimum improvement of the best fitness over the last `patience`
     /// iterations below which the run ends (DE's rule, contract C-5).
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub tolerance: f64,
     /// Iterations over which the best-fitness improvement is measured, at
     /// least 1. Defaults to 20.
@@ -55,7 +57,7 @@ pub struct Adam {
     /// values is divided by `2·finite_difference_step`, so a small step ruins
     /// the gradient: Jones, Mineh and Montanaro (arXiv:2411.13742) found
     /// that `0.4` works and `0.01` does not.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub finite_difference_step: f64,
     /// How the gradient becomes a step. Python reads and writes it by name
     /// (`"adam"`, `"momentum"`); an unknown name raises `ValueError` as soon
@@ -82,14 +84,14 @@ impl Adam {
     #[pyo3(signature = (max_iters = 100, learning_rate = 0.1, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8, bounds = (-std::f64::consts::PI, std::f64::consts::PI), tolerance = 0.01, patience = 20, finite_difference_step = 0.2, rule = "adam", seed = None))]
     pub fn new(
         max_iters: u32,
-        learning_rate: f64,
-        beta1: f64,
-        beta2: f64,
-        epsilon: f64,
-        bounds: (f64, f64),
-        tolerance: f64,
+        #[pyo3(from_py_with = real_arg::learning_rate)] learning_rate: f64,
+        #[pyo3(from_py_with = real_arg::beta1)] beta1: f64,
+        #[pyo3(from_py_with = real_arg::beta2)] beta2: f64,
+        #[pyo3(from_py_with = real_arg::epsilon)] epsilon: f64,
+        #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64),
+        #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64,
         patience: u32,
-        finite_difference_step: f64,
+        #[pyo3(from_py_with = real_arg::finite_difference_step)] finite_difference_step: f64,
         rule: &str,
         seed: Option<u64>,
     ) -> PyResult<Self> {
@@ -128,5 +130,46 @@ impl Adam {
     fn set_rule(&mut self, rule: &str) -> PyResult<()> {
         self.rule = parse_rule(rule)?;
         Ok(())
+    }
+
+    #[setter]
+    fn set_learning_rate(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::learning_rate)] learning_rate: f64,
+    ) {
+        self.learning_rate = learning_rate;
+    }
+
+    #[setter]
+    fn set_beta1(&mut self, #[pyo3(from_py_with = real_arg::beta1)] beta1: f64) {
+        self.beta1 = beta1;
+    }
+
+    #[setter]
+    fn set_beta2(&mut self, #[pyo3(from_py_with = real_arg::beta2)] beta2: f64) {
+        self.beta2 = beta2;
+    }
+
+    #[setter]
+    fn set_epsilon(&mut self, #[pyo3(from_py_with = real_arg::epsilon)] epsilon: f64) {
+        self.epsilon = epsilon;
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64)) {
+        self.bounds = bounds;
+    }
+
+    #[setter]
+    fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
+        self.tolerance = tolerance;
+    }
+
+    #[setter]
+    fn set_finite_difference_step(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::finite_difference_step)] finite_difference_step: f64,
+    ) {
+        self.finite_difference_step = finite_difference_step;
     }
 }

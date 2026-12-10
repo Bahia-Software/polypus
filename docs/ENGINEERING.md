@@ -624,7 +624,12 @@ polypus.ParamExpr`), and since PyO3 0.29 the argument is named in an exception n
 3.10 the argument name is not reported at all. This is accepted, not a
 contract; `test_argument_conversion_error_format` in
 `tests/python/test_native_circuit.py` pins it so the next PyO3 bump cannot
-change it silently.
+change it silently. The exception is a complex value in a real argument or
+settable attribute that #637 lists (not yet an operand of `Param`/`ParamExpr`
+arithmetic): `RealReader` refuses it with its own `TypeError`, which names
+the argument and the value's position in the message on every Python version
+(`params[2]`, `bounds[1]`; `angle` for a gate angle, whose parameter only the
+note names) (#602, #637).
 
 **`Drop` must be panic-free.** No `Drop` impl may panic under any circumstance:
 a panic while another panic is already unwinding aborts the whole process,

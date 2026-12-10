@@ -84,9 +84,11 @@ cost = polypus.Ising(4, fields=[(0, 0.5)], couplings=[(0, 1, -1.0), (1, 2, -1.0)
 
 Both take `scale=-1.0` to turn a minimisation into a maximisation. Bit order matches Qiskit's read-out: the right-most bit is variable 0.
 
-Among other checks, construction raises `ValueError` when a coefficient, `constant` or `scale` is not finite, or when the coefficients' `Σ|c|·|scale|` exceeds `sys.float_info.max / 2**65` (about 4.9e288), the bound that keeps every value and mean finite. For `Ising` it is the sum of the QUBO it expands into, where each field `h` counts up to `3·|h|` and each coupling `J` up to `9·|J|`. `help(polypus.Qubo)` and `help(polypus.Ising)` list every error.
+Among other checks, construction raises `ValueError` when a coefficient, `constant` or `scale` is not finite, or when the coefficients' `Σ|c|·|scale|` exceeds `sys.float_info.max / 2**65` (about 4.9e288), the bound that keeps every value and mean finite. For `Ising` it is the sum of the QUBO it expands into, where each field `h` counts up to `3·|h|` and each coupling `J` up to `9·|J|`. A complex coefficient, `constant` or `scale`, even a NumPy one with no imaginary part, raises `TypeError` naming its position (`linear[1][1]`, `matrix[0][2]`). `help(polypus.Qubo)` and `help(polypus.Ising)` list every error.
 
 ## Optimizers
+
+Every real setting of an optimizer (`learning_rate`, `bounds`, `tolerance`, …) is a real number, passed to the constructor or assigned later (`opt.bounds = (0, 1)`): a complex one, even a NumPy one with no imaginary part, raises `TypeError` naming the setting and, in `bounds`, the position (`bounds[1]`), and an assigned one leaves the setting as it was.
 
 ### Differential Evolution
 
@@ -488,7 +490,7 @@ result = polypus.train(
 
 ## Starting point
 
-By default every optimizer starts from random parameters. `initial_point` makes it start from a point you choose, typically the `best_params` of an earlier run. It takes `dimensions` finite numbers as a list, tuple or NumPy array; another length, a `NaN` or an infinity raises `ValueError` before anything runs. `qml.train` and `qml.Model.fit` take it too, as a keyword argument; for `fit`, `dimensions` is the model's `num_params` (see [Quantum machine learning](qml.md#training)).
+By default every optimizer starts from random parameters. `initial_point` makes it start from a point you choose, typically the `best_params` of an earlier run. It takes `dimensions` finite numbers as a list, tuple or NumPy array; another length, a `NaN` or an infinity raises `ValueError` before anything runs, and a complex number, even a NumPy one with no imaginary part, raises `TypeError` naming its position (`initial_point[2]`). `qml.train` and `qml.Model.fit` take it too, as a keyword argument; for `fit`, `dimensions` is the model's `num_params` (see [Quantum machine learning](qml.md#training)).
 
 | Optimizer | What it does with `initial_point` |
 |---|---|
