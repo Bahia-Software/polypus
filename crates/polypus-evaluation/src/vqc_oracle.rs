@@ -1,9 +1,21 @@
 use crate::{CircuitSource, CostObservable, EvaluationError, EvaluationOracle, OracleErrorSlot};
+use polypus_circuit::ParameterizedCircuit;
 use polypus_infrastructure::{
     BoundCircuit, CancelToken, CircuitTask, Planner, QuantumBackend, RunParams,
 };
 use polypus_orchestration::{OracleFactory, Oracles, Resources};
+use rayon::prelude::*;
 use std::sync::Arc;
+
+/// The least binding work, candidates × the template's instructions, that is
+/// spread over rayon's pool; less is bound on the calling thread, where
+/// handing it to the pool costs more than it saves. Binding takes 0.03 to
+/// 0.05 µs per instruction, and the pool 5 to 20 µs to start and join even
+/// for two candidates. In #430 (`bench_native_binding`, three runs on 4 and 16
+/// threads) the parallel binding lost in some run at up to 13312
+/// instructions (a 4-qubit QAOA, 1024 candidates) and won in every run from
+/// 19584 up; this is the first power of two above every loss.
+const PARALLEL_BINDING_MIN_INSTRUCTIONS: usize = 16384;
 
 /// Oracle for standard VQC training.
 ///
@@ -13,8 +25,11 @@ use std::sync::Arc;
 /// computed by `observable`.
 ///
 /// With a [`CircuitSource::Native`] template the per-candidate binding is pure
-/// Rust (no GIL); with [`CircuitSource::Qiskit`] it calls Python's
-/// `assign_parameters` as before.
+/// Rust (no GIL), and a batch large enough
+/// (`PARALLEL_BINDING_MIN_INSTRUCTIONS`) is bound in parallel on rayon's
+/// pool; with
+/// [`CircuitSource::Qiskit`] it calls Python's `assign_parameters`, one
+/// candidate after another.
 ///
 /// The oracle owns only the *what* (bind candidates, build tasks, validate C-5);
 /// the [`Planner`] owns the *how* (waves, concurrency cap, between-wave
@@ -78,13 +93,9 @@ impl VqcOracle {
         shots: u32,
         config: &RunParams,
     ) -> Result<Vec<f64>, EvaluationError> {
-        // Bind each candidate eagerly to the template (native binding is GIL-free;
-        // Qiskit re-acquires the GIL internally). The concurrency/memory cap is the
-        // Planner's job (`max_concurrency`), not this loop.
-        let bound: Vec<BoundCircuit> = candidates
-            .iter()
-            .map(|params| self.circuit.bind(params))
-            .collect::<Result<_, _>>()?;
+        // Bind each candidate eagerly to the template. The concurrency/memory cap
+        // is the Planner's job (`max_concurrency`), not this step.
+        let bound = self.bind_all(candidates)?;
 
         // One 2D task per candidate, every one with the batch's `shots`: the
         // run's in training, `final_shots` for the final batch. `shots` comes
@@ -121,6 +132,36 @@ impl VqcOracle {
         }
         Ok(values)
     }
+}
+
+impl VqcOracle {
+    /// One bound circuit per candidate, in candidate order. A native template
+    /// binds GIL-free, so a large enough batch is bound in parallel; a Qiskit
+    /// one attaches for every candidate, so it stays on this thread. Either
+    /// way a failure is the lowest-index candidate's, whichever thread bound
+    /// it: every result is kept, then read in order, rather than letting
+    /// rayon's `collect` keep whichever error it meets first.
+    fn bind_all(&self, candidates: &[Vec<f64>]) -> Result<Vec<BoundCircuit>, EvaluationError> {
+        match &self.circuit {
+            CircuitSource::Native(template) if binds_in_parallel(template, candidates.len()) => {
+                let results: Vec<Result<BoundCircuit, EvaluationError>> = candidates
+                    .par_iter()
+                    .map(|params| self.circuit.bind(params))
+                    .collect();
+                results.into_iter().collect()
+            }
+            _ => candidates
+                .iter()
+                .map(|params| self.circuit.bind(params))
+                .collect(),
+        }
+    }
+}
+
+/// Whether `candidates` bindings of a native `template` are worth rayon's
+/// pool (`PARALLEL_BINDING_MIN_INSTRUCTIONS`).
+fn binds_in_parallel(template: &ParameterizedCircuit, candidates: usize) -> bool {
+    template.gates().len().saturating_mul(candidates) >= PARALLEL_BINDING_MIN_INSTRUCTIONS
 }
 
 /// Assembles a [`VqcOracle`] for a training flow from the run's [`Resources`].
@@ -441,5 +482,166 @@ mod tests {
         // candidate, in order.
         assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
         assert_eq!(with_shots, vec![5.0, 6.0, 7.0, 8.0, 9.0]);
+    }
+
+    /// An oracle over `backend` measuring `shots` shots per circuit.
+    fn oracle_with_shots(backend: Arc<MockBackend>, shots: u32) -> VqcOracle {
+        VqcOracle {
+            config: Arc::new(RunParams {
+                shots,
+                ..(*config()).clone()
+            }),
+            ..oracle(backend)
+        }
+    }
+
+    /// A pool of four threads, so a test of the parallel binding has several
+    /// threads to race even on a CI runner with one or two CPUs.
+    fn four_threads() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("a four-thread pool")
+    }
+
+    /// Enough candidates of [`template`] to be bound in parallel, twice over.
+    fn a_parallel_batch_size() -> usize {
+        let CircuitSource::Native(template) = template() else {
+            unreachable!("the test template is native")
+        };
+        let n = 2 * PARALLEL_BINDING_MIN_INSTRUCTIONS.div_ceil(template.gates().len());
+        assert!(binds_in_parallel(&template, n));
+        n
+    }
+
+    /// A batch large enough to be bound in parallel still reaches the backend,
+    /// and comes back, in candidate order (#430).
+    #[test]
+    fn a_batch_bound_in_parallel_keeps_candidate_order() {
+        pyo3::Python::initialize();
+        let n = a_parallel_batch_size();
+        let candidates: Vec<Vec<f64>> = (0..n).map(|i| vec![0.01 * (i as f64 + 1.0)]).collect();
+        let backend = Arc::new(MockBackend::new(n, false));
+        let oracle = oracle_with_shots(Arc::clone(&backend), n as u32);
+
+        let values = four_threads().install(|| oracle.evaluate_batch(&candidates));
+
+        assert!(!oracle.errors.failed());
+        let expected: Vec<String> = candidates
+            .iter()
+            .map(|params| qasm_of(&template().bind(params).expect("binding succeeds")))
+            .collect();
+        assert_eq!(backend.submitted_qasm(), expected);
+        assert_eq!(values, (0..n).map(|i| i as f64).collect::<Vec<_>>());
+    }
+
+    /// When several candidates of a batch bound in parallel fail, the error
+    /// is the lowest-index one's on every run, not whichever thread failed
+    /// first (#430), and nothing reaches the backend. The two failures sit at
+    /// the end of the batch's first half and the start of its second, which
+    /// rayon's split hands to different threads: the second is reached almost
+    /// at once, the first only after its whole half, so taking the first
+    /// error met (rayon's `collect` into a `Result`) reports the wrong one.
+    #[test]
+    fn a_batch_bound_in_parallel_fails_with_its_first_candidate_s_error() {
+        let n = a_parallel_batch_size();
+        let mut candidates: Vec<Vec<f64>> = (0..n).map(|i| vec![0.01 * i as f64]).collect();
+        // The template takes one angle: two here and three there, so the two
+        // errors read differently.
+        candidates[n / 2 - 1] = vec![0.1, 0.2];
+        candidates[n / 2] = vec![0.1, 0.2, 0.3];
+        let backend = Arc::new(MockBackend::new(n, false));
+        let oracle = oracle_with_shots(Arc::clone(&backend), 16);
+        let pool = four_threads();
+
+        for _ in 0..50 {
+            match pool.install(|| oracle.try_evaluate(&candidates, 16, &oracle.config)) {
+                Err(EvaluationError::Binding(
+                    polypus_circuit::CircuitError::WrongNumberOfParams { got, .. },
+                )) => assert_eq!(got, 2, "the first failing candidate's error"),
+                other => {
+                    panic!("expected the first failing candidate's binding error, got {other:?}")
+                }
+            }
+        }
+        assert!(backend.chunk_sizes().is_empty());
+    }
+
+    /// Timings behind `PARALLEL_BINDING_MIN_INSTRUCTIONS`: binding a batch of
+    /// native candidates on one thread and on rayon's pool, for the
+    /// benchmarks' ansatzes. Assertion-free; run with
+    /// ```text
+    /// LD_LIBRARY_PATH=~/miniconda3/lib cargo test --release -p polypus-evaluation \
+    ///   vqc_oracle::tests::bench_native_binding -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "perf micro-benchmark: prints timings, run explicitly with --ignored --nocapture"]
+    fn bench_native_binding() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // `bench_native_vs_qiskit.py`'s QAOA (4 qubits) and `bench_batching.py`'s
+        // ansatz (8 qubits), both with two angles.
+        let ring = |n: usize, edges: &[(usize, usize)]| {
+            let mut qc = ParameterizedCircuit::new(n);
+            for q in 0..n {
+                qc = qc.h(q);
+            }
+            for &(a, b) in edges {
+                qc = qc.rzz(a, b, GateParam::Param(0));
+            }
+            for q in 0..n {
+                qc = qc.rx(q, GateParam::Param(1));
+            }
+            CircuitSource::Native(qc.measure_all())
+        };
+        let chain: Vec<(usize, usize)> = (0..7).map(|q| (q, q + 1)).collect();
+        // A deeper one: 16 qubits, the 8-qubit chain's layer repeated 8 times.
+        let deep: Vec<(usize, usize)> = (0..8).flat_map(|_| (0..15).map(|q| (q, q + 1))).collect();
+        let templates = [
+            ("qaoa 4q", ring(4, &[(0, 1), (1, 2), (2, 3), (3, 0)])),
+            ("chain 8q", ring(8, &chain)),
+            ("deep 16q", ring(16, &deep)),
+        ];
+        println!("threads: {}", rayon::current_num_threads());
+        for (name, template) in &templates {
+            for n in [2usize, 4, 8, 16, 32, 64, 128, 256, 1024] {
+                let candidates: Vec<Vec<f64>> = (0..n)
+                    .map(|i| vec![0.01 * i as f64, 0.02 * i as f64])
+                    .collect();
+                let time = |parallel: bool| {
+                    let rounds = (20_000 / n).max(20);
+                    let start = Instant::now();
+                    for _ in 0..rounds {
+                        let bound: Vec<BoundCircuit> = if parallel {
+                            candidates
+                                .par_iter()
+                                .map(|p| template.bind(p).unwrap())
+                                .collect()
+                        } else {
+                            candidates
+                                .iter()
+                                .map(|p| template.bind(p).unwrap())
+                                .collect()
+                        };
+                        black_box(bound);
+                    }
+                    start.elapsed().as_secs_f64() / rounds as f64 * 1e6
+                };
+                // Warm the pool and the allocator before timing.
+                time(true);
+                time(false);
+                let (serial, parallel) = (time(false), time(true));
+                let CircuitSource::Native(circuit) = template else {
+                    unreachable!("native templates")
+                };
+                println!(
+                    "{name} n={n:>4} ({:>6} instructions): serial {serial:8.2} us  \
+                     parallel {parallel:8.2} us  ratio {:5.2}",
+                    n * circuit.gates().len(),
+                    serial / parallel
+                );
+            }
+        }
     }
 }
