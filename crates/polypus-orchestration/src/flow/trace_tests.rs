@@ -230,7 +230,10 @@ fn run_failing<F: OracleFactory>(
         errors: OracleErrorSlot::new(),
         trace,
     };
-    let error = match Scheduler::ephemeral(resources).run(flow) {
+    let error = match Scheduler::ephemeral(resources)
+        .run(flow)
+        .map_err(|f| f.error)
+    {
         Err(OracleError::Evaluation(err)) => format!("{err:?}"),
         Err(OracleError::Config(err)) => panic!("the backend's error must be the run's: {err:?}"),
         Ok(_) => panic!("a run whose backend fails must fail"),
@@ -514,13 +517,10 @@ fn trace_does_not_change_the_outcome() {
     }
 }
 
-/// A run whose backend fails returns the same error traced and untraced,
-/// whatever its oracle does after the failure. A traced run is observed, so it
-/// stops at the end of the iteration that recorded the failure, while an
-/// untraced run without an observer goes on to the optimizer's end; with an
-/// oracle that stops calling its planner once the run's slot holds a failure,
-/// as the oracles of `polypus-evaluation` do, both make the same calls to the
-/// backend.
+/// A run whose backend fails returns the same error, and makes the same calls
+/// to the backend, traced and untraced, whatever its oracle does after the
+/// failure: every run is observed, so it stops at the end of the iteration that
+/// recorded the failure, even with an oracle that keeps calling its planner.
 #[test]
 fn trace_keeps_the_error_and_the_backend_calls_of_a_failed_run() {
     let method = |label: &str| match label {
@@ -541,20 +541,11 @@ fn trace_keeps_the_error_and_the_backend_calls_of_a_failed_run() {
             stops,
             "{label}: the same error and the same calls to the backend"
         );
-        let (error, calls) = run_failing(PlannerFactory, method(label), 3, None);
-        // The failure is not the end of the run: untraced, an oracle that keeps
-        // calling its planner makes more calls after it, except under Adam,
-        // which stops at once, since the batch's `NaN`s make its gradient
-        // non-finite.
+        let keeps_calling = run_failing(PlannerFactory, method(label), 3, None);
         assert_eq!(
-            calls.len() > stops.1.len(),
-            label != "adam",
-            "{label}: whether the run has batches after the one that failed"
-        );
-        assert_eq!(
-            run_failing(PlannerFactory, method(label), 3, traced(label)).0,
-            error,
-            "{label}: the same error from an oracle that keeps calling its planner"
+            run_failing(PlannerFactory, method(label), 3, traced(label)),
+            keeps_calling,
+            "{label}: the same error and calls from an oracle that keeps calling its planner"
         );
     }
 }

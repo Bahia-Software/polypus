@@ -6,10 +6,13 @@ use std::time::Instant;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use pyo3::{PyTraverseError, PyVisit};
 
 use crate::infrastructure::Counts;
-use crate::orchestration::{FinalEvaluation, OracleError, TrainOutcome};
-use polypus_optimizers::OptimizationOutcome;
+use crate::orchestration::{FinalEvaluation, OracleError, TrainFailure, TrainOutcome};
+
+use super::partial::with_partial_result;
+use polypus_optimizers::{OptimizationOutcome, StopReason};
 
 /// Result of [`run_quantum_circuit`]: the measurement counts plus the run
 /// manifest that lets a run be logged and replayed (contract C-7).
@@ -173,11 +176,20 @@ pub struct TrainResult {
     /// allocation/log stream. Mirrors [`RunResult::id`].
     #[pyo3(get)]
     pub id: String,
+    /// Whether the run did not complete: it failed, was interrupted or stopped
+    /// at the walltime (`stop_reason` `"failed"`, `"interrupted"` or
+    /// `"walltime"`, #436).
+    #[pyo3(get)]
+    pub interrupted: bool,
+    /// The exception that ended the run, for the result its `partial_result`
+    /// holds; `None` for a run that did not fail (#436).
+    #[pyo3(get)]
+    pub error: Option<Py<PyAny>>,
 }
 
 #[pymethods]
 impl TrainResult {
-    fn __repr__(&self) -> String {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         // Unchanged without `final_shots`; with it, the final value after the
         // best and the final point after the best one.
         let final_fitness = self
@@ -187,10 +199,27 @@ impl TrainResult {
             .final_params
             .as_ref()
             .map_or(String::new(), |params| format!(", final_params={params:?}"));
-        format!(
+        // Unchanged for a run that ended with its optimizer.
+        let interrupted = if self.interrupted {
+            ", interrupted=True"
+        } else {
+            ""
+        };
+        // An error whose `repr` raises is shown by its class.
+        let error = match &self.error {
+            Some(error) => {
+                let error = error.bind(py);
+                match error.repr() {
+                    Ok(shown) => format!(", error={shown}"),
+                    Err(_) => format!(", error=<{}>", error.get_type().qualname()?),
+                }
+            }
+            None => String::new(),
+        };
+        Ok(format!(
             "TrainResult(id={:?}, best_fitness={}{final_fitness}, iterations_run={}, \
-             converged={}, stop_reason={:?}, n_evaluations={}, seed={}, best_params={:?}\
-             {final_params})",
+             converged={}, stop_reason={:?}{interrupted}{error}, n_evaluations={}, seed={}, \
+             best_params={:?}{final_params})",
             self.id,
             self.best_fitness,
             self.iterations_run,
@@ -199,7 +228,13 @@ impl TrainResult {
             self.n_evaluations,
             self.seed,
             self.best_params
-        )
+        ))
+    }
+
+    /// The garbage collector's traversal: `error`, whose `partial_result` is
+    /// this result, is the one Python object a `TrainResult` holds.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(self.error.as_ref())
     }
 }
 
@@ -218,27 +253,43 @@ fn outcome_to_train_result(
     seed: u64,
     id: String,
 ) -> PyResult<Py<PyAny>> {
+    Py::new(
+        py,
+        train_result(outcome, final_evaluation, n_evaluations, seed, id),
+    )
+    .map(|result| result.into_any())
+}
+
+/// The [`TrainResult`] of `outcome`, with no `error`.
+pub(super) fn train_result(
+    outcome: OptimizationOutcome,
+    final_evaluation: Option<FinalEvaluation>,
+    n_evaluations: u64,
+    seed: u64,
+    id: String,
+) -> TrainResult {
     let (final_params, final_fitness) = match final_evaluation {
         Some(evaluation) => (Some(evaluation.params), Some(evaluation.fitness)),
         None => (None, None),
     };
-    Py::new(
-        py,
-        TrainResult {
-            best_params: outcome.best_params,
-            best_fitness: outcome.best_fitness,
-            iterations_run: outcome.iterations_run,
-            converged: outcome.converged,
-            fitness_history: outcome.fitness_history,
-            stop_reason: outcome.stop_reason.as_str(),
-            n_evaluations,
-            final_params,
-            final_fitness,
-            seed,
-            id,
-        },
-    )
-    .map(|result| result.into_any())
+    TrainResult {
+        best_params: outcome.best_params,
+        best_fitness: outcome.best_fitness,
+        iterations_run: outcome.iterations_run,
+        converged: outcome.converged,
+        fitness_history: outcome.fitness_history,
+        stop_reason: outcome.stop_reason.as_str(),
+        interrupted: matches!(
+            outcome.stop_reason,
+            StopReason::Failed | StopReason::Interrupted | StopReason::Walltime
+        ),
+        error: None,
+        n_evaluations,
+        final_params,
+        final_fitness,
+        seed,
+        id,
+    }
 }
 
 /// Announce the start of a training run at the default log level.
@@ -285,9 +336,13 @@ pub(super) fn log_training_start(
 /// of values or a non-finite gradient, a failure of the run's evaluation that
 /// is raised as `polypus.EvaluationError`; [`OracleError::Evaluation`]
 /// re-raises the oracle's recorded failure with its original class preserved.
+///
+/// Every error carries `partial_result` (#436): the [`TrainResult`] of what the
+/// run had reached before it failed ([`TrainFailure::partial`]), or `None`
+/// ([`with_partial_result`]).
 pub(super) fn finish_optimization(
     py: Python<'_>,
-    result: Result<TrainOutcome, OracleError>,
+    result: Result<TrainOutcome, TrainFailure>,
     seed: u64,
     id: String,
     start: Instant,
@@ -298,33 +353,10 @@ pub(super) fn finish_optimization(
             outcome.final_evaluation,
             outcome.n_evaluations,
         ),
-        Err(OracleError::Evaluation(boxed)) => {
-            // The oracle boxed an `EvaluationError` into the type-erased slot
-            // (the scheduler crate is pyo3-free); recover it to re-raise with its
-            // original Python class preserved. The slot only ever holds an
-            // `EvaluationError`, so the downcast fails only in an impossible case,
-            // where we still surface a typed evaluation error rather than panic.
-            return Err(
-                match boxed.downcast::<crate::evaluation::EvaluationError>() {
-                    Ok(eval_err) => crate::exceptions::evaluation_error_to_pyerr(*eval_err),
-                    Err(other) => crate::exceptions::EvaluationError::new_err(other.to_string()),
-                },
-            );
-        }
-        Err(OracleError::Config(
-            oracle_err @ (polypus_optimizers::OptimizerError::OracleLengthMismatch { .. }
-            | polypus_optimizers::OptimizerError::NonFiniteGradient { .. }),
-        )) => {
-            log::error!("run {id}: evaluation failed: {oracle_err}");
-            return Err(crate::exceptions::EvaluationError::new_err(
-                oracle_err.to_string(),
-            ));
-        }
-        Err(OracleError::Config(config_err)) => {
-            log::error!("run {id}: optimizer rejected the configuration: {config_err}");
-            return Err(crate::exceptions::configuration_error(
-                config_err.to_string(),
-            ));
+        Err(failure) => {
+            let TrainFailure { error, partial, .. } = failure;
+            let error = run_error(error, &id);
+            return Err(with_partial_result(py, error, partial, seed, id));
         }
     };
     let final_fitness = final_evaluation
@@ -343,6 +375,35 @@ pub(super) fn finish_optimization(
     outcome_to_train_result(py, outcome, final_evaluation, n_evaluations, seed, id)
 }
 
+/// The Python error of a run that failed with `error`, logged when nothing
+/// logged it where it happened.
+fn run_error(error: OracleError, id: &str) -> PyErr {
+    match error {
+        OracleError::Evaluation(boxed) => {
+            // The oracle boxed an `EvaluationError` into the type-erased slot
+            // (the scheduler crate is pyo3-free); recover it to re-raise with its
+            // original Python class preserved. The slot only ever holds an
+            // `EvaluationError`, so the downcast fails only in an impossible case,
+            // where we still surface a typed evaluation error rather than panic.
+            match boxed.downcast::<crate::evaluation::EvaluationError>() {
+                Ok(eval_err) => crate::exceptions::evaluation_error_to_pyerr(*eval_err),
+                Err(other) => crate::exceptions::EvaluationError::new_err(other.to_string()),
+            }
+        }
+        OracleError::Config(
+            oracle_err @ (polypus_optimizers::OptimizerError::OracleLengthMismatch { .. }
+            | polypus_optimizers::OptimizerError::NonFiniteGradient { .. }),
+        ) => {
+            log::error!("run {id}: evaluation failed: {oracle_err}");
+            crate::exceptions::EvaluationError::new_err(oracle_err.to_string())
+        }
+        OracleError::Config(config_err) => {
+            log::error!("run {id}: optimizer rejected the configuration: {config_err}");
+            crate::exceptions::configuration_error(config_err.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,12 +417,13 @@ mod tests {
         let err = Python::attach(|py| {
             finish_optimization(
                 py,
-                Err(OracleError::Config(
-                    polypus_optimizers::OptimizerError::InvalidConfig {
+                Err(
+                    OracleError::Config(polypus_optimizers::OptimizerError::InvalidConfig {
                         parameter: "population_size",
                         reason: "must be at least 4, got 3".to_string(),
-                    },
-                )),
+                    })
+                    .into(),
+                ),
                 0,
                 "run".to_string(),
                 Instant::now(),
@@ -369,6 +431,11 @@ mod tests {
             .expect_err("a rejected configuration is an error")
         });
         crate::exceptions::tests::assert_configuration_error(&err, "must be at least 4, got 3");
+        // Nothing ran, so there is nothing to give back (#436).
+        Python::attach(|py| {
+            let partial = err.value(py).getattr("partial_result").unwrap();
+            assert!(partial.is_none());
+        });
     }
 
     /// An oracle that returned the wrong number of values or a non-finite
@@ -396,7 +463,7 @@ mod tests {
             Python::attach(|py| {
                 let err = finish_optimization(
                     py,
-                    Err(OracleError::Config(failure)),
+                    Err(OracleError::Config(failure).into()),
                     0,
                     "run".to_string(),
                     Instant::now(),

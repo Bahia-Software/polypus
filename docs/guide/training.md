@@ -40,8 +40,9 @@ Optimizers **maximise** the fitness. For a minimisation problem, return the nega
 | `final_shots` | Optional shots per circuit for one last batch that re-evaluates the best candidates after the optimizer stops: an integer `>= 1`. See [Final re-evaluation](#final-re-evaluation). |
 | `callback` | Keyword-only. Optional callable, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run. See [Watching and stopping a run](#watching-and-stopping-a-run). |
 | `trace` | Keyword-only. Optional path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12). See [Tracing the calls of a run](#tracing-the-calls-of-a-run). |
+| `on_failure` | Keyword-only. `"raise"` (default) or `"return"`: whether a run that fails raises its error or returns what it had reached. See [When a run fails](#when-a-run-fails). |
 
-Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or without a `callback`. An exception raised by `expectation_function`, by the `ask()` or `tell()` of an [external optimizer](#external-optimizers), or by a `callback`, propagates as itself.
+Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or without a `callback`. An exception raised by `expectation_function`, by the `ask()` or `tell()` of an [external optimizer](#external-optimizers), or by a `callback`, propagates as itself. Either way the error carries what the run had reached, in `partial_result`.
 
 ## The result
 
@@ -54,14 +55,32 @@ Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or w
 | `iterations_run` | Iterations actually run, early stopping included |
 | `fitness_history` | `list[float]`, the convergence curve: the best fitness so far after each iteration run, so it never decreases and has `iterations_run` entries. It ends at `best_fitness`, except when a gradient-free optimizer trains on minibatches: its curve holds the minibatch estimates it steered by, while `best_fitness` is re-scored on the whole training set |
 | `converged` | Whether the convergence criterion was met |
-| `stop_reason` | What ended the run: `"iteration_budget"` (`generations`, `max_iters` or `sweeps` used up), `"evaluation_budget"` (L-SHADE's budget, `External`'s `max_evaluations`), `"fitness_tolerance"` (the best fitness stagnated: DE, SHADE, L-SHADE, CMA-ES, Adam, Rotosolve), `"parameter_tolerance"` (PSO's swarm collapsed), `"degenerate"` (CMA-ES's search distribution degenerated), `"optimizer_finished"` (`External`'s `ask()` proposed nothing) or `"callback"` |
+| `stop_reason` | What ended the run: `"iteration_budget"` (`generations`, `max_iters` or `sweeps` used up), `"evaluation_budget"` (L-SHADE's budget, `External`'s `max_evaluations`), `"fitness_tolerance"` (the best fitness stagnated: DE, SHADE, L-SHADE, CMA-ES, Adam, Rotosolve), `"parameter_tolerance"` (PSO's swarm collapsed), `"degenerate"` (CMA-ES's search distribution degenerated), `"optimizer_finished"` (`External`'s `ask()` proposed nothing), `"callback"`, or, for the result of a run that failed, `"failed"` or `"interrupted"` (Ctrl+C) |
 | `n_evaluations` | Candidates scored as a fitness, counted like `TrainProgress.evaluations`, plus, when a gradient-free optimizer trains on minibatches, the re-score of `best_params` on the whole training set. The shifted circuits of an exact gradient (`Adam` in `qml.Model.fit`) and the final re-evaluation are not counted |
 | `final_params` | With `final_shots`, the re-evaluated candidate with the best value; otherwise `None` |
 | `final_fitness` | With `final_shots`, its value with `final_shots` shots; otherwise `None` |
 | `seed` | The effective seed; pass it back as `seed=...` to reproduce the run |
 | `id` | The effective run id |
+| `interrupted` | Whether the run did not complete: it failed or was interrupted (`stop_reason` `"failed"` or `"interrupted"`) |
+| `error` | For the result of a run that failed, the exception that ended it; otherwise `None` |
 
 The seed can also be pinned on the optimizer (`polypus.DE(..., seed=42)`). The `seed` argument of `train` takes precedence. The same seed also drives shot sampling, a fresh stream for every batch the run sends, so the whole run reproduces exactly: on the native backend anywhere, on Aer and CUNQA with the same `n_qpus` and resources.
+
+## When a run fails
+
+A run that fails, because the backend, `expectation_function` or a `callback` raised, or because of Ctrl+C, raises its error as before. The error carries `partial_result`: the `TrainResult` of the last iteration the run completed before the failure, as the `callback` saw it, or `None` when the failure came before the end of the first iteration. Its `best_params`, `best_fitness`, `fitness_history`, `iterations_run` and `n_evaluations` are those of that iteration; `converged` is `False`, `interrupted` is `True`, `stop_reason` is `"interrupted"` for a `KeyboardInterrupt` and `"failed"` otherwise, `error` is the error itself, and `final_params` and `final_fitness` are `None`. The values of a batch that failed are never part of it. When only the [final re-evaluation](#final-re-evaluation) fails, `partial_result` is the optimizer's result, its `converged` included, with `stop_reason` `"failed"` or `"interrupted"`.
+
+```python
+try:
+    result = polypus.train(qc, polypus.DE(), ...)
+except (Exception, KeyboardInterrupt) as error:
+    result = getattr(error, "partial_result", None)
+    if result is None:
+        raise
+    print(f"failed after {result.iterations_run} iterations: {result.error!r}")
+```
+
+Errors raised before the run starts, such as a `ValueError` for an argument, carry no `partial_result`. With `on_failure="return"`, `train` and `qml.train` return the `partial_result` instead of raising, and raise when it is `None`; any other value raises `polypus.ConfigurationError` before anything runs. Ctrl+C is returned too, so a script that runs several trainings goes on to the next one: check `result.stop_reason == "interrupted"` to stop it. An error that asks the program to end, such as `SystemExit`, is always raised. `qml.Model.fit` takes no `on_failure`, but its errors carry `partial_result` too.
 
 ## Cost functions
 
@@ -614,7 +633,7 @@ result.final_fitness  # its value with 4096 shots
 
 `final_params` is the candidate with the highest re-evaluated value, `best_params` on a tie. Re-evaluating the best few candidates of a population, as Novák et al. recommend, lets the run pick one whose value with many shots beats `best_params`, which may have come first only by its noise. `final_fitness` is then the highest of a few fresh estimates, so it is still slightly optimistic, though far less than `best_fitness`, the highest of the whole run; when `best_params` is re-evaluated alone, it has no bias. `best_params`, `best_fitness` and `fitness_history` remain what the optimizer found: a seeded run sends the same batches with and without `final_shots`, and then the final batch. Without it, `final_params` and `final_fitness` are `None`.
 
-`final_shots` must be an integer `>= 1`, checked before anything runs: `0` raises `ValueError`, and a value that is not an integer, such as `4096.0` or `True`, raises `TypeError`, as it does for `shots`. `qml.train` and `qml.Model.fit` take it as a keyword argument and run every training circuit of each candidate with those shots, every training sample even with `fit`'s `batch_size`; `fit` refuses it with `exact=True`, which uses no shots. The batch holds at most five candidates, so it costs up to `5 × final_shots` shots per training circuit. It is sent once the optimizer has stopped, whether by its budget or its early stop, but not after an error or Ctrl+C. It is the run's last batch, so it gets a sampling stream of its own, like every batch (contract C-7): its values are independent of the training's, and a seeded run still reproduces them. With `infrastructure="cunqa"`, the walltime warning does not count it, so leave time for it in `walltime`; if the QPUs are released first, the batch fails like any other and `train` raises. The run logs `best_params` and `best_fitness` before the batch (at `INFO`) and again as a warning if it fails, so the optimizer's result can still be read from the log.
+`final_shots` must be an integer `>= 1`, checked before anything runs: `0` raises `ValueError`, and a value that is not an integer, such as `4096.0` or `True`, raises `TypeError`, as it does for `shots`. `qml.train` and `qml.Model.fit` take it as a keyword argument and run every training circuit of each candidate with those shots, every training sample even with `fit`'s `batch_size`; `fit` refuses it with `exact=True`, which uses no shots. The batch holds at most five candidates, so it costs up to `5 × final_shots` shots per training circuit. It is sent once the optimizer has stopped, whether by its budget or its early stop, but not after an error or Ctrl+C. It is the run's last batch, so it gets a sampling stream of its own, like every batch (contract C-7): its values are independent of the training's, and a seeded run still reproduces them. With `infrastructure="cunqa"`, the walltime warning does not count it, so leave time for it in `walltime`; if the QPUs are released first, the batch fails like any other and `train` raises, with the optimizer's result in the error's `partial_result` (see [When a run fails](#when-a-run-fails)). The run logs `best_params` and `best_fitness` before the batch (at `INFO`) and again as a warning if it fails.
 
 **References.**
 
@@ -674,7 +693,7 @@ An iteration is a generation of `DE`, `PSO` and `CMAES` (counted across `CMAES` 
 
 `evaluations` counts the candidates the optimizer has had scored, each candidate of each batch once, including the point an exact gradient measures in its own batch (`Adam` in `qml.Model.fit`). The shifted circuits of that gradient, the calls of `QNG`'s `variance_function` and the final re-evaluation are not counted. In `train` a candidate is one circuit; in `qml.train` and `qml.Model.fit` it is one circuit per training sample. With `batch_size` in `qml.Model.fit`, `best_fitness` is the minibatch estimate the optimizer steers by, except for `Adam`, which tracks its best on the whole training set.
 
-An exception raised in the callback propagates as itself, `KeyboardInterrupt` included, and the run returns no result and sends no final re-evaluation. A `callback` that is neither callable nor `None` raises `TypeError` before anything runs. A callback that never stops the run leaves its result unchanged: a seeded run returns the same `TrainResult` with and without it.
+An exception raised in the callback propagates as itself, `KeyboardInterrupt` included: the run sends no final re-evaluation, and the error's `partial_result` holds the iteration the callback was called for (see [When a run fails](#when-a-run-fails)). A `callback` that is neither callable nor `None` raises `TypeError` before anything runs. A callback that never stops the run leaves its result unchanged: a seeded run returns the same `TrainResult` with and without it.
 
 ## Tracing the calls of a run
 
@@ -734,8 +753,8 @@ The `status` of the `end` line says how the run ended:
 | `status` | The run |
 |---|---|
 | `"ok"` | returned its result |
-| `"error"` | raised an exception, even before its first batch |
-| `"cancelled"` | was interrupted, as by Ctrl+C (`KeyboardInterrupt`) |
+| `"error"` | raised an exception, even before its first batch, or failed and returned its `partial_result` (`on_failure="return"`) |
+| `"cancelled"` | was interrupted, as by Ctrl+C (`KeyboardInterrupt`), whether it raised or returned its `partial_result` |
 | `"aborted"` | ended without closing its trace, so how it ended is unknown |
 
 A trace without an `end` line was cut short: its process was killed, or writing the trace failed, and the run then logged one warning (`call trace stopped`) and went on untraced. The lines written whole can still be read, up to the first that is not valid JSON.

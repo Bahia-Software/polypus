@@ -1275,6 +1275,9 @@ impl Model {
     ///   (`converged=False`), and the `final_shots` batch is still sent. With
     ///   `batch_size`, its `best_fitness` is a minibatch estimate, except for
     ///   Adam.
+    /// - **A run that fails** raises its error, which carries `partial_result`,
+    ///   the `TrainResult` of the last iteration the run completed, or `None`,
+    ///   as in `polypus.train` (#436).
     /// - **Execution** takes the arguments of `polypus.train`. `backend=None`
     ///   is the native simulator on `infrastructure="local"` and Aer otherwise
     ///   (CUNQA's QPUs run Aer); an explicit `backend` wins. `seed` drives the
