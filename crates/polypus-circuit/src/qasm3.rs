@@ -480,9 +480,9 @@ pub(crate) fn write_qasm3(
     let (gates, exprs, params) = match bound {
         Some(values) => {
             concrete = circuit.assign_parameters(values)?;
-            (&concrete.gates, &no_exprs, Vec::new())
+            (concrete.gates(), &no_exprs, Vec::new())
         }
-        None => (&circuit.gates, &circuit.exprs, circuit.param_names()),
+        None => (circuit.gates(), &circuit.exprs, circuit.param_names()),
     };
     let num_qubits = circuit.num_qubits;
     let num_clbits = circuit.clbits_width();

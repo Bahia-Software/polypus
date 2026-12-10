@@ -74,8 +74,10 @@ pub enum BoundCircuit {
 
 impl BoundCircuit {
     /// Cheap copy. Only the `Foreign` variant needs any provider machinery
-    /// (delegated to [`ForeignCircuit::clone_boxed`], e.g. a GIL-held ref-count
-    /// bump for Qiskit); the `Native` and `Qasm2` variants are plain Rust clones.
+    /// (delegated to [`ForeignCircuit::clone_boxed`]); the `Native` and `Qasm2`
+    /// variants are plain Rust clones, and a `Native` clone shares the
+    /// circuit's instruction list rather than copying it (see
+    /// [`ConcreteCircuit`]), so it costs the same whatever the circuit's size.
     pub fn duplicate(&self) -> BoundCircuit {
         match self {
             BoundCircuit::Native(circuit) => BoundCircuit::Native(circuit.clone()),
@@ -114,7 +116,8 @@ impl BoundCircuit {
         // A guaranteed no-op transpiler changes nothing, so skip the parse →
         // transpile → re-emit round trip (Qasm2) and the trait-dispatch clone
         // (Native) entirely, keeping only the cheap representation-preserving
-        // copy. `Foreign` is already a passthrough via `duplicate`.
+        // copy (a `Native` one shares the instruction list). `Foreign` is
+        // already a passthrough via `duplicate`.
         if transpiler.is_identity() {
             return match self {
                 BoundCircuit::Native(cc) => BoundCircuit::Native(cc.clone()),
@@ -265,6 +268,101 @@ mod tests {
         {
             BoundCircuit::Qasm2(text) => assert_eq!(text, original),
             _ => panic!("expected the original Qasm2 variant"),
+        }
+    }
+
+    /// The planner `duplicate`s every bound circuit for every wave, and the
+    /// Python-backed backends pass each one through an identity transpile:
+    /// neither copies a native circuit's instruction list (#430).
+    #[test]
+    fn duplicate_and_identity_transpile_share_a_native_gate_list() {
+        let native = BoundCircuit::Native(
+            ParameterizedCircuit::new(2)
+                .h(0)
+                .cx(0, 1)
+                .measure_all()
+                .assign_parameters(&[])
+                .unwrap(),
+        );
+        let gates = |circuit: &BoundCircuit| match circuit {
+            BoundCircuit::Native(cc) => cc.gates().as_ptr(),
+            _ => panic!("expected the Native variant"),
+        };
+        assert!(std::ptr::eq(gates(&native), gates(&native.duplicate())));
+        let transpiled = native.transpiled(&IdentityTranspiler, &TranspileOptions::default());
+        assert!(std::ptr::eq(gates(&native), gates(&transpiled)));
+    }
+
+    /// Timings for #430: what the planner's per-wave `duplicate()` of a whole
+    /// wave costs now that a native clone shares its instruction list,
+    /// against the copy of the list it made before (rebuilt here with
+    /// `to_vec`). Assertion-free; run with
+    /// ```text
+    /// cargo test --release -p polypus-backend circuit::tests::bench_duplicate_a_wave \
+    ///   -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "perf micro-benchmark: prints timings, run explicitly with --ignored --nocapture"]
+    fn bench_duplicate_a_wave() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // `bench_batching.py`'s two ansatzes: 8 qubits and 23 instructions,
+        // and the deep narrow one (4 qubits, 200 layers of 11).
+        let layered = |qubits: usize, layers: usize| {
+            let mut qc = ParameterizedCircuit::new(qubits);
+            for _ in 0..layers {
+                for q in 0..qubits {
+                    qc = qc.ry(q, 0.1);
+                }
+                for q in 0..qubits - 1 {
+                    qc = qc.cx(q, q + 1);
+                }
+                for q in 0..qubits {
+                    qc = qc.rz(q, 0.2);
+                }
+            }
+            qc.measure_all().assign_parameters(&[]).unwrap()
+        };
+        for (name, circuit, wave) in [
+            ("8q x 1 layer, wave of 32", layered(8, 1), 32),
+            ("4q x 200 layers, wave of 64", layered(4, 200), 64),
+        ] {
+            let batch: Vec<BoundCircuit> = (0..wave)
+                .map(|_| BoundCircuit::Native(circuit.clone()))
+                .collect();
+            let time = |copy: bool| {
+                let rounds = 2000;
+                let start = Instant::now();
+                for _ in 0..rounds {
+                    let duplicated: Vec<BoundCircuit> = if copy {
+                        batch
+                            .iter()
+                            .map(|qc| match qc {
+                                BoundCircuit::Native(cc) => {
+                                    BoundCircuit::Native(ConcreteCircuit::new_unchecked(
+                                        cc.num_qubits(),
+                                        cc.gates().to_vec(),
+                                    ))
+                                }
+                                other => other.duplicate(),
+                            })
+                            .collect()
+                    } else {
+                        batch.iter().map(BoundCircuit::duplicate).collect()
+                    };
+                    black_box(duplicated);
+                }
+                start.elapsed().as_secs_f64() / rounds as f64 * 1e6
+            };
+            time(true);
+            time(false);
+            let (copied, shared) = (time(true), time(false));
+            println!(
+                "{name} ({} instructions each): copying the lists {copied:9.2} us/wave, \
+                 sharing them {shared:7.2} us/wave",
+                circuit.gates().len()
+            );
         }
     }
 }
