@@ -94,8 +94,10 @@ class TestShorOrderFinding:
             shor_order_finding(*args)
 
     @pytest.mark.parametrize("args", [(-7, 15), (7, -15), (7, 2**64), (7, 15, -1)])
-    def test_out_of_range_integers_raise_overflow_error(self, args):
+    def test_out_of_range_integers_raise_value_error(self, args):
+        import polypus
         from polypus.circuits.templates import shor_order_finding
 
-        with pytest.raises(OverflowError):
+        with pytest.raises(ValueError, match="must be") as err:
             shor_order_finding(*args)
+        assert not isinstance(err.value, polypus.ConfigurationError)

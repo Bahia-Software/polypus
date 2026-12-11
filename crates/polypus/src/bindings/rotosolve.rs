@@ -1,5 +1,7 @@
 use pyo3::prelude::*;
 
+use super::extract::{optional_setting, setting, UnsignedArg};
+
 /// Rotosolve optimizer configuration: Ostaszewski, Grant and Benedetti's
 /// closed-form coordinate update, with the value reuse of Nakanishi, Fujii and
 /// Todo.
@@ -26,16 +28,21 @@ use pyo3::prelude::*;
 /// by less than `tolerance`, or after `sweeps` sweeps. The settings are
 /// validated when `train`/`qml.train` starts, before any circuit runs: an
 /// invalid one raises `ValueError` (contract C-5).
+///
+/// Its integer settings are integers from 0 to their type's largest value
+/// (2³² − 1, 2⁶⁴ − 1 for `seed`), checked whenever they are passed or set:
+/// another one raises `polypus.ConfigurationError` (a `ValueError`) naming it,
+/// and a value that is not an integer (a `bool`, NumPy's `bool_` or a `float`
+/// too) `TypeError` (contract C-11, **Builder integers**). A setting's own
+/// minimum, where it has one, is checked when `train` starts (contract C-5).
 #[pyclass(module = "polypus")]
 pub struct Rotosolve {
     /// Sweeps at most, each one step per parameter. At least 1.
-    #[pyo3(get, set)]
     pub sweeps: u32,
     /// Steps between measurements of the current point, at least 1. Defaults
     /// to 5: the first step and every fifth after it send three circuits
     /// instead of two. `1` measures the point on every step, as plain
     /// Rotosolve does.
-    #[pyo3(get, set)]
     pub reevaluate_every: u32,
     /// The least improvement of the best measured fitness over a sweep that
     /// counts as progress, in the objective's units, finite and `>= 0`.
@@ -44,34 +51,96 @@ pub struct Rotosolve {
     pub tolerance: f64,
     /// Consecutive sweeps without progress that stop the run, at least 1.
     /// Defaults to 2.
-    #[pyo3(get, set)]
     pub patience: u32,
     /// Optional RNG seed pinned on the optimizer object. Consumed by
     /// `train`/`qml.train` per the precedence rule (contract C-7): the explicit
     /// `seed` kwarg passed to the call wins; this field is the fallback; a fresh
     /// OS-entropy value is used when neither is set. It only draws the
     /// starting point. `None` by default.
-    #[pyo3(get, set)]
     pub seed: Option<u64>,
 }
 
 #[pymethods]
 impl Rotosolve {
     #[new]
-    #[pyo3(signature = (sweeps = 10, reevaluate_every = 5, tolerance = 0.01, patience = 2, seed = None))]
-    pub fn new(
-        sweeps: u32,
-        reevaluate_every: u32,
+    #[pyo3(
+        signature = (sweeps = UnsignedArg::of(10), reevaluate_every = UnsignedArg::of(5), tolerance = 0.01, patience = UnsignedArg::of(2), seed = None),
+        text_signature = "(sweeps=10, reevaluate_every=5, tolerance=0.01, patience=2, seed=None)"
+    )]
+    pub(crate) fn new(
+        sweeps: UnsignedArg<u32>,
+        reevaluate_every: UnsignedArg<u32>,
         tolerance: f64,
-        patience: u32,
-        seed: Option<u64>,
-    ) -> Self {
-        Rotosolve {
+        patience: UnsignedArg<u32>,
+        seed: Option<UnsignedArg<u64>>,
+    ) -> PyResult<Self> {
+        let sweeps = setting("sweeps", &sweeps, u32::MAX)?;
+        let reevaluate_every = setting("reevaluate_every", &reevaluate_every, u32::MAX)?;
+        let patience = setting("patience", &patience, u32::MAX)?;
+        let seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
+        Ok(Rotosolve {
             sweeps,
             reevaluate_every,
             tolerance,
             patience,
             seed,
-        }
+        })
+    }
+
+    /// Sweeps at most, each one step per parameter: an integer up to 2³² − 1;
+    /// at least 1, checked when `train` starts.
+    #[getter]
+    fn sweeps(&self) -> u32 {
+        self.sweeps
+    }
+
+    #[setter]
+    fn set_sweeps(&mut self, sweeps: UnsignedArg<u32>) -> PyResult<()> {
+        self.sweeps = setting("sweeps", &sweeps, u32::MAX)?;
+        Ok(())
+    }
+
+    /// Steps between measurements of the current point, an integer up to
+    /// 2³² − 1; at least 1, checked when `train` starts. Defaults to 5: the
+    /// first step and every fifth after it send three circuits instead of two.
+    /// `1` measures the point on every step, as plain Rotosolve does.
+    #[getter]
+    fn reevaluate_every(&self) -> u32 {
+        self.reevaluate_every
+    }
+
+    #[setter]
+    fn set_reevaluate_every(&mut self, reevaluate_every: UnsignedArg<u32>) -> PyResult<()> {
+        self.reevaluate_every = setting("reevaluate_every", &reevaluate_every, u32::MAX)?;
+        Ok(())
+    }
+
+    /// Consecutive sweeps without progress that stop the run, an integer up
+    /// to 2³² − 1; at least 1, checked when `train` starts. Defaults to 2.
+    #[getter]
+    fn patience(&self) -> u32 {
+        self.patience
+    }
+
+    #[setter]
+    fn set_patience(&mut self, patience: UnsignedArg<u32>) -> PyResult<()> {
+        self.patience = setting("patience", &patience, u32::MAX)?;
+        Ok(())
+    }
+
+    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
+    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
+    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
+    /// this field is the fallback; a fresh OS-entropy value is used when
+    /// neither is set. It only draws the starting point. `None` by default.
+    #[getter]
+    fn seed(&self) -> Option<u64> {
+        self.seed
+    }
+
+    #[setter]
+    fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
+        self.seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
+        Ok(())
     }
 }

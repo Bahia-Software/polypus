@@ -270,14 +270,19 @@ class TestFactor:
         with pytest.raises(ValueError, match="counting_qubits"):
             factor(n, counting_qubits=counting_qubits, seed=3, **NATIVE)
 
-    def test_shots_beyond_what_a_run_takes_raise_overflow_error(self):
+    def test_shots_beyond_what_a_run_takes_raise_value_error(self):
         # A run takes fewer than 2**32 shots; 22 is split without a circuit.
-        with pytest.raises(OverflowError, match="shots"):
+        with pytest.raises(
+            ValueError, match=r"^shots must be below 2\*\*32, got 4294967296$"
+        ):
             factor(22, shots=2**32, **NATIVE)
 
     @pytest.mark.parametrize("seed", [-1, 2**64])
-    def test_a_seed_out_of_range_raises_overflow_error(self, seed):
-        with pytest.raises(OverflowError):
+    def test_a_seed_out_of_range_raises_value_error(self, seed):
+        with pytest.raises(
+            ValueError,
+            match=rf"^seed must be between 0 and 2\*\*64 - 1, got {seed}$",
+        ):
             factor(15, seed=seed, **NATIVE)
 
     @pytest.mark.parametrize(

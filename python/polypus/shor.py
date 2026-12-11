@@ -144,7 +144,7 @@ def factor(
     counting_qubits = _optional_integer(counting_qubits, "counting_qubits")
     seed = _optional_integer(seed, "seed")
     if seed is not None and not 0 <= seed < 1 << 64:
-        raise OverflowError(f"seed must be between 0 and 2**64 - 1, got {seed}")
+        raise ValueError(f"seed must be between 0 and 2**64 - 1, got {seed}")
     if not 4 <= n < _MAX_MODULUS:
         raise ValueError(f"n must be between 4 and 2**24 - 1, got {n}")
     if _is_prime(n):
@@ -152,7 +152,7 @@ def factor(
     if shots < 1:
         raise ValueError(f"shots must be at least 1, got {shots}")
     if shots >= 1 << 32:
-        raise OverflowError(f"shots must be below 2**32, got {shots}")
+        raise ValueError(f"shots must be below 2**32, got {shots}")
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
     if a is not None and not 2 <= a < n:
