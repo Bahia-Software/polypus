@@ -1,21 +1,28 @@
 //! In-place gate-application kernels.
 //!
 //! Every kernel rewrites the amplitude buffer in place — no per-gate
-//! allocation. They share one trick: enumerating the `2^(n-1)` (or `2^(n-2)`)
-//! sub-states of the *untouched* qubits via **bit insertion**, which yields the
-//! disjoint groups of amplitudes a gate mixes.
+//! allocation.
 //!
-//! For a single-qubit gate on target `t`, iterating `g ∈ [0, 2^(n-1))` and
-//! forming
+//! A gate on qubit `t` mixes amplitude `i` (bit `t` clear) with `i | 1 << t`.
+//! In memory those pairs have a fixed shape: cut the buffer into chunks of
+//! `2^(t+1)` amplitudes, and the lower half of each chunk (bit `t` clear) pairs
+//! element by element with its upper half (bit `t` set). The dense kernels walk
+//! exactly that shape, with `split_at_mut` (and `chunks_exact_mut` on the three
+//! lowest bits):
 //!
 //! ```text
-//! low = (1 << t) − 1
-//! i0  = (g & low) | ((g & !low) << 1)   // bit t cleared
-//! i1  = i0 | (1 << t)                   // bit t set
+//! chunk = 2^(t+1) amplitudes:  [ lower: bit t = 0 | upper: bit t = 1 ]
+//!                                lower[k] pairs with upper[k]
 //! ```
 //!
-//! visits every amplitude pair `(i0, i1)` exactly once. Because the pairs are
-//! disjoint, the loop is embarrassingly parallel.
+//! A two-qubit gate on bits `lo < hi` cuts twice: each half of a `2^(hi+1)`
+//! chunk into sub-chunks of `2^(lo+1)`, each split again, which leaves four
+//! equal slices — one per value of `(bit hi, bit lo)` — whose `k`-th elements
+//! are one group of four. The pairs (or quadruples) are disjoint slices, so
+//! every amplitude is visited exactly once and the work is embarrassingly
+//! parallel. On the three lowest bits those chunks are a few amplitudes long,
+//! so there their length is a compile-time constant, which lets the compiler
+//! walk them as fixed-size blocks instead of cutting each one out at run time.
 //!
 //! Five families:
 //! - **dense 1-qubit** ([`apply_1q`]): a full 2×2 matrix;
@@ -32,18 +39,25 @@
 //!   loop with the op loop inside it — is what makes that pay off; see
 //!   [`DIAGONAL_TILE`];
 //! - **controlled 1-qubit** ([`apply_controlled_1q`]): the 2×2 is applied only
-//!   to the pairs whose control bit is set, enumerated directly over the
-//!   `2^(n-2)` sub-states of the other qubits;
+//!   to the pairs whose control bit is set: of each group of four on the
+//!   control and target bits, only the two control-set slices are walked;
 //! - **dense 2-qubit** ([`apply_2q`]): a full 4×4 matrix over groups of four.
 //!
 //! When the `parallel` feature is on and `parallel` is `true`, the dense
-//! kernels distribute their outer loop across rayon. The closures share the
-//! buffer through a raw pointer; see the `SAFETY` notes for why that is sound.
+//! kernels hand those same slices to rayon (`par_chunks_mut`): a low target
+//! gives many short chunks, which rayon takes in blocks; a high one gives few
+//! long chunks, whose halves are then cut at the same offsets into pieces of
+//! their own (see `PAR_TASKS`), so no target leaves the pool idle. Each task
+//! owns its slices, so no kernel needs `unsafe`, and every element goes
+//! through the same arithmetic on either path — which is what keeps the
+//! parallel result bit for bit the sequential one (docs/ENGINEERING.md §4).
 //! Their operand and buffer-length preconditions are checked with `assert!`
-//! (not `debug_assert!`), so a violation panics in release instead of writing
-//! out of bounds.
-//! The diagonal kernels — the fused one included — instead use `par_iter_mut`,
-//! which needs no `unsafe`: each index's write depends only on that index.
+//! (not `debug_assert!`): a violation would cut chunks that do not line up
+//! with the qubits and silently compute a wrong state, so it panics, in
+//! release too.
+//! The diagonal kernels — the fused one included — use `par_iter_mut` and
+//! `par_chunks_mut` the same way: each index's write depends only on that
+//! index.
 
 use crate::C64;
 
@@ -53,117 +67,368 @@ fn combine_1q(m: &[[C64; 2]; 2], a: C64, b: C64) -> (C64, C64) {
     (m[0][0] * a + m[0][1] * b, m[1][0] * a + m[1][1] * b)
 }
 
-/// The amplitude pairs `(i0, i1)` a 2×2 update on target `t` visits, one per
-/// sub-state `g ∈ [0, count)`, as bit masks computed once so the loop body is
-/// the same branch-free arithmetic for both kernels. Built only by
-/// [`Pairs::target`] and [`Pairs::controlled`], which check the operands.
-#[derive(Clone, Copy)]
-struct Pairs {
-    count: usize,
-    /// `i0` is `g` with a zero inserted below `low` and then below `high`
-    /// (bit insertion, see the module docs), with `set` ORed in.
-    low: usize,
-    high: usize,
-    set: usize,
-    /// `1 << t`: `i1 = i0 | bit`.
-    bit: usize,
+/// Apply 2×2 matrix `m` to the pair `(a, b)` in place: the per-pair body of
+/// [`apply_1q`] and [`apply_controlled_1q`], on every path.
+#[inline]
+fn apply_2x2(m: &[[C64; 2]; 2], a: &mut C64, b: &mut C64) {
+    let (na, nb) = combine_1q(m, *a, *b);
+    *a = na;
+    *b = nb;
 }
 
-impl Pairs {
-    /// Every pair on target `t` of an `n`-qubit buffer: `2^(n-1)` of them,
-    /// only bit `t` inserted (`high` = all ones makes the second insertion a
-    /// no-op).
-    fn target(n: usize, t: usize) -> Self {
-        // Real `assert!`s, not `debug_assert!`s: the parallel path writes
-        // through a raw pointer, so these O(1) checks are what keep a bad index
-        // from being undefined behaviour in release. Callers validate first and
-        // return a typed error; reaching these is a bug.
-        assert!(t < n);
-        Pairs {
-            count: 1usize << (n - 1),
-            low: (1usize << t) - 1,
-            high: usize::MAX,
-            set: 0,
-            bit: 1usize << t,
-        }
-    }
+/// Apply 4×4 matrix `m` to the group `(a, b, c, d)` in place, given in `m`'s
+/// `[00, 01, 10, 11]` basis order: the per-group body of [`apply_2q`], on
+/// every path.
+#[inline]
+fn apply_4x4(m: &[[C64; 4]; 4], a: &mut C64, b: &mut C64, c: &mut C64, d: &mut C64) {
+    let v = [*a, *b, *c, *d];
+    let row = |r: &[C64; 4]| r[0] * v[0] + r[1] * v[1] + r[2] * v[2] + r[3] * v[3];
+    *a = row(&m[0]);
+    *b = row(&m[1]);
+    *c = row(&m[2]);
+    *d = row(&m[3]);
+}
 
-    /// Only the pairs on target `t` whose control bit `c` is set: `2^(n-2)` of
-    /// them, both fixed bits inserted as in [`two_qubit_indices`] and bit `c`
-    /// set.
-    fn controlled(n: usize, c: usize, t: usize) -> Self {
-        // See `Pairs::target`.
-        assert!(c < n && t < n && c != t);
-        let (lo, hi) = (c.min(t), c.max(t));
-        Pairs {
-            count: 1usize << (n - 2),
-            low: (1usize << lo) - 1,
-            high: (1usize << hi) - 1,
-            set: 1usize << c,
-            bit: 1usize << t,
-        }
-    }
+/// The chunks of `2 * half` amplitudes of a slice, front to back, each split
+/// into its lower and upper half; a remainder shorter than a chunk is never
+/// produced (the kernels only walk whole numbers of chunks). It is
+/// `chunks_exact_mut` followed by `split_at_mut`, minus the integer division
+/// `chunks_exact_mut` (and a `zip` of two of them) runs to size itself: the
+/// two-qubit walk starts one of these per `2 * high` chunk, which for two low
+/// bits means every few amplitudes. `half` must not be 0.
+struct Halves<'a> {
+    rest: &'a mut [C64],
+    half: usize,
+}
 
-    /// The pair for sub-state `g`.
+impl<'a> Iterator for Halves<'a> {
+    type Item = (&'a mut [C64], &'a mut [C64]);
+
     #[inline]
-    fn pair(self, g: usize) -> (usize, usize) {
-        let a = (g & self.low) | ((g & !self.low) << 1);
-        let i0 = (a & self.high) | ((a & !self.high) << 1) | self.set;
-        (i0, i0 | self.bit)
+    fn next(&mut self) -> Option<Self::Item> {
+        // `<< 1`, not `* 2`: the release profile overflow-checks `*`, and this
+        // runs once per chunk.
+        let chunk_len = self.half << 1;
+        if self.rest.len() < chunk_len {
+            return None;
+        }
+        let (chunk, rest) = std::mem::take(&mut self.rest).split_at_mut(chunk_len);
+        self.rest = rest;
+        Some(chunk.split_at_mut(self.half))
     }
 }
 
-/// Apply 2×2 matrix `m` to every pair of `pairs` on an `n`-qubit buffer: the
-/// shared body of [`apply_1q`] and [`apply_controlled_1q`].
-fn apply_pairs(data: &mut [C64], n: usize, pairs: Pairs, m: &[[C64; 2]; 2], parallel: bool) {
-    // See `Pairs::target`.
-    assert!(data.len() == 1usize << n);
-    let count = pairs.count;
+/// [`Halves`] over `block`.
+#[inline]
+fn halves(block: &mut [C64], half: usize) -> Halves<'_> {
+    Halves { rest: block, half }
+}
 
+/// Call `g(lower[k], upper[k])` for every `k` of two equal slices.
+#[inline]
+fn zip_pairs<G>(lower: &mut [C64], upper: &mut [C64], g: &G)
+where
+    G: Fn(&mut C64, &mut C64),
+{
+    for (a, b) in lower.iter_mut().zip(upper) {
+        g(a, b);
+    }
+}
+
+/// Call `g(s00[k], s01[k], s10[k], s11[k])` for every `k` of four equal slices.
+/// By index over slices cut to one length, rather than a `zip` of four: a
+/// kernel that reads two of the four (the controlled one) then costs nothing
+/// for the other two.
+#[inline]
+fn zip_quads<G>(s00: &mut [C64], s01: &mut [C64], s10: &mut [C64], s11: &mut [C64], g: &G)
+where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64),
+{
+    let len = s00.len();
+    let (s01, s10, s11) = (&mut s01[..len], &mut s10[..len], &mut s11[..len]);
+    for k in 0..len {
+        g(&mut s00[k], &mut s01[k], &mut s10[k], &mut s11[k]);
+    }
+}
+
+/// [`for_each_pair`] for a half of `HALF` amplitudes known at compile time
+/// (`CHUNK` = `2 * HALF`), so that the short halves of the lowest bits are
+/// walked as fixed-length blocks rather than cut out one chunk at a time.
+#[inline]
+fn pairs_of<const HALF: usize, const CHUNK: usize, G>(block: &mut [C64], g: &G)
+where
+    G: Fn(&mut C64, &mut C64),
+{
+    const { assert!(CHUNK == 2 * HALF) };
+    for chunk in block.chunks_exact_mut(CHUNK) {
+        let (lower, upper) = chunk.split_at_mut(HALF);
+        zip_pairs(lower, upper, g);
+    }
+}
+
+/// Call `g(i0, i1)` on every pair of `block` that a gate on bit `t` mixes,
+/// with `half = 1 << t`: the halves of each `2 * half` chunk, element by
+/// element. `block` is a whole number of chunks (the kernels assert the buffer
+/// length; the parallel path cuts at chunk boundaries).
+///
+/// On the three lowest bits the halves are a few amplitudes long, and cutting
+/// each one out at run time costs more than its arithmetic (#427); there the
+/// chunk length is a compile-time constant ([`pairs_of`]).
+#[inline]
+fn for_each_pair<G>(block: &mut [C64], half: usize, g: &G)
+where
+    G: Fn(&mut C64, &mut C64),
+{
+    match half {
+        1 => pairs_of::<1, 2, G>(block, g),
+        2 => pairs_of::<2, 4, G>(block, g),
+        4 => pairs_of::<4, 8, G>(block, g),
+        _ => {
+            for (lower, upper) in halves(block, half) {
+                zip_pairs(lower, upper, g);
+            }
+        }
+    }
+}
+
+/// Call `g(i00, i01, i10, i11)` on every group of four that a two-qubit update
+/// on bits `lo < hi` mixes, where `low = 1 << lo`, `high = 1 << hi` and `iNM`
+/// has bit `hi` = `N` and bit `lo` = `M`: the halves of each `2 * high` chunk,
+/// each cut into `2 * low` sub-chunks and split again, element by element.
+///
+/// As in [`for_each_pair`], short chunks on the lowest bits have a
+/// compile-time length: with both bits among the three lowest, the whole walk
+/// is fixed-length ([`quads_of`]); with only the low one, the `2 * low`
+/// sub-chunks are ([`quads_under`]). The pair of lengths is chosen once,
+/// here, not per chunk.
+#[inline]
+fn for_each_quad<G>(block: &mut [C64], low: usize, high: usize, g: &G)
+where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64),
+{
+    match (high, low) {
+        (2, 1) => quads_of::<2, 4, 1, 2, G>(block, g),
+        (4, 1) => quads_of::<4, 8, 1, 2, G>(block, g),
+        (4, 2) => quads_of::<4, 8, 2, 4, G>(block, g),
+        (8, 1) => quads_of::<8, 16, 1, 2, G>(block, g),
+        (8, 2) => quads_of::<8, 16, 2, 4, G>(block, g),
+        (8, 4) => quads_of::<8, 16, 4, 8, G>(block, g),
+        (_, 1) => quads_under::<1, 2, G>(block, high, g),
+        (_, 2) => quads_under::<2, 4, G>(block, high, g),
+        (_, 4) => quads_under::<4, 8, G>(block, high, g),
+        _ => {
+            for (lower, upper) in halves(block, high) {
+                for_each_quad_in(lower, upper, low, g);
+            }
+        }
+    }
+}
+
+/// [`for_each_quad`] for a low bit of `LOW` amplitudes known at compile time
+/// (`SUB` = `2 * LOW`) under a high bit that is not.
+#[inline]
+fn quads_under<const LOW: usize, const SUB: usize, G>(block: &mut [C64], high: usize, g: &G)
+where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64),
+{
+    for (lower, upper) in halves(block, high) {
+        quads_in::<LOW, SUB, G>(lower, upper, g);
+    }
+}
+
+/// [`for_each_quad`] for a high bit of `HIGH` and a low bit of `LOW`
+/// amplitudes, both known at compile time (`CHUNK` = `2 * HIGH`, `SUB` =
+/// `2 * LOW`).
+#[inline]
+fn quads_of<const HIGH: usize, const CHUNK: usize, const LOW: usize, const SUB: usize, G>(
+    block: &mut [C64],
+    g: &G,
+) where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64),
+{
+    const { assert!(CHUNK == 2 * HIGH && LOW < HIGH) };
+    for chunk in block.chunks_exact_mut(CHUNK) {
+        let (lower, upper) = chunk.split_at_mut(HIGH);
+        quads_in::<LOW, SUB, G>(lower, upper, g);
+    }
+}
+
+/// The inner cut of [`for_each_quad`]: `lower` and `upper` are equal slices
+/// (bit `hi` clear and set) that are whole numbers of `2 * low` sub-chunks.
+#[inline]
+fn for_each_quad_in<G>(lower: &mut [C64], upper: &mut [C64], low: usize, g: &G)
+where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64),
+{
+    match low {
+        1 => quads_in::<1, 2, G>(lower, upper, g),
+        2 => quads_in::<2, 4, G>(lower, upper, g),
+        4 => quads_in::<4, 8, G>(lower, upper, g),
+        _ => {
+            for ((s00, s01), (s10, s11)) in halves(lower, low).zip(halves(upper, low)) {
+                zip_quads(s00, s01, s10, s11, g);
+            }
+        }
+    }
+}
+
+/// [`for_each_quad_in`] for a low bit of `LOW` amplitudes known at compile
+/// time (`SUB` = `2 * LOW`).
+#[inline]
+fn quads_in<const LOW: usize, const SUB: usize, G>(lower: &mut [C64], upper: &mut [C64], g: &G)
+where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64),
+{
+    const { assert!(SUB == 2 * LOW) };
+    for (l, u) in lower.chunks_exact_mut(SUB).zip(upper.chunks_exact_mut(SUB)) {
+        let (s00, s01) = l.split_at_mut(LOW);
+        let (s10, s11) = u.split_at_mut(LOW);
+        zip_quads(s00, s01, s10, s11, g);
+    }
+}
+
+/// How many tasks the parallel dense kernels aim to give rayon at least. A
+/// target with at least this many chunks parallelizes across chunks alone. A
+/// higher one has fewer, longer chunks (a single one for the top qubit), so
+/// the halves of each chunk are also cut, at the same offsets, into pieces
+/// that make about this many tasks: no target leaves the pool idle. Only the
+/// split changes with it, never which amplitudes meet, so it is a scheduling
+/// knob, not part of the result. 64 tasks leave rayon room to balance a
+/// 16-thread pool by stealing; rayon splits a parallel iterator only as far
+/// as its pool needs, so on a smaller pool neighbouring pieces run back to
+/// back in one task.
+#[cfg(feature = "parallel")]
+const PAR_TASKS: usize = 64;
+
+/// The fewest amplitudes a parallel task of the dense kernels covers (4 KiB),
+/// so that on a small buffer the per-task overhead stays below the work.
+#[cfg(feature = "parallel")]
+const PAR_GRAIN: usize = 256;
+
+/// The parallel [`for_each_pair`] over the whole buffer, same pairs and same
+/// `g` per pair; see [`PAR_TASKS`].
+#[cfg(feature = "parallel")]
+fn par_for_each_pair<G>(data: &mut [C64], half: usize, g: &G)
+where
+    G: Fn(&mut C64, &mut C64) + Sync,
+{
+    use rayon::prelude::*;
+    let len = data.len();
+    if len / (2 * half) >= PAR_TASKS {
+        // Many chunks: blocks of whole chunks, each walked sequentially.
+        data.par_chunks_mut((2 * half).max(PAR_GRAIN))
+            .for_each(|block| for_each_pair(block, half, g));
+    } else {
+        // Few, long chunks: cut both halves of each chunk at the same offsets,
+        // so `lower` piece `j` still pairs element by element with `upper`
+        // piece `j`. (On a buffer small enough that `piece` exceeds `half`,
+        // each half is a single piece.)
+        let piece = (len / (2 * PAR_TASKS)).max(PAR_GRAIN / 2);
+        data.par_chunks_mut(2 * half).for_each(|chunk| {
+            let (lower, upper) = chunk.split_at_mut(half);
+            lower
+                .par_chunks_mut(piece)
+                .zip(upper.par_chunks_mut(piece))
+                .for_each(|(a, b)| zip_pairs(a, b, g));
+        });
+    }
+}
+
+/// The parallel [`for_each_quad`] over the whole buffer, same groups and same
+/// `g` per group: the cut goes one level deeper the fewer groups each level
+/// leaves; see [`PAR_TASKS`].
+#[cfg(feature = "parallel")]
+fn par_for_each_quad<G>(data: &mut [C64], low: usize, high: usize, g: &G)
+where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64) + Sync,
+{
+    use rayon::prelude::*;
+    let len = data.len();
+    if len / (2 * high) >= PAR_TASKS {
+        // Many `2 * high` chunks: blocks of whole chunks.
+        data.par_chunks_mut((2 * high).max(PAR_GRAIN))
+            .for_each(|block| for_each_quad(block, low, high, g));
+    } else if len / (4 * low) >= PAR_TASKS {
+        // Few chunks but many `2 * low` sub-chunks: cut both halves of each
+        // chunk at the same offsets. `piece` is a multiple of `2 * low` (there
+        // are at least `PAR_TASKS` sub-chunk pairs of `4 * low`), so every
+        // piece is a whole number of sub-chunks.
+        let piece = (len / (2 * PAR_TASKS)).max(PAR_GRAIN / 2);
+        data.par_chunks_mut(2 * high).for_each(|chunk| {
+            let (lower, upper) = chunk.split_at_mut(high);
+            lower
+                .par_chunks_mut(piece)
+                .zip(upper.par_chunks_mut(piece))
+                .for_each(|(a, b)| for_each_quad_in(a, b, low, g));
+        });
+    } else {
+        // Few, long sub-chunks too (both bits high): cut the four slices of
+        // each group at the same offsets.
+        let piece = (len / (4 * PAR_TASKS)).max(PAR_GRAIN / 4);
+        data.par_chunks_mut(2 * high).for_each(|chunk| {
+            let (lower, upper) = chunk.split_at_mut(high);
+            lower
+                .par_chunks_mut(2 * low)
+                .zip(upper.par_chunks_mut(2 * low))
+                .for_each(|(a, b)| {
+                    let (s00, s01) = a.split_at_mut(low);
+                    let (s10, s11) = b.split_at_mut(low);
+                    s00.par_chunks_mut(piece)
+                        .zip(s01.par_chunks_mut(piece))
+                        .zip(s10.par_chunks_mut(piece).zip(s11.par_chunks_mut(piece)))
+                        .for_each(|((w, x), (y, z))| zip_quads(w, x, y, z, g));
+                });
+        });
+    }
+}
+
+/// [`for_each_pair`] over the whole buffer, on rayon when `parallel` (and the
+/// feature) is on.
+fn walk_pairs<G>(data: &mut [C64], half: usize, g: &G, parallel: bool)
+where
+    G: Fn(&mut C64, &mut C64) + Sync,
+{
     #[cfg(feature = "parallel")]
     if parallel {
-        use rayon::prelude::*;
-        let base = data.as_mut_ptr() as usize;
-        (0..count).into_par_iter().for_each(|g| {
-            let (i0, i1) = pairs.pair(g);
-            // The `;` after the block makes it a statement, so this `allow` can apply.
-            #[allow(unsafe_code)] // authorised `unsafe` site: docs/ENGINEERING.md §5
-            // SAFETY: inserting a zero bit is injective, and so is ORing `set`
-            // into it (for `controlled`, bit `c` is the other inserted zero; for
-            // `target`, `set` is 0). Bit `t` is an inserted zero that `set`
-            // never touches (c ≠ t), so g ↦ i0 is injective, every i0 has bit
-            // `t` clear and i1 = i0 | (1 << t) has it set. No i0 equals another
-            // pair's i1, so the pairs are pairwise disjoint and no two
-            // iterations alias the same amplitude — no data race. `Pairs`'
-            // constructors assert t, c < n, so with g < count both indices keep
-            // bits ≥ n clear: they are < 2^n = data.len(), asserted above.
-            // `base` is the buffer's own pointer.
-            unsafe {
-                let p = base as *mut C64;
-                let a = *p.add(i0);
-                let b = *p.add(i1);
-                let (na, nb) = combine_1q(m, a, b);
-                *p.add(i0) = na;
-                *p.add(i1) = nb;
-            };
-        });
+        par_for_each_pair(data, half, g);
         return;
     }
 
     #[cfg(not(feature = "parallel"))]
     let _ = parallel;
 
-    for g in 0..count {
-        let (i0, i1) = pairs.pair(g);
-        let (na, nb) = combine_1q(m, data[i0], data[i1]);
-        data[i0] = na;
-        data[i1] = nb;
+    for_each_pair(data, half, g);
+}
+
+/// [`for_each_quad`] over the whole buffer, on rayon when `parallel` (and the
+/// feature) is on.
+fn walk_quads<G>(data: &mut [C64], low: usize, high: usize, g: &G, parallel: bool)
+where
+    G: Fn(&mut C64, &mut C64, &mut C64, &mut C64) + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if parallel {
+        par_for_each_quad(data, low, high, g);
+        return;
     }
+
+    #[cfg(not(feature = "parallel"))]
+    let _ = parallel;
+
+    for_each_quad(data, low, high, g);
 }
 
 /// Dense single-qubit gate on target `t`.
 pub(crate) fn apply_1q(data: &mut [C64], n: usize, t: usize, m: &[[C64; 2]; 2], parallel: bool) {
-    apply_pairs(data, n, Pairs::target(n, t), m, parallel);
+    // Real `assert!`s, not `debug_assert!`s, in release too: with a target
+    // outside the register or a buffer that is not `2^n` long, the chunks
+    // would not line up with the qubits and the kernel would compute a wrong
+    // state without a word. Callers validate first and return a typed error;
+    // reaching these is a bug.
+    assert!(t < n);
+    assert!(data.len() == 1usize << n);
+    let g = |a: &mut C64, b: &mut C64| apply_2x2(m, a, b);
+    walk_pairs(data, 1usize << t, &g, parallel);
 }
 
 /// Diagonal single-qubit gate: multiply each amplitude by `d0` or `d1`
@@ -264,8 +529,15 @@ const DIAGONAL_TILE: usize = 4096;
 
 /// Multiply one cache tile by a 1-qubit diagonal op. `start` is the tile's global
 /// index, so `start + local` reconstructs each amplitude's basis index for the
-/// bit test — the same per-index phase as [`apply_diagonal_1q`], hence the same
-/// (vectorizable) shape.
+/// bit test — the same per-index phase as [`apply_diagonal_1q`].
+///
+/// The `+` keeps the overflow check the release profile puts on it
+/// (`Cargo.toml`) on purpose. Tiles are aligned, so `start | local` would give
+/// the same index without the check, but measured on the baseline x86-64
+/// target that is slower (#427): with the check gone LLVM vectorizes the loop
+/// with a mask select, and `benchmarks/bench_fusion.py`'s fused `trotter` at
+/// 22 qubits on one thread took 12 % longer. The checked loop stays scalar
+/// with a well-predicted branch.
 #[inline]
 fn block_diagonal_1q(tile: &mut [C64], start: usize, bit: usize, d0: C64, d1: C64) {
     for (local, amp) in tile.iter_mut().enumerate() {
@@ -274,7 +546,7 @@ fn block_diagonal_1q(tile: &mut [C64], start: usize, bit: usize, d0: C64, d1: C6
 }
 
 /// Multiply one cache tile by a 2-qubit diagonal op — the [`apply_diagonal_2q`]
-/// body over a tile.
+/// body over a tile. `start + local`, checked, as in [`block_diagonal_1q`].
 #[inline]
 fn block_diagonal_2q(tile: &mut [C64], start: usize, b0: usize, b1: usize, diag: [C64; 4]) {
     for (local, amp) in tile.iter_mut().enumerate() {
@@ -348,10 +620,11 @@ pub(crate) fn apply_diagonal_run(data: &mut [C64], ops: &[DiagonalOp], parallel:
 
 /// Controlled single-qubit gate: apply `m` to the `(i0, i1)` pair on target `t`
 /// for every sub-state whose control bit `c` is set. Only those pairs are
-/// enumerated: `g ∈ [0, 2^(n-2))` ranges over the other `n - 2` qubits and
-/// [`two_qubit_indices`] inserts both fixed bits, so `i0` has `c` set and `t`
-/// clear and `i1` has both set — no iteration is spent on a pair the control
-/// would discard. Used for `Cx` and the other controlled 1-qubit gates.
+/// visited: of each group of four on bits `(c, t)` (see [`for_each_quad`]),
+/// the slice with `c` set and `t` clear pairs with the one with both set — no
+/// time is spent on a pair the control would discard, and the other two
+/// slices are never read. Used for `Cx` and the other controlled 1-qubit
+/// gates.
 pub(crate) fn apply_controlled_1q(
     data: &mut [C64],
     n: usize,
@@ -360,24 +633,25 @@ pub(crate) fn apply_controlled_1q(
     m: &[[C64; 2]; 2],
     parallel: bool,
 ) {
-    apply_pairs(data, n, Pairs::controlled(n, c, t), m, parallel);
+    // See `apply_1q`.
+    assert!(c < n && t < n && c != t);
+    assert!(data.len() == 1usize << n);
+    let (low, high) = (1usize << c.min(t), 1usize << c.max(t));
+    if c > t {
+        // `c` is the high bit: `i0` in `s10`, `i1` in `s11`.
+        let g = |_: &mut C64, _: &mut C64, i0: &mut C64, i1: &mut C64| apply_2x2(m, i0, i1);
+        walk_quads(data, low, high, &g, parallel);
+    } else {
+        // `c` is the low bit: `i0` in `s01`, `i1` in `s11`.
+        let g = |_: &mut C64, i0: &mut C64, _: &mut C64, i1: &mut C64| apply_2x2(m, i0, i1);
+        walk_quads(data, low, high, &g, parallel);
+    }
 }
 
-/// Compute the four amplitude indices a two-qubit gate on `(q0, q1)` mixes for
-/// sub-state `g`, ordered `[00, 01, 10, 11]` by `(bit_q1, bit_q0)`.
-#[inline]
-fn two_qubit_indices(g: usize, q0: usize, q1: usize) -> [usize; 4] {
-    let (lo, hi) = (q0.min(q1), q0.max(q1));
-    let low_mask = (1usize << lo) - 1;
-    let a = (g & low_mask) | ((g & !low_mask) << 1);
-    let high_mask = (1usize << hi) - 1;
-    let i00 = (a & high_mask) | ((a & !high_mask) << 1);
-    let b0 = 1usize << q0;
-    let b1 = 1usize << q1;
-    [i00, i00 | b0, i00 | b1, i00 | b0 | b1]
-}
-
-/// Dense two-qubit gate on `(q0, q1)`. Used for `Rxx`.
+/// Dense two-qubit gate on `(q0, q1)`: `m` is in the `[00, 01, 10, 11]` basis
+/// ordered by `(bit_q1, bit_q0)` — by operand, not by position, so with
+/// `q0 > q1` its "01" is the higher bit. Used for `Swap`, `Rxx` and the 4×4
+/// of a fused two-qubit component.
 pub(crate) fn apply_2q(
     data: &mut [C64],
     n: usize,
@@ -386,46 +660,18 @@ pub(crate) fn apply_2q(
     m: &[[C64; 4]; 4],
     parallel: bool,
 ) {
-    // See `Pairs::target`: these guard the raw-pointer writes below in release.
+    // See `apply_1q`.
     assert!(q0 < n && q1 < n && q0 != q1 && data.len() == 1usize << n);
-    let quarter = 1usize << (n - 2);
-
-    #[cfg(feature = "parallel")]
-    if parallel {
-        use rayon::prelude::*;
-        let base = data.as_mut_ptr() as usize;
-        (0..quarter).into_par_iter().for_each(|g| {
-            let idx = two_qubit_indices(g, q0, q1);
-            // The `;` after the block makes it a statement, so this `allow` can apply.
-            #[allow(unsafe_code)] // authorised `unsafe` site: docs/ENGINEERING.md §5
-            // SAFETY: across g the index quadruples are pairwise disjoint (each
-            // amplitude belongs to exactly one quadruple), so no two iterations
-            // alias. All indices are < 2^n = data.len().
-            unsafe {
-                let p = base as *mut C64;
-                let v = [
-                    *p.add(idx[0]),
-                    *p.add(idx[1]),
-                    *p.add(idx[2]),
-                    *p.add(idx[3]),
-                ];
-                for (row, &target) in m.iter().zip(idx.iter()) {
-                    *p.add(target) = row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3] * v[3];
-                }
-            };
-        });
-        return;
-    }
-
-    #[cfg(not(feature = "parallel"))]
-    let _ = parallel;
-
-    for g in 0..quarter {
-        let idx = two_qubit_indices(g, q0, q1);
-        let v = [data[idx[0]], data[idx[1]], data[idx[2]], data[idx[3]]];
-        for (row, &target) in m.iter().zip(idx.iter()) {
-            data[target] = row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3] * v[3];
-        }
+    let (low, high) = (1usize << q0.min(q1), 1usize << q0.max(q1));
+    // The walk hands each group over by `(bit hi, bit lo)`; `m` wants it by
+    // `(bit_q1, bit_q0)`, which is the same order when `q1` is the high bit
+    // and swaps "01" and "10" when it is the low one.
+    if q0 < q1 {
+        let g = |a: &mut C64, b: &mut C64, c: &mut C64, d: &mut C64| apply_4x4(m, a, b, c, d);
+        walk_quads(data, low, high, &g, parallel);
+    } else {
+        let g = |a: &mut C64, b: &mut C64, c: &mut C64, d: &mut C64| apply_4x4(m, a, c, b, d);
+        walk_quads(data, low, high, &g, parallel);
     }
 }
 
@@ -450,13 +696,18 @@ pub(crate) const REDUCTION_BLOCK: usize = 4096;
 
 /// One block of [`weigh`]: scale each amplitude by its weight and sum
 /// `weight · |amplitude|²` over the block, from its first index. `start` is the
-/// block's global index. The flag is `false` if any weight is not finite.
+/// block's global index, a multiple of [`REDUCTION_BLOCK`] that the block's
+/// local index never reaches, so `start | local` is the basis index, without
+/// the overflow check the release profile puts on `+`. Unlike the tile loop of
+/// [`block_diagonal_1q`], this showed no measurable difference either way
+/// (`benchmarks/bench_adjoint.py`, #427). The flag is `false` if any weight is
+/// not finite.
 #[inline]
 fn weigh_block<W: Fn(usize) -> f64>(chunk: &mut [C64], start: usize, weight: &W) -> (f64, bool) {
     let mut sum = 0.0;
     let mut finite = true;
     for (local, amp) in chunk.iter_mut().enumerate() {
-        let w = weight(start + local);
+        let w = weight(start | local);
         finite &= w.is_finite();
         sum += w * amp.norm_sqr();
         *amp = amp.scale(w);
@@ -568,9 +819,10 @@ fn generator_inner_block(
             continue;
         }
         // Row `r` of `G` (the target bit of `b`): `(Gψ)[b] = g[r][r]·ψ[b] +
-        // g[r][1−r]·ψ[b ⊕ bit]`.
+        // g[r][1−r]·ψ[b ⊕ bit]`. `r` is 0 or 1, so `1 − r` is `r ^ 1`,
+        // without the overflow check of a subtraction.
         let r = usize::from(b & bit != 0);
-        let g_psi = g[r][r] * psi[b] + g[r][1 - r] * psi[b ^ bit];
+        let g_psi = g[r][r] * psi[b] + g[r][r ^ 1] * psi[b ^ bit];
         acc += lambda[b].conj() * g_psi;
     }
     acc
@@ -759,6 +1011,32 @@ mod tests {
         assert_fused_matches_sequential(n, &ops);
     }
 
+    /// Several tiles, and ops on qubits whose bit comes from the tile's
+    /// `start` rather than from the index inside the tile: the tests above fit
+    /// in one tile (`start = 0`), so only this one sees a basis index rebuilt
+    /// without `start`.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "14 qubits take ~5 minutes under Miri; the fused tile loop runs under Miri in the single-tile fused tests"
+    )]
+    fn fused_matches_sequential_across_tiles() {
+        // Four tiles (14 qubits with today's 4096-amplitude tile), and the two
+        // top qubits above the tile's own bits.
+        let tile_bits = DIAGONAL_TILE.trailing_zeros() as usize;
+        let (qa, qb) = (tile_bits, tile_bits + 1);
+        let n = tile_bits + 2;
+        let ops = [
+            one(qa, gates::rz(0.7)),
+            one(qb, gates::t()),
+            two(qa, qb, gates::cp_diag(1.3)),
+            two(0, qb, gates::rzz_diag(-0.4)),
+            one(1, gates::s()),
+            two(qb, 5, gates::cz_diag()),
+        ];
+        assert_fused_matches_sequential(n, &ops);
+    }
+
     /// The pre-#216 `apply_controlled_1q` body — every target pair visited over
     /// `2^(n-1)`, the control filtered inside the loop — kept as the semantic
     /// reference the direct enumeration must reproduce exactly.
@@ -863,8 +1141,9 @@ mod tests {
     }
 
     // #342: the dense kernels' preconditions are real `assert!`s, so a violation
-    // panics — in release too — on the parallel path, before any raw-pointer
-    // write. (Without `parallel` the flag is ignored and the same asserts run.)
+    // panics — in release too — on the parallel path, before the kernel cuts
+    // chunks that would not line up with the qubits and computes a wrong state.
+    // (Without `parallel` the flag is ignored and the same asserts run.)
 
     #[test]
     #[should_panic(expected = "assertion failed")]
@@ -885,6 +1164,162 @@ mod tests {
     fn one_qubit_panics_on_a_buffer_shorter_than_two_to_the_n() {
         let mut data = sample_data(2);
         apply_1q(&mut data, 3, 2, &gates::h(), true);
+    }
+
+    /// A 4×4 with sixteen distinct, non-zero entries and no symmetry, so a
+    /// slice handed to the wrong basis state (an "01" taken for a "10") shows
+    /// up. `swap` and `rxx` are symmetric under that exchange and would hide it.
+    fn asymmetric_4x4() -> [[C64; 4]; 4] {
+        let mut m = [[C64::new(0.0, 0.0); 4]; 4];
+        for (r, row) in m.iter_mut().enumerate() {
+            for (c, entry) in row.iter_mut().enumerate() {
+                let k = (4 * r + c) as f64;
+                *entry = C64::new(0.1 * (k + 1.0), 0.37 - 0.05 * k * k);
+            }
+        }
+        m
+    }
+
+    /// `apply_2q` by sweeping the buffer for every group: each index with bits
+    /// `q0` and `q1` clear is the group's "00", and the row of `m` is applied
+    /// to `[i00, i00|b0, i00|b1, i00|b0|b1]` — the `(bit_q1, bit_q0)` order.
+    fn two_qubit_by_sweep(data: &mut [C64], q0: usize, q1: usize, m: &[[C64; 4]; 4]) {
+        let (b0, b1) = (1usize << q0, 1usize << q1);
+        for i00 in (0..data.len()).filter(|i| i & (b0 | b1) == 0) {
+            let idx = [i00, i00 | b0, i00 | b1, i00 | b0 | b1];
+            let v = idx.map(|i| data[i]);
+            for (row, &i) in m.iter().zip(&idx) {
+                data[i] = row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3] * v[3];
+            }
+        }
+    }
+
+    /// For every ordered pair `(q0, q1)` on `n` qubits — `q0 > q1` included,
+    /// where the "01" of `m` is the higher bit: the sequential path equals the
+    /// sweep, and (when compiled in) the parallel path equals the sequential
+    /// one — both bit for bit (docs/ENGINEERING.md §4).
+    #[test]
+    fn two_qubit_matches_reference_on_every_ordered_pair() {
+        let m = asymmetric_4x4();
+        for n in [2, 3, 5, 7] {
+            for q0 in 0..n {
+                for q1 in (0..n).filter(|&q1| q1 != q0) {
+                    let mut reference = sample_data(n);
+                    two_qubit_by_sweep(&mut reference, q0, q1, &m);
+
+                    let mut sequential = sample_data(n);
+                    apply_2q(&mut sequential, n, q0, q1, &m, false);
+                    assert_bit_identical(
+                        &sequential,
+                        &reference,
+                        &format!("sequential vs sweep (n={n}, q0={q0}, q1={q1})"),
+                    );
+
+                    if cfg!(feature = "parallel") {
+                        let mut parallel = sample_data(n);
+                        apply_2q(&mut parallel, n, q0, q1, &m, true);
+                        assert_bit_identical(
+                            &parallel,
+                            &sequential,
+                            &format!("parallel vs sequential (n={n}, q0={q0}, q1={q1})"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Equal bit for bit, `-0.0` vs `0.0` included (`==` would not tell them
+    /// apart).
+    fn assert_bit_identical(got: &[C64], want: &[C64], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                g.re.to_bits() == w.re.to_bits() && g.im.to_bits() == w.im.to_bits(),
+                "{what}: amplitude {i} is {g}, expected {w}"
+            );
+        }
+    }
+
+    /// docs/ENGINEERING.md §4 for the three dense kernels: the parallel path
+    /// equals the sequential one bit for bit with 1, 2, 3 and 8 threads, for a
+    /// low, a middle and the top target, and for pairs with the top qubit in
+    /// either operand.
+    ///
+    /// `n = 10` is the smallest register on which every way the parallel path
+    /// cuts the buffer runs with more than one task per level (checked below,
+    /// so a change to `PAR_TASKS` or `PAR_GRAIN` cannot silently drop one):
+    /// blocks of whole chunks (low targets), halves cut into pieces (the top
+    /// target; a high/low pair), and, for a pair of the two top qubits, the
+    /// four slices of a group cut into pieces.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn dense_kernels_are_bit_identical_across_thread_counts() {
+        let n = 10;
+        let len = 1usize << n;
+        let top = n - 1;
+        // Blocks of whole chunks: target 0 has `len / 2` chunks, several blocks.
+        assert!(len / 2 >= PAR_TASKS && len / PAR_GRAIN > 1);
+        // Halves into pieces: the top target has one chunk, its halves more
+        // than one piece.
+        let piece = (len / (2 * PAR_TASKS)).max(PAR_GRAIN / 2);
+        assert!(len / (2 << top) < PAR_TASKS && (1 << top) / piece > 1);
+        // The four slices into pieces: `(top - 1, top)` leaves fewer than
+        // `PAR_TASKS` groups, each slice more than one piece.
+        let piece4 = (len / (4 * PAR_TASKS)).max(PAR_GRAIN / 4);
+        assert!(len / (4 << (top - 1)) < PAR_TASKS && (1 << (top - 1)) / piece4 > 1);
+        // `(0, top)` cuts halves into pieces of whole sub-chunks.
+        assert!(len / 4 >= PAR_TASKS);
+
+        let m1 = gates::u(0.7, 1.1, -0.4);
+        let m2 = asymmetric_4x4();
+        let targets = [0, n / 2, top];
+        let pairs = [
+            (0, 1),
+            (1, 0),
+            (n / 2, n / 2 + 1),
+            (0, top),
+            (top, 0),
+            (top - 1, top),
+            (top, top - 1),
+        ];
+
+        type Run = Box<dyn Fn(&mut [C64], bool) + Sync>;
+        let mut runs: Vec<(String, Run)> = Vec::new();
+        for t in targets {
+            runs.push((
+                format!("apply_1q t={t}"),
+                Box::new(move |d, par| apply_1q(d, n, t, &m1, par)),
+            ));
+        }
+        for (a, b) in pairs {
+            runs.push((
+                format!("apply_controlled_1q c={a} t={b}"),
+                Box::new(move |d, par| apply_controlled_1q(d, n, a, b, &m1, par)),
+            ));
+            runs.push((
+                format!("apply_2q q0={a} q1={b}"),
+                Box::new(move |d, par| apply_2q(d, n, a, b, &m2, par)),
+            ));
+        }
+
+        for (what, run) in &runs {
+            let mut sequential = sample_data(n);
+            run(&mut sequential, false);
+            for threads in [1, 2, 3, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("a small thread pool");
+                let mut parallel = sample_data(n);
+                pool.install(|| run(&mut parallel, true));
+                assert_bit_identical(
+                    &parallel,
+                    &sequential,
+                    &format!("{what}, {threads} threads"),
+                );
+            }
+        }
     }
 
     /// A weight that varies with every bit, so a mis-indexed block shows up.
