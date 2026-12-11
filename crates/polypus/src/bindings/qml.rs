@@ -35,9 +35,7 @@ use polypus_qml::{
     RotationAxis, SimplifiedTwoDesignAnsatz, StronglyEntanglingAnsatz, ValidationError,
 };
 
-use super::backend_config::{
-    checked_allocation, checked_seed, checked_shots_and_qpus, config_from_strings, validate_id,
-};
+use super::backend_config::checked_seed;
 use super::callback::validate_callback;
 use super::circuit::Circuit;
 use super::extract::{extract_labels, extract_unsigned, OutOfRangeCount, RealReader, UnsignedArg};
@@ -46,20 +44,20 @@ use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
+use super::prepare::{self, CheckedArguments, Entry, TargetArgs};
 use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
-use super::seeds::{
-    check_seed_for_backend, method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id,
-};
+use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
+use super::targets::Selection;
 use crate::evaluation::{
     candidate_window_size, Label, MinibatchConfig, OracleErrorSlot, QmlOracleFactory, QmlSource,
 };
 use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::{
-    AdjointTask, BackendError, BoundCircuit, CancelToken, Counts, ExecutionConfig, Infrastructure,
-    InfrastructureError, NativeStatevectorBackend, OptLevel, QuantumBackend, RunParams,
+    AdjointTask, BackendError, BoundCircuit, CancelToken, Counts, ExecutionConfig,
+    InfrastructureError, NativeStatevectorBackend, QuantumBackend, RunParams,
 };
-use crate::orchestration::{Resources, RunCircuitFlow, Scheduler, TrainFlow};
+use crate::orchestration::{RunCircuitFlow, Scheduler, TrainFlow};
 
 /// A `polypus-qml` [`ValidationError`] as a Python `ValueError`. A free function
 /// because both types are foreign here (the orphan rule forbids a `From`), as
@@ -1334,10 +1332,31 @@ impl Model {
         let py = x.py();
         // Read Python's log levels before the GIL is released below (`python_log`).
         super::python_log::refresh_levels(py);
-        let (shots, n_qpus) = checked_shots_and_qpus(&shots, &n_qpus)?;
-        let (nodes, cores_per_qpu) =
-            checked_allocation(infrastructure, &nodes, &cores_per_qpu, walltime.as_deref())?;
-        validate_id(id)?;
+        let backend = resolve_backend(backend, infrastructure);
+        let selection = prepare::select(
+            Entry::ModelFit,
+            TargetArgs {
+                target: None,
+                infrastructure: Some(infrastructure.to_owned()),
+                backend,
+                sim_method,
+                noise_model,
+                // Native circuits never ask for fusion here: `None` keeps the
+                // backend's default.
+                fusion: None,
+                nodes: Some(nodes),
+                cores_per_qpu: Some(cores_per_qpu),
+                walltime,
+            },
+        )?;
+        let checked = prepare::check_arguments(
+            Entry::ModelFit,
+            &selection,
+            &shots,
+            &n_qpus,
+            Some(id.to_owned()),
+        )?;
+        let (shots, n_qpus) = (checked.shots, checked.n_qpus);
         let loss = loss.map(parse_loss).transpose()?;
         let seed = checked_seed(seed.as_ref(), configuration_error)?;
         let effective_seed = resolve_optimizer_seed(seed, method_seed(method), random_seed)?;
@@ -1352,7 +1371,6 @@ impl Model {
         validate_method(method, dimensions, initial_point.as_deref())?;
         let final_shots = validate_final_shots(final_shots.as_ref())?;
         let callback = validate_callback(callback.as_ref())?;
-        let backend = resolve_backend(backend, infrastructure);
         if exact && !(infrastructure == "local" && super::targets::is_native_device(backend)) {
             return Err(configuration_error(
                 "exact=True needs infrastructure=\"local\" and backend=\"polypus\": only the \
@@ -1391,32 +1409,27 @@ impl Model {
             }
             None => None,
         };
-        let exact = exact.then(|| Arc::new(NativeStatevectorBackend::new(effective_seed)));
-
-        // Native circuits never ask for fusion here: `None` keeps the backend's
-        // default.
-        let backend_config = config_from_strings(
-            infrastructure,
-            backend,
-            sim_method,
-            noise_model.map(|nm| nm.unbind()),
-            nodes,
-            cores_per_qpu,
-            walltime.as_deref(),
-            None,
-            options.map(OptionsArg::into_inner),
+        // On the native simulator, its gate-parallel threshold is calibrated
+        // here, as in `run_quantum_circuit` and `train` (#615).
+        let backend_config = prepare::backend_config(
+            py,
+            selection,
+            checked.allocation,
+            options,
+            Some(effective_seed),
         )?;
-        check_seed_for_backend(Some(effective_seed), &backend_config)?;
-        let effective_id = unique_id(id)?;
-        let config = Arc::new(ExecutionConfig {
-            id: effective_id.clone(),
+        // Built only now: building a simulator fixes the process's threshold,
+        // so the exact path runs with the one just calibrated (#615).
+        let exact = exact.then(|| Arc::new(NativeStatevectorBackend::new(effective_seed)));
+        let effective_id = unique_id(&checked.id)?;
+        let config = Arc::new(prepare::execution_config(
+            effective_id.clone(),
             shots,
             n_qpus,
-            infrastructure: infrastructure.to_string(),
+            infrastructure.to_owned(),
             backend_config,
-            opt_level: OptLevel::default(),
-            seed: Some(effective_seed),
-        });
+            Some(effective_seed),
+        ));
         // Converted before the backend exists, as in `train`, so a failure here
         // cannot leave it (a CUNQA `qraise`) unclosed.
         let errors = OracleErrorSlot::new();
@@ -1449,36 +1462,17 @@ impl Model {
         // GIL released for the run, as in `train`; the interrupt token keeps
         // Ctrl+C prompt between waves. The backend is created, run, closed and
         // dropped inside that `detach`, its pairing's error path included
-        // (`scheduler_over` closes it there), as in `train` (#657).
+        // (`prepare::scheduler_over` closes it there), as in `train` (#657).
         let token = interruptible_token();
         let result = py
             .detach(|| -> Result<_, InfrastructureError> {
-                let backend = Infrastructure::create_backend(&config)
-                    .map_err(InfrastructureError::Backend)?;
-                let scheduler = scheduler_over(backend, config.run_params())?;
+                let scheduler = prepare::scheduler(&config, None)?;
                 let out = scheduler.run_cancellable(flow, &token);
                 scheduler.close();
                 Ok(out)
             })
             .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
         finish_optimization(py, result, effective_seed, effective_id, start)
-    }
-}
-
-/// One scheduler over `backend`, with its default planner, for a run that
-/// owns the backend. Should the pairing fail (`Resources::new`), the backend
-/// is closed before the error returns, so no allocation it holds (a CUNQA
-/// `qraise`) outlives the call.
-fn scheduler_over(
-    backend: Arc<dyn QuantumBackend>,
-    params: RunParams,
-) -> Result<Scheduler, InfrastructureError> {
-    match Resources::new(Arc::clone(&backend), None, Arc::new(params)) {
-        Ok(resources) => Ok(Scheduler::ephemeral(resources)),
-        Err(e) => {
-            backend.close();
-            Err(e)
-        }
     }
 }
 
@@ -1612,7 +1606,7 @@ impl ExactResult {
 /// The execution arguments `TrainedModel.predict` and `run`, and `qml.expval`,
 /// `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`, share, as they come
 /// from Python: the integers not yet checked against their types' range
-/// ([`check`](Self::check) and [`into_config`](Self::into_config) do it).
+/// ([`check`](Self::check) and [`CheckedExecution::into_config`] do it).
 struct Execution<'a, 'py> {
     shots: UnsignedArg<u32>,
     infrastructure: &'a str,
@@ -1628,32 +1622,46 @@ struct Execution<'a, 'py> {
     exact: bool,
 }
 
-/// What [`Execution::check`] has checked: the backend it resolved, and the
-/// integers, each within its type and past its own rule.
+/// What [`Execution::check`] has checked: the backend it resolved, the
+/// [`Selection`] and the [`CheckedArguments`] of `bindings/prepare.rs`, and
+/// what [`into_config`](Self::into_config) still checks or reads.
 struct CheckedExecution<'a> {
+    infrastructure: &'a str,
     backend: &'a str,
-    shots: u32,
-    n_qpus: u32,
-    nodes: u32,
-    cores_per_qpu: u32,
+    exact: bool,
+    options: Option<OptionsArg>,
+    seed: Option<UnsignedArg<u64>>,
+    selection: Selection,
+    arguments: CheckedArguments,
 }
 
 impl<'a> Execution<'a, '_> {
-    /// The checks that need no data: `shots` and `n_qpus`
-    /// ([`checked_shots_and_qpus`]), `nodes`, `cores_per_qpu` and the CUNQA
-    /// allocation ([`checked_allocation`]), then `exact` against the backend,
-    /// which it resolves (`backend=None` by infrastructure). Each a
+    /// The checks that need no data, for `entry`: [`prepare::select`] and
+    /// [`prepare::check_arguments`] (`shots` and `n_qpus`, then `nodes`,
+    /// `cores_per_qpu` and the CUNQA allocation), then `exact` against the
+    /// backend, which it resolves (`backend=None` by infrastructure). Each a
     /// `polypus.ConfigurationError`. The `seed` waits for
-    /// [`into_config`](Self::into_config).
-    fn check(&self) -> PyResult<CheckedExecution<'a>> {
-        let (shots, n_qpus) = checked_shots_and_qpus(&self.shots, &self.n_qpus)?;
-        let (nodes, cores_per_qpu) = checked_allocation(
-            self.infrastructure,
-            &self.nodes,
-            &self.cores_per_qpu,
-            self.walltime.as_deref(),
-        )?;
+    /// [`into_config`](CheckedExecution::into_config).
+    fn check(self, entry: Entry) -> PyResult<CheckedExecution<'a>> {
         let backend = resolve_backend(self.backend, self.infrastructure);
+        let selection = prepare::select(
+            entry,
+            TargetArgs {
+                target: None,
+                infrastructure: Some(self.infrastructure.to_owned()),
+                backend,
+                sim_method: self.sim_method,
+                noise_model: self.noise_model,
+                // Native circuits never ask for fusion here: `None` keeps the
+                // backend's default.
+                fusion: None,
+                nodes: Some(self.nodes),
+                cores_per_qpu: Some(self.cores_per_qpu),
+                walltime: self.walltime,
+            },
+        )?;
+        let arguments =
+            prepare::check_arguments(entry, &selection, &self.shots, &self.n_qpus, None)?;
         if self.exact
             && !(self.infrastructure == "local" && super::targets::is_native_device(backend))
         {
@@ -1663,24 +1671,27 @@ impl<'a> Execution<'a, '_> {
             ));
         }
         Ok(CheckedExecution {
+            infrastructure: self.infrastructure,
             backend,
-            shots,
-            n_qpus,
-            nodes,
-            cores_per_qpu,
+            exact: self.exact,
+            options: self.options,
+            seed: self.seed,
+            selection,
+            arguments,
         })
     }
+}
 
-    /// The run's [`ExecutionConfig`] for what [`check`](Self::check) returned,
-    /// with an `id` of `id_prefix` plus a UUID and the seed: an explicit one
-    /// outside a `u64` is a `polypus.ConfigurationError`; then `None` on
-    /// `qmio`, where an explicit one is a `polypus.ConfigurationError`, else
-    /// the explicit one or one drawn from OS entropy (C-7).
-    fn into_config(
-        self,
-        checked: CheckedExecution<'_>,
-        id_prefix: &str,
-    ) -> PyResult<ExecutionConfig> {
+impl CheckedExecution<'_> {
+    /// The run's [`ExecutionConfig`], with an `id` of the entry point's prefix
+    /// plus a UUID and the seed: an explicit one outside a `u64` is a
+    /// `polypus.ConfigurationError`; then `None` on `qmio`, where an explicit
+    /// one is a `polypus.ConfigurationError`, else the explicit one or one
+    /// drawn from OS entropy (C-7). Then [`prepare::backend_config`], which,
+    /// when the run goes to the native simulator, exact runs included,
+    /// calibrates its gate-parallel threshold, as in `run_quantum_circuit`
+    /// (#615).
+    fn into_config(self, py: Python<'_>) -> PyResult<ExecutionConfig> {
         let explicit_seed = checked_seed(self.seed.as_ref(), configuration_error)?;
         // As in `run_quantum_circuit` (C-7): `qmio` is hardware, so a seed there
         // would be silently ineffective.
@@ -1694,27 +1705,21 @@ impl<'a> Execution<'a, '_> {
         } else {
             Some(seed_or_entropy(explicit_seed, random_seed)?)
         };
-        let backend_config = config_from_strings(
-            self.infrastructure,
-            checked.backend,
-            self.sim_method,
-            self.noise_model.map(|nm| nm.unbind()),
-            checked.nodes,
-            checked.cores_per_qpu,
-            self.walltime.as_deref(),
-            None,
-            self.options.map(OptionsArg::into_inner),
-        )?;
-        check_seed_for_backend(seed, &backend_config)?;
-        Ok(ExecutionConfig {
-            id: unique_id(id_prefix)?,
-            shots: checked.shots,
-            n_qpus: checked.n_qpus,
-            infrastructure: self.infrastructure.to_string(),
-            backend_config,
-            opt_level: OptLevel::default(),
+        let backend_config = prepare::backend_config(
+            py,
+            self.selection,
+            self.arguments.allocation,
+            self.options,
             seed,
-        })
+        )?;
+        Ok(prepare::execution_config(
+            unique_id(&self.arguments.id)?,
+            self.arguments.shots,
+            self.arguments.n_qpus,
+            self.infrastructure.to_owned(),
+            backend_config,
+            seed,
+        ))
     }
 }
 
@@ -1823,6 +1828,7 @@ impl TrainedModel {
     fn run_rows(
         &self,
         x: &Bound<'_, PyAny>,
+        entry: Entry,
         exec: Execution<'_, '_>,
         read: RowRead,
     ) -> PyResult<RowsRun> {
@@ -1830,7 +1836,7 @@ impl TrainedModel {
         // Read Python's log levels before the GIL is released below (`python_log`).
         super::python_log::refresh_levels(py);
         let start = Instant::now();
-        let checked = exec.check()?;
+        let checked = exec.check(entry)?;
         let backend = checked.backend;
         // The labels play no part in inference.
         let (rows, _) = native_dataset(x, None)?;
@@ -1847,12 +1853,12 @@ impl TrainedModel {
             })
             .collect::<PyResult<Vec<_>>>()?;
         let (infrastructure, n_qpus, shots, exact) = (
-            exec.infrastructure,
-            checked.n_qpus,
-            checked.shots,
-            exec.exact,
+            checked.infrastructure,
+            checked.arguments.n_qpus,
+            checked.arguments.shots,
+            checked.exact,
         );
-        let config = exec.into_config(checked, &format!("qml_{n_qpus}_{infrastructure}"))?;
+        let config = checked.into_config(py)?;
         let (id, seed) = (config.id.clone(), config.seed);
         log::info!(
             "qml inference {id} starting: rows={}, infrastructure={infrastructure}, \
@@ -1876,9 +1882,7 @@ impl TrainedModel {
             // One run, GIL released, the rows in waves of the backend's
             // concurrency; Ctrl+C is honoured between waves.
             py.detach(move || -> Result<Vec<Counts>, InfrastructureError> {
-                let backend = Infrastructure::create_backend(&config)
-                    .map_err(InfrastructureError::Backend)?;
-                let scheduler = scheduler_over(backend, config.run_params())?;
+                let scheduler = prepare::scheduler(&config, None)?;
                 let out = scheduler.run_cancellable(
                     RunCircuitFlow {
                         circuits,
@@ -1978,6 +1982,7 @@ impl TrainedModel {
     ) -> PyResult<Bound<'py, PyList>> {
         let run = self.run_rows(
             x,
+            Entry::TrainedPredict,
             Execution {
                 shots,
                 infrastructure,
@@ -2055,6 +2060,7 @@ impl TrainedModel {
     ) -> PyResult<Py<PyAny>> {
         let run = self.run_rows(
             x,
+            Entry::TrainedRun,
             Execution {
                 shots,
                 infrastructure,
@@ -2263,8 +2269,9 @@ enum BlockRunner {
 }
 
 impl BlockRunner {
-    /// One scheduler over `backend` ([`scheduler_over`], which closes the
-    /// backend if it cannot be built).
+    /// One scheduler over `backend` ([`prepare::scheduler_over`], which closes
+    /// the backend if it cannot be built). The backend's concurrency is read
+    /// first: the scheduler does not expose its backend.
     fn sampled(
         backend: Arc<dyn QuantumBackend>,
         params: RunParams,
@@ -2272,7 +2279,7 @@ impl BlockRunner {
     ) -> Result<Self, InfrastructureError> {
         let max_concurrency = backend.capabilities().max_concurrency;
         Ok(BlockRunner::Sampled {
-            scheduler: scheduler_over(backend, params)?,
+            scheduler: prepare::scheduler_over(backend, None, params)?,
             max_concurrency,
             shots,
         })
@@ -3226,27 +3233,27 @@ fn primitive_inputs(
     Ok((compiled, rows, bound.params().to_vec()))
 }
 
-/// Run `primitive` on the backend `exec` names (`checked`, from
+/// Run `primitive` on the backend `checked` names (from
 /// [`Execution::check`]), with the GIL released for the whole block loop.
-/// Draws the seed and the id (logged, not returned: pass a `seed` to replay).
+/// Draws the seed and the id (logged, not returned: pass a `seed` to replay);
+/// `entry` names the primitive in the log.
 fn run_primitive<P: Primitive + Send>(
     py: Python<'_>,
     entry: &str,
     primitive: &mut P,
-    exec: Execution<'_, '_>,
     checked: CheckedExecution<'_>,
 ) -> PyResult<()> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     super::python_log::refresh_levels(py);
     let start = Instant::now();
     let (infrastructure, backend, n_qpus, shots, exact) = (
-        exec.infrastructure,
+        checked.infrastructure,
         checked.backend,
-        checked.n_qpus,
-        checked.shots,
-        exec.exact,
+        checked.arguments.n_qpus,
+        checked.arguments.shots,
+        checked.exact,
     );
-    let config = exec.into_config(checked, &format!("qml_{entry}_{n_qpus}_{infrastructure}"))?;
+    let config = checked.into_config(py)?;
     let (id, seed) = (config.id.clone(), config.seed);
     let circuits_per_sample = primitive.circuits_per_sample();
     log::info!(
@@ -3263,9 +3270,7 @@ fn run_primitive<P: Primitive + Send>(
                     params: config.run_params(),
                 });
             }
-            let backend =
-                Infrastructure::create_backend(&config).map_err(InfrastructureError::Backend)?;
-            BlockRunner::sampled(backend, config.run_params(), shots)
+            BlockRunner::sampled(prepare::backend(&config)?, config.run_params(), shots)
         };
         run_in_blocks(
             primitive,
@@ -3373,7 +3378,7 @@ pub fn expval<'py>(
         exact,
     };
     let model = primitive_model(model, "expval")?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::Expval)?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let templates = (0..rows.num_samples())
         .map(|i| compiled.template_for(rows.sample(i)))
@@ -3386,7 +3391,7 @@ pub fn expval<'py>(
         params,
         values: Vec::with_capacity(num_samples * num_observables),
     };
-    run_primitive(py, "expval", &mut primitive, exec, checked)?;
+    run_primitive(py, "expval", &mut primitive, checked)?;
     let values = array2(num_samples, num_observables, primitive.values).map_err(shape_to_py_err)?;
     Ok(values.into_pyarray(py))
 }
@@ -3465,7 +3470,7 @@ pub fn jacobian<'py>(
     };
     let model = primitive_model(model, "jacobian")?;
     let wrt = parse_wrt(wrt)?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::Jacobian)?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let samples: Vec<&[f64]> = (0..rows.num_samples()).map(|i| rows.sample(i)).collect();
     let plan = compiled
@@ -3479,7 +3484,7 @@ pub fn jacobian<'py>(
         by_params: Vec::new(),
         by_inputs: Vec::new(),
     };
-    run_primitive(py, "jacobian", &mut primitive, exec, checked)?;
+    run_primitive(py, "jacobian", &mut primitive, checked)?;
     let array = |columns: usize, values: Vec<f64>| {
         array3(n, k, columns, values)
             .map(|a| a.into_pyarray(py).into_any())
@@ -3676,7 +3681,7 @@ pub fn vjp<'py>(
     };
     let model = primitive_model(model, "vjp")?;
     let wrt = parse_wrt(wrt)?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::Vjp)?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let cotangent = cotangent_values(cotangent, rows.num_samples(), compiled.num_observables())?;
     let samples: Vec<&[f64]> = (0..rows.num_samples()).map(|i| rows.sample(i)).collect();
@@ -3685,7 +3690,7 @@ pub fn vjp<'py>(
         .map_err(qml_to_config_err)?;
     let (n, num_features) = (plan.num_samples(), plan.num_features());
     let mut primitive = VjpRun::new(plan, params, cotangent);
-    run_primitive(py, "vjp", &mut primitive, exec, checked)?;
+    run_primitive(py, "vjp", &mut primitive, checked)?;
     let VjpRun {
         by_params,
         by_inputs,
@@ -3825,7 +3830,7 @@ pub fn kernel_matrix<'py>(
         exact,
     };
     let encoder = kernel_encoder(encoder)?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::KernelMatrix)?;
     let (feature_map, rows) = {
         // A copy: the encoder can be built on afterwards without changing it.
         let stack = encoder.try_borrow()?.stack.clone();
@@ -3858,7 +3863,7 @@ pub fn kernel_matrix<'py>(
     let kernel = FidelityKernel::from_states(rows, columns).map_err(qml_to_config_err)?;
     let (num_rows, num_columns) = (kernel.num_rows(), kernel.num_columns());
     let mut primitive = KernelRun::new(kernel);
-    run_primitive(py, "kernel_matrix", &mut primitive, exec, checked)?;
+    run_primitive(py, "kernel_matrix", &mut primitive, checked)?;
     let matrix = primitive.into_matrix().map_err(qml_to_py_err)?;
     let matrix = array2(num_rows, num_columns, matrix).map_err(shape_to_py_err)?;
     Ok(matrix.into_pyarray(py))
@@ -3910,6 +3915,8 @@ pub(crate) fn register(qml: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use crate::bindings::extract::index_only;
+    use crate::bindings::test_support::UnpairableBackend;
+    use crate::infrastructure::OptLevel;
     use polypus_qml::SizeLimit;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4771,60 +4778,20 @@ mod tests {
         assert_eq!(counters.get(), (1, 3, 1));
     }
 
-    /// A backend whose own default planner it cannot serve (shot
-    /// distribution it does not support), so no scheduler can be built over
-    /// it; it counts its closes.
-    struct UnpairableBackend {
-        closes: Arc<AtomicUsize>,
-    }
-
-    impl QuantumBackend for UnpairableBackend {
-        fn run_circuits(
-            &self,
-            qcs: &[BoundCircuit],
-            _params: &RunParams,
-        ) -> Result<Vec<Counts>, crate::infrastructure::BackendError> {
-            Ok(qcs.iter().map(|_| Counts::new()).collect())
-        }
-
-        fn capabilities(&self) -> crate::infrastructure::BackendCapabilities {
-            crate::infrastructure::BackendCapabilities {
-                max_concurrency: 1,
-                supports_shot_distribution: false,
-            }
-        }
-
-        fn default_planner(&self) -> Arc<dyn crate::infrastructure::Planner> {
-            Arc::new(crate::infrastructure::ShotDistributingPlanner::new(2))
-        }
-
-        fn close(&self) {
-            self.closes.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
     #[test]
-    fn a_scheduler_that_cannot_be_built_closes_its_backend() {
-        // What `run_rows` and `fit` call, and `BlockRunner::sampled` through it:
-        // each failure closes the backend exactly once and returns the error.
+    fn a_block_runner_that_cannot_pair_its_backend_closes_it() {
+        // `BlockRunner::sampled` pairs through `prepare::scheduler_over`: the
+        // failure closes the backend exactly once and returns the error.
         let closes = Arc::new(AtomicUsize::new(0));
-        let backend = || {
-            Arc::new(UnpairableBackend {
-                closes: Arc::clone(&closes),
-            })
-        };
-        match scheduler_over(backend(), run_params(1, 8)) {
+        let backend = Arc::new(UnpairableBackend {
+            closes: Arc::clone(&closes),
+        });
+        match BlockRunner::sampled(backend, run_params(1, 8), 8) {
             Err(InfrastructureError::IncompatiblePlanner(_)) => {}
             Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
             Ok(_) => panic!("the pairing must fail"),
         }
         assert_eq!(closes.load(Ordering::SeqCst), 1);
-        match BlockRunner::sampled(backend(), run_params(1, 8), 8) {
-            Err(InfrastructureError::IncompatiblePlanner(_)) => {}
-            Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
-            Ok(_) => panic!("the pairing must fail"),
-        }
-        assert_eq!(closes.load(Ordering::SeqCst), 2);
     }
 
     /// Wraps a primitive: counts the blocks it builds, and cancels `token`
