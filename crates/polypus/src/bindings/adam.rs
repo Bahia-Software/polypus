@@ -1,6 +1,8 @@
 use polypus_optimizers::{AdamRule, OptimizerError};
 use pyo3::prelude::*;
 
+use super::extract::{optional_setting, setting, UnsignedArg};
+
 /// Adam optimizer configuration: Kingma and Ba's Adam with bias correction,
 /// climbing the fitness along its gradient, or Polyak's heavy-ball momentum
 /// with `rule="momentum"`.
@@ -13,11 +15,17 @@ use pyo3::prelude::*;
 /// `best_params` is the best of the parameters measured. The settings
 /// are validated when `train`/`qml.train` starts, before any circuit runs: an
 /// invalid one raises `ValueError` (contract C-5).
+///
+/// Its integer settings are integers from 0 to their type's largest value
+/// (2³² − 1, 2⁶⁴ − 1 for `seed`), checked whenever they are passed or set:
+/// another one raises `polypus.ConfigurationError` (a `ValueError`) naming it,
+/// and a value that is not an integer (a `bool`, NumPy's `bool_` or a `float`
+/// too) `TypeError` (contract C-11, **Builder integers**). A setting's own
+/// minimum, where it has one, is checked when `train` starts (contract C-5).
 #[pyclass(module = "polypus")]
 pub struct Adam {
     /// Iterations, each one batch of `2·dimensions + 1` circuits and one step;
     /// the final parameters cost one circuit more. At least 1.
-    #[pyo3(get, set)]
     pub max_iters: u32,
     /// Step size, finite and `> 0`. Defaults to `0.1`, not deep learning's
     /// `0.001`: the parameters are rotation angles in radians, not network
@@ -48,7 +56,6 @@ pub struct Adam {
     pub tolerance: f64,
     /// Iterations over which the best-fitness improvement is measured, at
     /// least 1. Defaults to 20.
-    #[pyo3(get, set)]
     pub patience: u32,
     /// Step of the central finite difference that estimates the gradient,
     /// finite and `> 0`. Defaults to `0.2`. Shot noise in the two fitness
@@ -65,7 +72,6 @@ pub struct Adam {
     /// `train`/`qml.train` per the precedence rule (contract C-7): the explicit
     /// `seed` kwarg passed to the call wins; this field is the fallback; a fresh
     /// OS-entropy value is used when neither is set. `None` by default.
-    #[pyo3(get, set)]
     pub seed: Option<u64>,
 }
 
@@ -79,20 +85,28 @@ fn parse_rule(name: &str) -> PyResult<AdamRule> {
 #[pymethods]
 impl Adam {
     #[new]
-    #[pyo3(signature = (max_iters = 100, learning_rate = 0.1, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8, bounds = (-std::f64::consts::PI, std::f64::consts::PI), tolerance = 0.01, patience = 20, finite_difference_step = 0.2, rule = "adam", seed = None))]
-    pub fn new(
-        max_iters: u32,
+    #[pyo3(
+        signature = (max_iters = UnsignedArg::of(100), learning_rate = 0.1, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8, bounds = (-std::f64::consts::PI, std::f64::consts::PI), tolerance = 0.01, patience = UnsignedArg::of(20), finite_difference_step = 0.2, rule = "adam", seed = None),
+        text_signature = "(max_iters=100, learning_rate=0.1, beta1=0.9, beta2=0.999, epsilon=1e-8, bounds=..., tolerance=0.01, patience=20, finite_difference_step=0.2, rule=\"adam\", seed=None)"
+    )]
+    pub(crate) fn new(
+        max_iters: UnsignedArg<u32>,
         learning_rate: f64,
         beta1: f64,
         beta2: f64,
         epsilon: f64,
         bounds: (f64, f64),
         tolerance: f64,
-        patience: u32,
+        patience: UnsignedArg<u32>,
         finite_difference_step: f64,
         rule: &str,
-        seed: Option<u64>,
+        seed: Option<UnsignedArg<u64>>,
     ) -> PyResult<Self> {
+        // The integers' ranges first, in the order of the signature, then the
+        // rule.
+        let max_iters = setting("max_iters", &max_iters, u32::MAX)?;
+        let patience = setting("patience", &patience, u32::MAX)?;
+        let seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
         Ok(Adam {
             max_iters,
             learning_rate,
@@ -106,6 +120,49 @@ impl Adam {
             rule: parse_rule(rule)?,
             seed,
         })
+    }
+
+    /// Iterations, each one batch of `2·dimensions + 1` circuits and one step:
+    /// an integer up to 2³² − 1; at least 1, checked when `train` starts.
+    #[getter]
+    fn max_iters(&self) -> u32 {
+        self.max_iters
+    }
+
+    #[setter]
+    fn set_max_iters(&mut self, max_iters: UnsignedArg<u32>) -> PyResult<()> {
+        self.max_iters = setting("max_iters", &max_iters, u32::MAX)?;
+        Ok(())
+    }
+
+    /// Iterations over which the best-fitness improvement is measured, an
+    /// integer up to 2³² − 1; at least 1, checked when `train` starts.
+    /// Defaults to 20.
+    #[getter]
+    fn patience(&self) -> u32 {
+        self.patience
+    }
+
+    #[setter]
+    fn set_patience(&mut self, patience: UnsignedArg<u32>) -> PyResult<()> {
+        self.patience = setting("patience", &patience, u32::MAX)?;
+        Ok(())
+    }
+
+    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
+    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
+    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
+    /// this field is the fallback; a fresh OS-entropy value is used when
+    /// neither is set. `None` by default.
+    #[getter]
+    fn seed(&self) -> Option<u64> {
+        self.seed
+    }
+
+    #[setter]
+    fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
+        self.seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
+        Ok(())
     }
 
     /// How the gradient becomes a step: `"adam"` (the default; Kingma and

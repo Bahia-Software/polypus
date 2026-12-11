@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyModule};
 
@@ -496,12 +496,14 @@ pub(super) fn is_numpy_bool(ob: &Bound<'_, PyAny>) -> bool {
 /// point, native (`Model.fit`, `TrainedModel.predict`/`run`, the primitives)
 /// and Qiskit (`run_quantum_circuit`, `train`, `qml.train`, `qml.predict`),
 /// the `dimensions` of `train` and `qml.train`, `polypus.Cunqa`'s `nodes` and
-/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`) and the
-/// `seed` of `Dataset.train_test_split`. The value when it fits in `T`, or the
-/// integer that does not (negative or oversized), kept so that the caller
-/// refuses it at its place in the order of checks, naming the argument,
-/// rather than PyO3's `OverflowError` at the call. A `bool` or any other type
-/// is a `TypeError`.
+/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`), the
+/// `seed` of `Dataset.train_test_split`, and the integers of the builders
+/// (contract C-11, **Builder integers**: the optimizers' settings,
+/// `polypus.Circuit`, `Param`, `qft`, `shor_order_finding`, `Qubo`, `Ising`).
+/// The value when it fits in `T`, or the integer that does not (negative or
+/// oversized), kept so that the caller refuses it at its place in the order of
+/// checks, naming the argument, rather than PyO3's `OverflowError` at the
+/// call. A `bool` or any other type is a `TypeError`.
 pub(crate) struct UnsignedArg<T>(Result<T, OutOfRangeCount>);
 
 impl<'a, 'py, T> FromPyObject<'a, 'py> for UnsignedArg<T>
@@ -579,6 +581,66 @@ impl<T: std::fmt::Display> std::fmt::Debug for UnsignedArg<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Builder integers (contract C-11): the integers of the optimizers, of
+// `polypus.Circuit` and its templates, and of `Qubo`/`Ising`, checked against
+// their type only, when they are passed or set.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// What a negative builder integer must be: the bound of its type, since the
+/// binding takes `0` (a setting's own minimum is checked elsewhere, C-5).
+const NON_NEGATIVE_INTEGER: &str = "an integer >= 0";
+
+/// What a negative optimizer `seed` or `CMAES.population_size`, which also
+/// take `None`, must be: the words of the execution `seed`'s refusal.
+const NON_NEGATIVE_INTEGER_OR_NONE: &str = "an integer >= 0 or None";
+
+/// An optimizer's integer setting `name` (`DE.generations`, `Adam.max_iters`,
+/// …) within its type, whose largest value is `max`: otherwise a
+/// `polypus.ConfigurationError`, as for the optimizer's `strategy` or `rule`,
+/// `"{name} must be an integer >= 0, got -1"` or
+/// `"{name} must be at most {max}, got …"`. The constructors and setters
+/// check this much; the setting's own minimum (`max_iters >= 1`…) is a C-5
+/// precondition, checked when `train` starts.
+pub(super) fn setting<T: Copy>(
+    name: &str,
+    value: &UnsignedArg<T>,
+    max: impl std::fmt::Display,
+) -> PyResult<T> {
+    value
+        .in_range(name, NON_NEGATIVE_INTEGER, max)
+        .map_err(crate::exceptions::configuration_error)
+}
+
+/// [`setting`] for a setting that also takes `None` (an optimizer's `seed`,
+/// `CMAES.population_size`): `None` stays `None`, and a negative value is
+/// `"{name} must be an integer >= 0 or None, got -1"`.
+pub(super) fn optional_setting<T: Copy>(
+    name: &str,
+    value: Option<&UnsignedArg<T>>,
+    max: impl std::fmt::Display,
+) -> PyResult<Option<T>> {
+    value
+        .map(|value| value.in_range(name, NON_NEGATIVE_INTEGER_OR_NONE, max))
+        .transpose()
+        .map_err(crate::exceptions::configuration_error)
+}
+
+/// The integer argument `name` of a circuit or observable builder (a qubit, a
+/// classical bit, `num_vars`, an index of `Qubo`'s `linear`…) within its type,
+/// whose largest value is `max`: otherwise a plain `ValueError`, as the
+/// builders' other checks, `"{name} must be an integer >= 0, got -1"` or
+/// `"{name} must be at most {max}, got …"`.
+pub(super) fn builder_integer<T: Copy>(
+    name: &str,
+    value: &UnsignedArg<T>,
+    max: impl std::fmt::Display,
+) -> PyResult<T> {
+    value
+        .in_range(name, NON_NEGATIVE_INTEGER, max)
+        .map_err(PyValueError::new_err)
 }
 
 /// A Python expression for an object whose only integer protocol is
@@ -1117,6 +1179,97 @@ mod tests {
             assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
             let err = as_u64(raising).err().unwrap();
             assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+        });
+    }
+
+    /// Contract C-11, **Builder integers**: an optimizer's setting out of its
+    /// type is a `polypus.ConfigurationError`, a circuit's or an observable's
+    /// integer a plain `ValueError`, both naming the argument and showing the
+    /// integer (an `__index__` object's by the integer it returns); `None`
+    /// stays `None` where the setting takes it.
+    #[test]
+    fn a_builder_integer_out_of_its_type_is_refused_by_name_with_its_class() {
+        Python::initialize();
+        Python::attach(|py| {
+            let eval = |source: &str| {
+                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
+                    .unwrap()
+            };
+            let as_u32 = |source: &str| eval(source).extract::<UnsignedArg<u32>>().unwrap();
+            let as_u64 = |source: &str| eval(source).extract::<UnsignedArg<u64>>().unwrap();
+            let as_usize = |source: &str| eval(source).extract::<UnsignedArg<usize>>().unwrap();
+            let configuration_error = crate::exceptions::configuration_error_type(py).unwrap();
+            let is_configuration_error =
+                |err: &PyErr| err.is_instance(py, configuration_error.as_any());
+            let message = |err: &PyErr| err.value(py).to_string();
+
+            // In range: the value, the whole of each type and `0` included.
+            let index_three = index_only("3");
+            for (source, value) in [("0", 0), ("2**32 - 1", u32::MAX), (index_three.as_str(), 3)] {
+                assert_eq!(
+                    setting("generations", &as_u32(source), u32::MAX).unwrap(),
+                    value
+                );
+            }
+            assert_eq!(
+                optional_setting("seed", Some(&as_u64("2**64 - 1")), u64::MAX).unwrap(),
+                Some(u64::MAX)
+            );
+            assert_eq!(
+                optional_setting::<u64>("seed", None, u64::MAX).unwrap(),
+                None
+            );
+            assert_eq!(
+                builder_integer("qubit", &as_usize(&index_three), usize::MAX).unwrap(),
+                3
+            );
+
+            // An optimizer's setting: `polypus.ConfigurationError`.
+            let index_minus_one = index_only("-1");
+            for (source, text) in [
+                ("-1", "generations must be an integer >= 0, got -1"),
+                (
+                    index_minus_one.as_str(),
+                    "generations must be an integer >= 0, got -1",
+                ),
+                (
+                    "2**32",
+                    "generations must be at most 4294967295, got 4294967296",
+                ),
+            ] {
+                let err = setting("generations", &as_u32(source), u32::MAX).unwrap_err();
+                assert!(is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
+            for (source, text) in [
+                ("-1", "seed must be an integer >= 0 or None, got -1"),
+                (
+                    "2**64",
+                    "seed must be at most 18446744073709551615, got 18446744073709551616",
+                ),
+            ] {
+                let err = optional_setting("seed", Some(&as_u64(source)), u64::MAX).unwrap_err();
+                assert!(is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
+
+            // A circuit's or an observable's integer: a plain `ValueError`.
+            for (source, text) in [
+                ("-1", "qubit must be an integer >= 0, got -1"),
+                (
+                    index_minus_one.as_str(),
+                    "qubit must be an integer >= 0, got -1",
+                ),
+                (
+                    "2**64",
+                    "qubit must be at most 18446744073709551615, got 18446744073709551616",
+                ),
+            ] {
+                let err = builder_integer("qubit", &as_usize(source), usize::MAX).unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py), "{source}: {err}");
+                assert!(!is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
         });
     }
 }
