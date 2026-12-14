@@ -21,3 +21,9 @@ other bits share registers in bit order, and counts keep the declared width. Aer
 runs a dynamic `polypus.Circuit` through that export; a user transpiler that does
 not declare `preserves_dynamic_instructions` is refused as on the native backend.
 `to_qasm3` still rejects dynamic circuits.
+`ParameterizedCircuit::from_qasm2` imports `reset`, gates after a measurement and
+the single-bit condition `if (f == 1) <gate>;` on a one-bit register (a broadcast
+`if` conditions each expansion), so the output of `to_qasm2` reads back as the same
+circuit. Classical bits are numbered by `creg` declaration order. `if` on `== 0`,
+a register wider than one bit, or a `reset` or `measure` is refused with the reason;
+`from_qasm3` still rejects dynamic programs.

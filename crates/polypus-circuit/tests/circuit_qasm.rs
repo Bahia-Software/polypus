@@ -489,18 +489,20 @@ fn creg_name_avoids_declared_gate() {
     assert!(qasm.contains("gate c1 a { x a; }\n"), "{qasm}");
     assert!(qasm.contains("creg c0[1];\ncreg c1_1[1];\n"), "{qasm}");
     assert!(qasm.contains("if (c1_1 == 1) x q[1];\n"), "{qasm}");
+    let back = ParameterizedCircuit::from_qasm2(&qasm).unwrap();
+    assert_eq!(back.gates(), qc.gates(), "{qasm}");
     // The gate called inside a condition is declared too.
     let conditioned = ParameterizedCircuit::from_qasm2(&src)
         .unwrap()
         .measure(1, 1);
     let call = conditioned.gates()[0].clone();
-    let qasm = ParameterizedCircuit::new(2)
-        .measure(1, 1)
-        .if_bit(1, call)
-        .to_qasm2_with_params(&[])
-        .unwrap();
+    let rebuilt = ParameterizedCircuit::new(2).measure(1, 1).if_bit(1, call);
+    let conditioned_gates = rebuilt.gates().to_vec();
+    let qasm = rebuilt.to_qasm2_with_params(&[]).unwrap();
     assert!(qasm.contains("gate c1 a { x a; }\n"), "{qasm}");
     assert!(qasm.contains("if (c1_1 == 1) c1 q[0];\n"), "{qasm}");
+    let back = ParameterizedCircuit::from_qasm2(&qasm).unwrap();
+    assert_eq!(back.gates(), conditioned_gates, "{qasm}");
 }
 
 /// Bound angles are written inside a condition.

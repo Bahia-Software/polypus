@@ -25,11 +25,19 @@
 //!   spec's unary functions `sin cos tan exp ln sqrt` — constant at top level,
 //!   over the formal parameters inside a gate body.
 //!
-//! Unsupported statements (`opaque`, `if`, `reset`) and gates that are neither
-//! built in nor declared are rejected with a [`CircuitError::Parse`] carrying
-//! the 1-based line number and naming the construct — never silently dropped.
-//! A gate acting on an already-measured qubit is likewise rejected: dynamic
-//! circuits are not importable yet (ADR 0011).
+//! Dynamic programs are imported (ADR 0011): `reset q;`, gates after a
+//! measurement, and the single-bit condition `if (f == 1) <gate>;` on a
+//! one-bit `creg` become [`GateInstruction::Reset`] and
+//! [`GateInstruction::IfBit`] (a broadcast `if` conditions each expansion).
+//! Classical bits are numbered by `creg` declaration order. Any other `if`
+//! (`== 0`, another value, a register wider than one bit, a conditioned
+//! `reset`, `measure` or `barrier`) is rejected with the reason and a pointer
+//! to the supported form.
+//!
+//! Unsupported statements (`opaque`, the other `if` forms) and gates that are
+//! neither built in nor declared are rejected with a [`CircuitError::Parse`]
+//! carrying the 1-based line number and naming the construct — never silently
+//! dropped.
 //!
 //! This is an **untrusted input surface**, so resource limits guard against
 //! denial-of-service inputs, each surfaced as a [`CircuitError::Parse`]. The
@@ -78,12 +86,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 /// Shorthand for building a [`CircuitError::Parse`].
-/// How the importers' refusals of a dynamic program (ADR 0011: not importable
-/// yet) begin or read, for [`CircuitError::is_dynamic_program`].
+/// How the importers' refusals of a dynamic program begin or read, for
+/// [`CircuitError::is_dynamic_program`]. The OpenQASM 3 importer refuses every
+/// `if`, `reset` and gate after a measurement (ADR 0011); the OpenQASM 2.0
+/// importer reads them and refuses only the `if` forms Polypus cannot express
+/// ([`IF_FORM_UNSUPPORTED`]).
 pub(crate) const IF_UNSUPPORTED: &str = "'if' statements are not supported";
 pub(crate) const RESET_UNSUPPORTED: &str = "'reset' is not supported";
 pub(crate) const GATE_AFTER_MEASURE: &str =
-    "after it was measured: dynamic circuits are not yet importable";
+    "after it was measured: the OpenQASM 3 importer does not read dynamic circuits";
+pub(crate) const IF_FORM_UNSUPPORTED: &str = "this 'if' form is not supported";
 
 pub(crate) fn err(line: usize, message: impl Into<String>) -> CircuitError {
     CircuitError::Parse {
@@ -792,10 +804,9 @@ struct Parser<'src> {
     num_qubits: usize,
     num_cbits: usize,
     gates: Vec<GateInstruction>,
-    /// Qubits already measured, for the dynamic-program check. The parser
-    /// emits per-qubit `Measure`s (never `MeasureAll`, which `finish`
-    /// synthesizes later), so tracking a qubit set is sufficient.
-    measured: BTreeSet<usize>,
+    /// The classical bit the `if` being parsed reads: every gate pushed while
+    /// it is set becomes an `IfBit` on it.
+    condition: Option<usize>,
     /// Gates declared so far with `gate` blocks, by name.
     gate_defs: HashMap<String, Arc<GateDefinition>>,
     /// Formal parameter names in scope while parsing a gate body (`None` at
@@ -835,7 +846,7 @@ pub(crate) fn parse_qasm2(src: &str) -> Result<ParameterizedCircuit, CircuitErro
         num_qubits: 0,
         num_cbits: 0,
         gates: Vec::new(),
-        measured: BTreeSet::new(),
+        condition: None,
         gate_defs: HashMap::new(),
         param_scope: None,
         expansion_budget: MAX_VALIDATED_EXPANSION,
@@ -961,14 +972,8 @@ impl Parser<'_> {
             "measure" => self.measure_stmt(),
             "gate" => self.gate_decl(line),
             "opaque" => self.opaque_decl(line),
-            "if" => Err(err(
-                line,
-                format!("{IF_UNSUPPORTED}: classical control (`if (creg==n) …`) makes a dynamic circuit, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation"),
-            )),
-            "reset" => Err(err(
-                line,
-                format!("{RESET_UNSUPPORTED}: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation"),
-            )),
+            "if" => self.if_stmt(line),
+            "reset" => self.reset_stmt(),
             _ => self.gate_stmt(name, line),
         }
     }
@@ -1131,6 +1136,95 @@ impl Parser<'_> {
             }
         }
         self.push_validated(GateInstruction::Barrier(indices), line)
+    }
+
+    /// `reset q;` / `reset q[i];`: one [`GateInstruction::Reset`] per qubit.
+    fn reset_stmt(&mut self) -> Result<(), CircuitError> {
+        let line = self.line();
+        let q = self.argument(true)?;
+        self.expect(Tok::Semi)?;
+        check_instructions(self.gates.len(), q.indices.len(), line)?;
+        for &qubit in &q.indices {
+            self.push_validated(GateInstruction::Reset(qubit), line)?;
+        }
+        Ok(())
+    }
+
+    /// `if (f == 1) <gate>;` with `f` a one-bit `creg`: the gate's expansions
+    /// each become an [`GateInstruction::IfBit`] reading `f`'s bit. Every other
+    /// form is refused with the reason (ADR 0011).
+    fn if_stmt(&mut self, line: usize) -> Result<(), CircuitError> {
+        const ADR: &str = "docs/adr/0011-dynamic-circuits.md";
+        let refuse =
+            |l: usize, why: String| err(l, format!("{IF_FORM_UNSUPPORTED}: {why} ({ADR})"));
+        self.expect(Tok::LParen)?;
+        let (name, name_line) = self.expect_ident("a classical register")?;
+        let (offset, size) = self
+            .cregs
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| (r.offset, r.size))
+            .ok_or_else(|| err(name_line, format!("undeclared classical register '{name}'")))?;
+        if self.peek() == Some(&Tok::LBracket) {
+            return Err(refuse(
+                name_line,
+                format!("'if' compares a whole register, not a bit of it; declare a one-bit register for the bit and write `if ({name} == 1)`"),
+            ));
+        }
+        self.expect(Tok::Eq)?;
+        self.expect(Tok::Eq)?;
+        let value = match self.next("a comparison value")? {
+            (Tok::Int(v), _) => Some(v),
+            (Tok::Real(_), _) => None,
+            (other, l) => {
+                return Err(err(
+                    l,
+                    format!("expected a comparison value, found {}", other.describe()),
+                ))
+            }
+        };
+        self.expect(Tok::RParen)?;
+        if size != 1 {
+            return Err(refuse(
+                line,
+                format!("register '{name}' has {size} bits and Polypus conditions read one bit; declare a one-bit register for the measured bit (`creg f[1]; measure q[0] -> f[0]; if (f == 1) …`)"),
+            ));
+        }
+        match value {
+            Some(1) => {}
+            Some(0) => {
+                return Err(refuse(
+                    line,
+                    "only `== 1` is supported (a gate that runs when the bit is 1, with no else branch); `== 0` has no equivalent form".to_string(),
+                ))
+            }
+            _ => {
+                return Err(refuse(
+                    line,
+                    "only `== 1` is supported on a one-bit register".to_string(),
+                ))
+            }
+        }
+        let (word, word_line) = self.expect_ident("a gate")?;
+        match word.as_str() {
+            "reset" | "measure" => {
+                return Err(refuse(
+                    word_line,
+                    format!("only a unitary gate can be conditioned, not '{word}'"),
+                ))
+            }
+            "if" | "barrier" | "qreg" | "creg" | "gate" | "opaque" | "include" => {
+                return Err(refuse(
+                    word_line,
+                    format!("only a unitary gate can be conditioned, not '{word}'"),
+                ))
+            }
+            _ => {}
+        }
+        self.condition = Some(offset);
+        let result = self.gate_stmt(word, word_line);
+        self.condition = None;
+        result
     }
 
     /// `measure q -> c;` (register or single-bit form).
@@ -1581,15 +1675,17 @@ impl Parser<'_> {
     }
 
     /// Append a fully-resolved instruction within the instruction budget,
-    /// rejecting a unitary on an already-measured qubit with the offending
-    /// line: the program would be dynamic, and the export cannot write one yet
-    /// (ADR 0011). The single push point for every statement handler.
+    /// wrapped in an `IfBit` while an `if` condition is being parsed. The
+    /// single push point for every statement handler.
     fn push_validated(&mut self, gate: GateInstruction, line: usize) -> Result<(), CircuitError> {
         check_instructions(self.gates.len(), 1, line)?;
-        check_terminal(&self.measured, &gate, line)?;
-        if let GateInstruction::Measure { qubit, .. } = &gate {
-            self.measured.insert(*qubit);
-        }
+        let gate = match self.condition {
+            Some(cbit) => GateInstruction::IfBit {
+                cbit,
+                gate: Box::new(gate),
+            },
+            None => gate,
+        };
         self.gates.push(gate);
         Ok(())
     }

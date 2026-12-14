@@ -393,6 +393,14 @@ fn qmio_programs() -> Vec<(String, bool)> {
             false,
         ),
         (format!("{QASM_HEAD}h q[0]\nmeasure q[0] -> c[0];\n"), false),
+        // The `if` forms the OpenQASM 2.0 importer refuses are dynamic too:
+        // a parse error that `is_dynamic_program` still recognises.
+        (format!("{QASM_HEAD}if (c == 0) x q[0];\n"), true),
+        (
+            "OPENQASM 2.0;\nqreg q[1];\ncreg c[2];\nif (c == 1) x q[0];\n".to_string(),
+            true,
+        ),
+        (format!("{QASM_HEAD}if (c == 1) reset q[0];\n"), true),
     ]
 }
 

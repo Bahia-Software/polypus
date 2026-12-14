@@ -169,15 +169,19 @@ pub enum CircuitError {
 
 impl CircuitError {
     /// Whether this is an OpenQASM importer's refusal of a dynamic program: a
-    /// `reset`, an `if`, or a gate on a qubit after its measurement. Such
-    /// programs are not importable yet (ADR 0011), so a consumer that forwards
-    /// OpenQASM text unread (QMIO's OpenQASM format) uses this to refuse them
-    /// as dynamic rather than send them on.
+    /// `reset`, an `if`, or a gate on a qubit after its measurement, as
+    /// the OpenQASM 3 importer refuses them, or an `if` form the OpenQASM 2.0
+    /// importer cannot express (ADR 0011). A consumer that forwards OpenQASM
+    /// text unread (QMIO's OpenQASM format) uses this, for text that does not
+    /// parse, to refuse it as dynamic rather than send it on.
     pub fn is_dynamic_program(&self) -> bool {
-        use crate::qasm_import::{GATE_AFTER_MEASURE, IF_UNSUPPORTED, RESET_UNSUPPORTED};
+        use crate::qasm_import::{
+            GATE_AFTER_MEASURE, IF_FORM_UNSUPPORTED, IF_UNSUPPORTED, RESET_UNSUPPORTED,
+        };
         match self {
             CircuitError::Parse { message, .. } => {
                 message.starts_with(IF_UNSUPPORTED)
+                    || message.starts_with(IF_FORM_UNSUPPORTED)
                     || message.starts_with(RESET_UNSUPPORTED)
                     || message.contains(GATE_AFTER_MEASURE)
             }

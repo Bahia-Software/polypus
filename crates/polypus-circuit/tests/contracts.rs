@@ -576,6 +576,19 @@ fn c2_export_is_a_fixed_point_on_the_fuzz_corpus() {
     assert!(checked >= 9, "corpus not found in {}", dir.display());
 }
 
+/// The dynamic seeds of the OpenQASM 2.0 corpus import (ADR 0011).
+#[test]
+fn dynamic_fuzz_seeds_import() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/from_qasm2");
+    for name in ["reset.qasm", "if_one_bit.qasm"] {
+        let src = std::fs::read_to_string(dir.join(name)).unwrap();
+        let qc = ParameterizedCircuit::from_qasm2(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(qc.is_dynamic(), "{name}");
+    }
+    let src = std::fs::read_to_string(dir.join("if_rejected_forms.qasm")).unwrap();
+    assert!(ParameterizedCircuit::from_qasm2(&src).is_err());
+}
+
 /// An imported program's classical width survives the round trip (issue
 /// #279): the export writes one `creg` as wide as all the program's `creg`s
 /// together — wider than the bits it writes, several registers, no
@@ -1046,6 +1059,18 @@ fn c2_qasm3_export_is_a_fixed_point_on_the_fuzz_corpus() {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let src = std::fs::read_to_string(&path).unwrap();
+        // `reject_*` seeds are dynamic programs the OpenQASM 3 importer must
+        // keep refusing (ADR 0011); the target returns early on them.
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("reject_")
+        {
+            let err = ParameterizedCircuit::from_qasm3(&src).unwrap_err();
+            assert!(err.is_dynamic_program(), "{}: {err}", path.display());
+            continue;
+        }
         let circuit = ParameterizedCircuit::from_qasm3(&src)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let exported = circuit.to_qasm3().unwrap();
@@ -1101,21 +1126,13 @@ fn c4_fluent_builder_accepts_gate_after_measure() {
     assert!(qc.is_dynamic());
 }
 
-/// The importer's rejection of a dynamic program: a parse error at `line`
-/// naming the qubit, saying dynamic circuits are not importable yet.
-fn assert_dynamic_rejected(src: &str, line: usize, qubit: usize) {
-    match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line: l, message }) => {
-            assert_eq!(l, line, "wrong line for {message:?}");
-            assert!(
-                message.contains(&format!("qubit {qubit} after it was measured"))
-                    && message.contains("not yet importable")
-                    && message.contains("adr/0011"),
-                "{message}"
-            );
-        }
-        other => panic!("expected a parse error at line {line}, got {other:?}"),
-    }
+/// The OpenQASM 2.0 importer reads a program with a gate after a measurement
+/// as a dynamic circuit (ADR 0011).
+fn assert_dynamic_imported(src: &str) {
+    assert!(
+        ParameterizedCircuit::from_qasm2(src).unwrap().is_dynamic(),
+        "{src}"
+    );
 }
 
 /// `id` is a unitary (the identity) like any gate: after a measurement of its
@@ -1130,7 +1147,7 @@ fn c4_id_after_measure_is_dynamic_in_builder_and_rejected_by_importer() {
     assert!(qc.is_dynamic());
 
     let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nid q[0];\n";
-    assert_dynamic_rejected(src, 5, 0);
+    assert_dynamic_imported(src);
 }
 
 /// The classification holds at every arity: a three-qubit gate makes the
@@ -1163,7 +1180,7 @@ fn c4_three_qubit_gates_on_any_measured_operand_are_dynamic() {
 
     let src =
         "OPENQASM 2.0;\nqreg q[3];\ncreg c[1];\nmeasure q[1] -> c[0];\ncswap q[0],q[2],q[1];\n";
-    assert_dynamic_rejected(src, 5, 1);
+    assert_dynamic_imported(src);
 }
 
 #[test]
@@ -1179,12 +1196,11 @@ fn c4_barrier_and_remeasure_after_measure_stay_terminal() {
     assert!(!qc.is_dynamic());
 }
 
-/// Until the OpenQASM 2.0 export writes dynamic circuits, the importer rejects
-/// them, so whatever imports also exports (C-2).
+/// The export writes dynamic circuits, so the importer reads them (C-2).
 #[test]
-fn c4_importer_rejects_gate_after_measure_with_line() {
+fn c4_importer_reads_gate_after_measure() {
     let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nx q[0];\n";
-    assert_dynamic_rejected(src, 5, 0);
+    assert_dynamic_imported(src);
 }
 
 #[test]

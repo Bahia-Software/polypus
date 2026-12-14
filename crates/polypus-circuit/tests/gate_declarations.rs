@@ -353,13 +353,14 @@ fn body_angles_are_validated_at_each_call() {
 }
 
 /// A declared gate is a unitary on all its qubits: a call on a measured qubit
-/// makes a dynamic program, which the importer does not read yet (C-4).
+/// makes a dynamic program, which imports.
 #[test]
-fn a_call_on_a_measured_qubit_is_rejected() {
+fn a_call_on_a_measured_qubit_imports_as_dynamic() {
     let src = format!(
         "{HEADER}gate g a,b {{ cx a,b; }}\nqreg q[3];\ncreg c[1];\nmeasure q[2] -> c[0];\ng q[0],q[2];\n"
     );
-    assert_parse_err(&src, "qubit 2 after it was measured", 7);
+    let qc = polypus_circuit::ParameterizedCircuit::from_qasm2(&src).unwrap();
+    assert!(qc.is_dynamic());
 }
 
 // ─────────────────────── Resource limits (hostile input) ──────────────────

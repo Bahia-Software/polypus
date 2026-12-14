@@ -3687,17 +3687,12 @@ mod tests {
         let backend = NativeStatevectorBackend::new(0);
         let cases = [
             (format!("{header}h q[0];\nmeasure q -> c;\n"), None),
-            (
-                format!("{header}reset q[0];\n"),
-                Some("'reset' is not supported"),
-            ),
-            (
-                format!("{header}measure q[0] -> c[0];\nx q[0];\n"),
-                Some("after it was measured"),
-            ),
+            // Dynamic programs import and run (ADR 0011).
+            (format!("{header}reset q[0];\nmeasure q -> c;\n"), None),
+            (format!("{header}measure q[0] -> c[0];\nx q[0];\n"), None),
             (
                 format!("{header}if(c==1) x q[0];\n"),
-                Some("'if' statements are not supported"),
+                Some("this 'if' form is not supported"),
             ),
             (
                 "not openqasm".to_string(),

@@ -360,7 +360,7 @@ fn test_parameterized_circuit_from_qasm2_unsupported_statement() {
     let qasm = r#"
     OPENQASM 2.0;
     qreg q[1];
-    reset q[0];
+    opaque magic a;
     "#;
 
     let result = ParameterizedCircuit::from_qasm2(qasm);
