@@ -385,21 +385,23 @@ fn qmio_not_compiled() -> Vec<String> {
     }
 }
 
-/// Why the QMIO path cannot build `circuit` as a terminal program, in the words
-/// of its QIR formats (`QmioError::Circuit`). An OpenQASM 2.0 program is
-/// imported as those formats import it, so `reset`, `if`, a gate after a
-/// measurement and a syntax error are reasons (QIR Base Profile, C-4); the
-/// default OpenQASM format forwards the text without that check. A dynamic
-/// `polypus.Circuit` is refused before any format serializes it; a terminal one
-/// is checked by the OpenQASM 2.0 export the default format sends. `None` for
-/// a Qiskit circuit, which is reported on its own.
+/// Why the QMIO path cannot build `circuit` as a terminal program
+/// (`QmioError::Circuit`). A dynamic circuit, a `polypus.Circuit` or OpenQASM
+/// 2.0 text with a `reset`, an `if` or a gate after a measurement, is refused
+/// by every format before it is serialized, with [`QMIO_REJECTS_DYNAMIC`]
+/// (C-4). Otherwise an OpenQASM 2.0 program is imported as the QIR formats
+/// import it, so a syntax error is a reason (the default OpenQASM format
+/// forwards such text unread), and a terminal `polypus.Circuit` is checked by
+/// the OpenQASM 2.0 export the default format sends. `None` for a Qiskit
+/// circuit, which is reported on its own.
 fn qmio_program_rejection(circuit: &BoundCircuit) -> Option<String> {
+    // The run's own decision (`qmio_rejects_as_dynamic`), so both agree.
+    if crate::infrastructure::qmio_rejects_as_dynamic(circuit) {
+        return Some(format!(
+            "could not build a circuit for QMIO: {QMIO_REJECTS_DYNAMIC}"
+        ));
+    }
     let built = match circuit {
-        BoundCircuit::Native(cc) if cc.is_dynamic() => {
-            return Some(format!(
-                "could not build a circuit for QMIO: {QMIO_REJECTS_DYNAMIC}"
-            ))
-        }
         BoundCircuit::Native(cc) => cc.try_to_qasm2().map(drop),
         BoundCircuit::Qasm2(qasm) => ParameterizedCircuit::from_qasm2(qasm)
             .and_then(|pc| pc.assign_parameters(&[]))
@@ -613,5 +615,65 @@ pub(super) fn template_is_dynamic(
     match source {
         crate::evaluation::CircuitSource::Native(pc) => pc.is_dynamic(),
         crate::evaluation::CircuitSource::Qiskit(qc) => qiskit_is_dynamic(qc.bind(py)),
+    }
+}
+
+/// Contract C-4 on QMIO: the reason `backend_compatibility` gives for an
+/// OpenQASM 2.0 string and the error its QMIO run fails with agree, in every
+/// program format: a `reset` or a gate after a measurement is refused by both
+/// before any socket exists (the endpoint is dead, so a forwarded program would
+/// fail to connect instead), and a terminal program has no such reason.
+#[cfg(all(test, feature = "qmio"))]
+mod qmio_agreement_tests {
+    use super::qmio_program_rejection;
+    use crate::infrastructure::execution_config::QmioProgramFormat;
+    use crate::infrastructure::{
+        BoundCircuit, OptLevel, QmioBackend, QuantumBackend, RunParams, QMIO_REJECTS_DYNAMIC,
+    };
+
+    const HEAD: &str = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\ncreg c[1];\n";
+
+    #[test]
+    fn the_check_and_the_run_agree_on_a_dynamic_openqasm_string() {
+        let reset = format!("{HEAD}x q[0];\nreset q[0];\nmeasure q[0] -> c[0];\n");
+        let measure_x = format!("{HEAD}measure q[0] -> c[0];\nx q[0];\n");
+        let terminal = format!("{HEAD}h q[0];\nmeasure q[0] -> c[0];\n");
+        assert_eq!(qmio_program_rejection(&BoundCircuit::Qasm2(terminal)), None);
+        let params = RunParams {
+            id: "qmio-agreement".to_string(),
+            shots: 8,
+            seed: Some(1),
+            opt_level: OptLevel::default(),
+        };
+        for program in [reset, measure_x] {
+            let circuit = BoundCircuit::Qasm2(program.clone());
+            let reason = qmio_program_rejection(&circuit).expect("a dynamic program is refused");
+            assert_eq!(
+                reason,
+                format!("could not build a circuit for QMIO: {QMIO_REJECTS_DYNAMIC}")
+            );
+            for format in [
+                QmioProgramFormat::OpenQasm,
+                QmioProgramFormat::QirText,
+                QmioProgramFormat::QirBitcode,
+            ] {
+                let backend = QmioBackend::new(
+                    "tcp://127.0.0.1:1".to_string(),
+                    format,
+                    0,
+                    None,
+                    "binary_count".to_string(),
+                )
+                .unwrap();
+                let message = backend
+                    .run_circuits(std::slice::from_ref(&circuit), &params)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    message.contains(QMIO_REJECTS_DYNAMIC),
+                    "{format:?}, {program}: check {reason:?}, run {message:?}"
+                );
+            }
+        }
     }
 }

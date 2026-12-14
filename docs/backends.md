@@ -891,11 +891,12 @@ raised, so a QPU's size is not checked.
 
 The QMIO entry reports what the QMIO path refuses before it sends a program: every
 circuit in a build without the `qmio` feature (the default wheel), a Qiskit
-`QuantumCircuit`, a dynamic `polypus.Circuit`, and a program that cannot be built as a
-terminal circuit (`reset`, `if`, a gate after a measurement, a syntax error), with the
-message the QIR program formats raise. QMIO targets the QIR Base Profile; the default
-OpenQASM format forwards OpenQASM text as it is, so with it such a program reaches
-QMIO's compiler without this check.
+`QuantumCircuit`, a dynamic circuit (a `polypus.Circuit`, or a program with `reset`,
+`if` or a gate after a measurement), and a program that does not parse. QMIO targets
+the QIR Base Profile, so every program format refuses a dynamic circuit before it is
+sent, with the same message as this entry. The default OpenQASM format forwards other
+OpenQASM text as it is, so a program with a syntax error reaches QMIO's compiler
+without this check.
 
 The check runs and connects to nothing. By default it is **structural**, so an accepted
 circuit can still fail for lack of resources. With `resources=True`, a circuit the

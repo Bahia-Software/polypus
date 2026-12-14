@@ -58,7 +58,7 @@ use crate::limits::{
 };
 use crate::qasm_import::{
     broadcast, builtin_gate, check_distinct, check_signature, check_terminal, err, normalize,
-    normalize_line_endings, ArgIndices, BuiltinGate,
+    normalize_line_endings, ArgIndices, BuiltinGate, IF_UNSUPPORTED, RESET_UNSUPPORTED,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -925,11 +925,11 @@ fn rejected_keyword(word: &str) -> Option<String> {
     let control_flow = "the OpenQASM 3 profile is straight-line code, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md)";
     Some(match word {
         "if" | "else" => format!(
-            "'if' statements are not supported: classical control makes a dynamic circuit; {control_flow}"
+            "{IF_UNSUPPORTED}: classical control makes a dynamic circuit; {control_flow}"
         ),
         "for" | "while" | "in" | "switch" | "case" | "default" | "break" | "continue" | "end"
         | "return" => format!("'{word}' is not supported: {control_flow}"),
-        "reset" => "'reset' is not supported: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md)".to_string(),
+        "reset" => format!("{RESET_UNSUPPORTED}: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md)"),
         "let" => "'let' is not supported: the profile has no aliases".to_string(),
         "const" => "'const' is not supported: the profile's only classical values are inputs and bits".to_string(),
         "output" => "'output' is not supported: the profile's only classical values are inputs and bits".to_string(),

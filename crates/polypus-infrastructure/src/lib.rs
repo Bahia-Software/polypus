@@ -58,7 +58,9 @@ pub use cunqa::{
     validate_walltime, CunqaBackend, InvalidWalltime, CUNQA_REJECTS_DYNAMIC, DEFAULT_WALLTIME,
 };
 pub use error::{EntropyError, SeedOutOfRange};
-pub use execution_config::{BackendConfig, ExecutionConfig, QMIO_REJECTS_DYNAMIC};
+pub use execution_config::{
+    qmio_rejects_as_dynamic, BackendConfig, ExecutionConfig, QMIO_REJECTS_DYNAMIC,
+};
 pub use local::LocalBackend;
 pub use native::{AdjointTask, NativeStatevectorBackend};
 #[cfg(feature = "qmio")]

@@ -488,7 +488,7 @@ impl QmioBackend {
     /// 2.0 program is imported for the QIR formats, whose importer refuses a
     /// dynamic program, and forwarded unread in the OpenQASM format.
     fn serialize_program(&self, circuit: &BoundCircuit) -> Result<ProgramPayload, QmioError> {
-        if matches!(circuit, BoundCircuit::Native(cc) if cc.is_dynamic()) {
+        if crate::qmio_rejects_as_dynamic(circuit) {
             return Err(QmioError::Circuit(QMIO_REJECTS_DYNAMIC.to_string()));
         }
         match self.program_format {

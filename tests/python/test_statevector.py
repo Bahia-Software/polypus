@@ -416,9 +416,14 @@ def test_rejects_circuits_above_the_qubit_ceiling(num_qubits):
 def test_rejects_a_dynamic_circuit(build):
     """A gate after a measurement makes the circuit dynamic (contract C-4, ADR
     0011): it has no single final state, so `statevector` refuses it with the
-    `ValueError` its other circuit errors raise, never a no-op measurement."""
+    `ValueError` its other circuit errors raise, never a no-op measurement.
+    The circuit is as wide as the ceiling allows: refused before the memory
+    budget, the allocation or a gate (a later refusal would raise the budget's
+    error or take far longer)."""
     import polypus
 
-    qc = build(polypus.Circuit(2))
+    qc = build(polypus.Circuit(_MAX_QUBITS))
+    start = time.perf_counter()
     with pytest.raises(ValueError, match="does not support dynamic circuits"):
         polypus.statevector(qc)
+    assert time.perf_counter() - start < 1.0

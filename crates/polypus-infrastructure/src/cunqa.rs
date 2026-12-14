@@ -690,6 +690,7 @@ mod tests {
                 .assign_parameters(&[])
                 .unwrap(),
         );
+        let attached = crate::attach::attach_calls();
         for result in [
             backend.run_circuits(std::slice::from_ref(&dynamic), &params),
             backend.run_shots_distributed(&dynamic, &[4, 4], &params),
@@ -701,6 +702,13 @@ mod tests {
                 other => panic!("expected Cunqa, got {other:?}"),
             }
         }
+        // Every seal call (conversion, run, `qraise`) attaches first: none was
+        // made.
+        assert_eq!(
+            crate::attach::attach_calls(),
+            attached,
+            "the seal was reached"
+        );
     }
 
     /// Raising the QPUs and running circuits, both reached while the run is

@@ -78,6 +78,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 /// Shorthand for building a [`CircuitError::Parse`].
+/// How the importers' refusals of a dynamic program (ADR 0011: not importable
+/// yet) begin or read, for [`CircuitError::is_dynamic_program`].
+pub(crate) const IF_UNSUPPORTED: &str = "'if' statements are not supported";
+pub(crate) const RESET_UNSUPPORTED: &str = "'reset' is not supported";
+pub(crate) const GATE_AFTER_MEASURE: &str =
+    "after it was measured: dynamic circuits are not yet importable";
+
 pub(crate) fn err(line: usize, message: impl Into<String>) -> CircuitError {
     CircuitError::Parse {
         line,
@@ -653,7 +660,7 @@ pub(crate) fn check_terminal(
         Some(q) => Err(err(
             line,
             format!(
-                "gate acts on qubit {q} after it was measured: dynamic circuits are not yet importable (docs/adr/0011-dynamic-circuits.md)"
+                "gate acts on qubit {q} {GATE_AFTER_MEASURE} (docs/adr/0011-dynamic-circuits.md)"
             ),
         )),
         None => Ok(()),
@@ -956,11 +963,11 @@ impl Parser<'_> {
             "opaque" => self.opaque_decl(line),
             "if" => Err(err(
                 line,
-                "'if' statements are not supported: classical control (`if (creg==n) …`) makes a dynamic circuit, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation",
+                format!("{IF_UNSUPPORTED}: classical control (`if (creg==n) …`) makes a dynamic circuit, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation"),
             )),
             "reset" => Err(err(
                 line,
-                "'reset' is not supported: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation",
+                format!("{RESET_UNSUPPORTED}: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation"),
             )),
             _ => self.gate_stmt(name, line),
         }

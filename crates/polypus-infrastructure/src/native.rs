@@ -216,6 +216,31 @@ impl NativeStatevectorBackend {
         }
     }
 
+    /// Contract C-4 (ADR 0011): refuse a dynamic native circuit in `qcs`
+    /// before the memory budget is consulted or the transpiler is called, so
+    /// one too wide to fit is still refused as dynamic. A transpiler that does
+    /// not declare it keeps dynamic instructions gets its own reason
+    /// ([`TRANSPILER_DROPS_DYNAMIC`]); otherwise the error is the one its
+    /// simulation and [`check_circuit`](Self::check_circuit) give. An OpenQASM
+    /// program cannot be dynamic here: the importer refuses one.
+    fn reject_dynamic_natives(&self, qcs: &[BoundCircuit]) -> Result<(), BackendError> {
+        for qc in qcs {
+            let BoundCircuit::Native(cc) = qc else {
+                continue;
+            };
+            if cc.is_dynamic() && !self.transpiler.preserves_dynamic_instructions() {
+                let err = BackendError::NativeCircuit(TRANSPILER_DROPS_DYNAMIC.to_string());
+                log::error!("native backend refused a circuit: {err}");
+                return Err(err);
+            }
+            polypus_sim::reject_dynamic(cc).map_err(|e| {
+                log::error!("native backend refused a circuit: {e}");
+                simulation_failed(&e)
+            })?;
+        }
+        Ok(())
+    }
+
     /// The cancellation epoch now: a sampled call reads it as it starts.
     fn cancel_epoch(&self) -> u64 {
         self.cancel_epoch.load(Ordering::Relaxed)
@@ -605,6 +630,7 @@ impl NativeStatevectorBackend {
         maps: bool,
         per_circuit: bool,
     ) -> Result<ExactPlan, BackendError> {
+        self.reject_dynamic_natives(qcs)?;
         let widest = representative_qubits(qcs);
         self.check_memory_against(widest, budget)?;
         Ok(ExactPlan {
@@ -1155,6 +1181,18 @@ impl NativeStatevectorBackend {
     where
         W: Fn(usize) -> f64 + Sync,
     {
+        // Contract C-4 (ADR 0011): a dynamic circuit has no single final state
+        // to differentiate, so it is refused before the memory budget is
+        // consulted, with the error `adjoint_gradient` gives.
+        if tasks.iter().any(|task| task.circuit.is_dynamic()) {
+            let e = SimError::DynamicCircuit {
+                operation: "the adjoint gradient",
+            };
+            log::error!("native adjoint gradient failed: {e}");
+            return Err(BackendError::NativeCircuit(format!(
+                "native adjoint gradient failed: {e}"
+            )));
+        }
         let widest = tasks
             .iter()
             .map(|task| task.circuit.num_qubits())
@@ -1967,6 +2005,7 @@ impl QuantumBackend for NativeStatevectorBackend {
         // many run at once by the batch's widest circuit. This is a pure resource
         // bound — counts are unchanged (see `run_batch_with_cap`). A widest circuit
         // that cannot fit even alone is refused before any window starts.
+        self.reject_dynamic_natives(qcs)?;
         let widest = widest_read(&circuits);
         self.check_memory(widest)?;
         let cap = max_statevector_concurrency(widest, rayon::current_num_threads());
@@ -2050,6 +2089,7 @@ impl QuantumBackend for NativeStatevectorBackend {
         // Evolve the shared circuit exactly once; the statevector is reused for
         // every batch's sampling. The evolution stops at its next checkpoint
         // once `cancel` is called; the sampling is not a checkpoint.
+        self.reject_dynamic_natives(std::slice::from_ref(qc))?;
         let source = self.concrete_circuit(qc, &opts)?;
         let concrete = source.circuit.as_ref();
         self.check_memory(concrete.num_qubits())?;

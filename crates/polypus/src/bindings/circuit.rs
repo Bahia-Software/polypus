@@ -302,6 +302,9 @@ pub fn statevector<'py>(
     // Binding stays on this side of the release: it is O(gates), allocates
     // nothing of size `2^n`, and reads the circuit through the `PyRef`.
     let concrete = qc.native().assign_parameters(&params).map_err(to_py_err)?;
+    // A dynamic circuit has no single final state (contract C-4, ADR 0011):
+    // refused first, so one too wide to fit is still refused as dynamic.
+    polypus_sim::reject_dynamic(&concrete).map_err(|e| PyValueError::new_err(e.to_string()))?;
     // Refuse a statevector the memory budget cannot hold before allocating it
     // (issue #215). Above the ceiling the simulator's `ValueError` stays the error.
     statevector_memory_check(concrete.num_qubits(), active_budget())?;

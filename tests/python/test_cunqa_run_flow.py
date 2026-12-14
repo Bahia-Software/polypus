@@ -275,8 +275,11 @@ def test_the_seal_rejects_a_dynamic_circuit_it_is_handed(monkeypatch, make):
     from polypus_python.cunqa import Cunqa
 
     fake.qraise(1, "00:10:00", family="fam")
+    before = fake.names()
     with pytest.raises(polypus.CunqaError, match=_DYNAMIC_REASON):
         Cunqa().run_qcs(qcs=[make()], shots=8, family_id="fam")
+    # Refused before the seal looks up a QPU, converts or runs anything.
+    assert fake.names() == before
     assert fake.runs == []
 
 

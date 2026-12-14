@@ -8,7 +8,9 @@ with a typed error before any backend work: `polypus.statevector` (a
 paths and its `check_circuit` (`polypus.NativeCircuitError`), the OpenQASM 2.0
 and 3, QIR and `inverse` exports (`CircuitError::DynamicCircuit`, whose
 `operation` is the method's name: `to_qasm2`, `to_qasm3`, `to_qir` or
-`inverse`), `PauliSumOracleFactory::new`, QMIO before it serializes anything,
+`inverse`), `PauliSumOracleFactory::new`, QMIO before it serializes anything (a
+`reset`, `if` or gate after a measurement in OpenQASM text included, in every
+program format),
 CUNQA (`polypus.CunqaError`, before `qraise`, Qiskit circuits with `reset` or
 classical control included, until its real test passes) and a native backend
 whose `Transpiler` does not declare `preserves_dynamic_instructions`.

@@ -168,6 +168,23 @@ pub enum CircuitError {
 }
 
 impl CircuitError {
+    /// Whether this is an OpenQASM importer's refusal of a dynamic program: a
+    /// `reset`, an `if`, or a gate on a qubit after its measurement. Such
+    /// programs are not importable yet (ADR 0011), so a consumer that forwards
+    /// OpenQASM text unread (QMIO's OpenQASM format) uses this to refuse them
+    /// as dynamic rather than send them on.
+    pub fn is_dynamic_program(&self) -> bool {
+        use crate::qasm_import::{GATE_AFTER_MEASURE, IF_UNSUPPORTED, RESET_UNSUPPORTED};
+        match self {
+            CircuitError::Parse { message, .. } => {
+                message.starts_with(IF_UNSUPPORTED)
+                    || message.starts_with(RESET_UNSUPPORTED)
+                    || message.contains(GATE_AFTER_MEASURE)
+            }
+            _ => false,
+        }
+    }
+
     /// [`CircuitError::InvalidTemplateArgument`] for `argument` of `template`.
     pub(crate) fn invalid_template_argument(
         template: &'static str,

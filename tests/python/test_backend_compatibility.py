@@ -52,6 +52,15 @@ CUNQA_REJECTS_DYNAMIC = (
 )
 
 
+# The reason QMIO's run raises for a dynamic circuit, in every program format
+# (ADR 0011; `QMIO_REJECTS_DYNAMIC` in polypus-infrastructure).
+QMIO_REJECTS_DYNAMIC = (
+    "QMIO runs terminal circuits only (no mid-circuit measurement, reset or "
+    "classically controlled gate; QIR Base Profile), and this circuit is dynamic; "
+    "see docs/adr/0011-dynamic-circuits.md"
+)
+
+
 # How each entry's backend is run.
 _RUN = {
     "aer": dict(infrastructure="local", backend="aer", seed=5),
@@ -813,6 +822,22 @@ class TestQmio:
             assert report["qmio"] == [self.NOT_COMPILED]
             _assert_coherent(circuit, report)
 
+    @pytest.mark.parametrize(
+        "program, dynamic",
+        [(RESET, True), (MID_MEASURE, True), (IF, True), (VALID, False)],
+        ids=["reset", "measure_then_x", "if", "terminal"],
+    )
+    def test_a_dynamic_program_gets_the_reason_the_run_raises(self, program, dynamic):
+        """Every QMIO format, the OpenQASM one that forwards text included,
+        refuses a dynamic program before sending it, with this reason (the
+        qmio-feature tests compare it with the run's error)."""
+        report = _report(program)
+        reason = f"could not build a circuit for QMIO: {QMIO_REJECTS_DYNAMIC}"
+        if dynamic:
+            assert report["qmio"] == [self.NOT_COMPILED, reason]
+        else:
+            assert report["qmio"] == [self.NOT_COMPILED]
+
     def test_a_quantum_circuit_is_rejected(self):
         from qiskit import QuantumCircuit
 
@@ -839,15 +864,6 @@ class TestQmio:
                 qc, shots=32, infrastructure="qmio", backend="polypus"
             )
         assert str(info.value) == report["qmio"][1]
-
-    @pytest.mark.parametrize("case", sorted(AER_ONLY))
-    def test_a_dynamic_program_is_rejected(self, case):
-        circuit, fragment = AER_ONLY[case]
-        report = _report(circuit)
-        assert report["qmio"][0] == self.NOT_COMPILED
-        (reason,) = report["qmio"][1:]
-        assert reason.startswith("could not build a circuit for QMIO: ")
-        assert fragment in reason
 
 
 class TestResources:
