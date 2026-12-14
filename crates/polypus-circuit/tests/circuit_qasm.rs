@@ -361,3 +361,185 @@ measure q -> c;
 ";
     assert_eq!(qasm, expected);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Dynamic circuits (encoding E1, ADR 0011)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const HEADER: &str = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n";
+
+/// The terminal export is the same text it was before E1: one `creg c[N]`.
+#[test]
+fn terminal_export_unchanged() {
+    let bell = ParameterizedCircuit::new(2)
+        .h(0)
+        .cx(0, 1)
+        .measure_all()
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert_eq!(
+        bell,
+        format!("{HEADER}qreg q[2];\ncreg c[2];\nh q[0];\ncx q[0],q[1];\nmeasure q -> c;\n")
+    );
+    let wide = ParameterizedCircuit::new(2)
+        .h(1)
+        .measure(0, 2)
+        .measure_all()
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert_eq!(
+        wide,
+        format!(
+            "{HEADER}qreg q[2];\ncreg c[3];\nh q[1];\nmeasure q[0] -> c[2];\n\
+             measure q[0] -> c[0];\nmeasure q[1] -> c[1];\n"
+        )
+    );
+    let partial = ParameterizedCircuit::new(3)
+        .x(2)
+        .measure(2, 0)
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert_eq!(
+        partial,
+        format!("{HEADER}qreg q[3];\ncreg c[1];\nx q[2];\nmeasure q[2] -> c[0];\n")
+    );
+}
+
+/// A reset that no `IfBit` reads from keeps the single register `c`.
+#[test]
+fn dynamic_without_conditions_keeps_one_register() {
+    let qasm = ParameterizedCircuit::new(2)
+        .h(0)
+        .measure(0, 0)
+        .reset(0)
+        .x(0)
+        .measure_all()
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert_eq!(
+        qasm,
+        format!(
+            "{HEADER}qreg q[2];\ncreg c[2];\nh q[0];\nmeasure q[0] -> c[0];\nreset q[0];\n\
+             x q[0];\nmeasure q -> c;\n"
+        )
+    );
+}
+
+#[test]
+fn dynamic_export_layout() {
+    // Declared width 5, the last bit never written: it still gets a register.
+    let src = format!(
+        "{HEADER}qreg q[5];\ncreg c[5];\nh q[0];\nh q[1];\nh q[2];\nh q[3];\nh q[4];\n\
+         measure q[1] -> c[1];\nmeasure q[3] -> c[3];\nmeasure q[0] -> c[0];\n"
+    );
+    let mut qc = ParameterizedCircuit::from_qasm2(&src).unwrap();
+    qc = qc
+        .if_bit(1, GateInstruction::X(0))
+        .if_bit(3, GateInstruction::Cx(0, 2));
+    let qasm = qc.to_qasm2_with_params(&[]).unwrap();
+    assert_eq!(
+        qasm,
+        format!(
+            "{HEADER}qreg q[5];\ncreg c0[1];\ncreg c1[1];\ncreg c2[1];\ncreg c3[1];\n\
+             creg c4[1];\nh q[0];\nh q[1];\nh q[2];\nh q[3];\nh q[4];\n\
+             measure q[1] -> c1[0];\nmeasure q[3] -> c3[0];\nmeasure q[0] -> c0[0];\n\
+             if (c1 == 1) x q[0];\nif (c3 == 1) cx q[0],q[2];\n"
+        )
+    );
+    // A run of unread bits shares one register; sizes sum to the width.
+    let wide = ParameterizedCircuit::new(1)
+        .measure(0, 5)
+        .if_bit(5, GateInstruction::X(0))
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert!(wide.contains("creg c0_5[5];\ncreg c5[1];\n"), "{wide}");
+    assert!(wide.contains("measure q[0] -> c5[0];\n"), "{wide}");
+}
+
+#[test]
+fn measure_all_on_dynamic_export() {
+    let qasm = ParameterizedCircuit::new(3)
+        .h(0)
+        .measure_all()
+        .if_bit(1, GateInstruction::X(2))
+        .measure_all()
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    let split = "measure q[0] -> c0[0];\nmeasure q[1] -> c1[0];\nmeasure q[2] -> c2[0];\n";
+    assert_eq!(
+        qasm,
+        format!(
+            "{HEADER}qreg q[3];\ncreg c0[1];\ncreg c1[1];\ncreg c2[1];\nh q[0];\n{split}\
+             if (c1 == 1) x q[2];\n{split}"
+        )
+    );
+}
+
+/// A declared gate named like a register stem pushes the register to the
+/// next free name; the gate keeps its own.
+#[test]
+fn creg_name_avoids_declared_gate() {
+    let src = format!("{HEADER}gate c1 a {{ x a; }}\nqreg q[2];\ncreg c[2];\nc1 q[0];\n");
+    let qc = ParameterizedCircuit::from_qasm2(&src)
+        .unwrap()
+        .measure(0, 1)
+        .if_bit(1, GateInstruction::X(1))
+        .reset(0);
+    let qasm = qc.to_qasm2_with_params(&[]).unwrap();
+    assert!(qasm.contains("gate c1 a { x a; }\n"), "{qasm}");
+    assert!(qasm.contains("creg c0[1];\ncreg c1_1[1];\n"), "{qasm}");
+    assert!(qasm.contains("if (c1_1 == 1) x q[1];\n"), "{qasm}");
+    // The gate called inside a condition is declared too.
+    let conditioned = ParameterizedCircuit::from_qasm2(&src)
+        .unwrap()
+        .measure(1, 1);
+    let call = conditioned.gates()[0].clone();
+    let qasm = ParameterizedCircuit::new(2)
+        .measure(1, 1)
+        .if_bit(1, call)
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert!(qasm.contains("gate c1 a { x a; }\n"), "{qasm}");
+    assert!(qasm.contains("if (c1_1 == 1) c1 q[0];\n"), "{qasm}");
+}
+
+/// Bound angles are written inside a condition.
+#[test]
+fn conditioned_angles_are_bound() {
+    let qasm = ParameterizedCircuit::new(1)
+        .measure(0, 0)
+        .if_bit(
+            0,
+            GateInstruction::Rz {
+                qubit: 0,
+                theta: Param(0),
+            },
+        )
+        .to_qasm2_with_params(&[0.5])
+        .unwrap();
+    assert!(qasm.contains("if (c0 == 1) rz(0.5) q[0];\n"), "{qasm}");
+}
+
+/// The program `tests/python/test_aer_dynamic_export.py` runs on Aer: a
+/// condition on bit 2 of five, in the middle of the register.
+#[test]
+fn dynamic_export_matches_aer_fixture() {
+    let qasm = ParameterizedCircuit::new(5)
+        .x(0)
+        .measure(0, 0)
+        .x(1)
+        .measure(1, 2)
+        .if_bit(2, GateInstruction::X(3))
+        .measure(3, 3)
+        .measure(4, 4)
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert_eq!(
+        qasm,
+        format!(
+            "{HEADER}qreg q[5];\ncreg c0_2[2];\ncreg c2[1];\ncreg c3_2[2];\nx q[0];\n\
+             measure q[0] -> c0_2[0];\nx q[1];\nmeasure q[1] -> c2[0];\n\
+             if (c2 == 1) x q[3];\nmeasure q[3] -> c3_2[0];\nmeasure q[4] -> c3_2[1];\n"
+        )
+    );
+}

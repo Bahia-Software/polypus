@@ -8,6 +8,13 @@
 //! export loses no precision: `pi/2` is `1.5707963267948966`, which a backend
 //! reads as exactly the angle the circuit holds.
 //!
+//! A dynamic circuit is written with one register per group of classical
+//! bits (encoding E1, ADR 0011): a bit some `IfBit` reads has a one-bit
+//! register of its own, and each maximal run of the other bits shares one,
+//! all declared in bit order. A reset is `reset q[i];` and an `IfBit` is
+//! `if (c<k> == 1) gate;`. A circuit no `IfBit` reads from keeps the single
+//! register `creg c[N];` of a terminal circuit.
+//!
 //! A declaration imported from OpenQASM 2.0 is re-emitted as it was written,
 //! unless it is named `q` or `c`, like the registers the export declares in
 //! OpenQASM 2.0's single namespace: then it is printed and renamed as below,
@@ -26,8 +33,8 @@
 use crate::custom_gate::{BodyOp, CustomGate, GateDefinition};
 use crate::error::CircuitError;
 use crate::expr::{fmt_number, print, Dialect, ExprArena};
-use crate::gate::{is_dynamic, GateInstruction, GateParam};
-use crate::naming::{reserved, DefinitionNames};
+use crate::gate::{GateInstruction, GateParam};
+use crate::naming::{assign, creg_stem, reserved, DefinitionNames};
 use crate::qasm_import::normalized;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -92,7 +99,7 @@ impl<'c> Declarations<'c> {
         // One pass over the instructions, allocating nothing without calls.
         let (mut qasm2, mut qasm3) = (Vec::new(), Vec::new());
         for gate in gates {
-            if let GateInstruction::Custom(call) = gate {
+            if let GateInstruction::Custom(call) = gate.unconditioned() {
                 let definition = call.definition();
                 match definition.dialect() {
                     Dialect::Qasm2 => qasm2.push(definition),
@@ -134,6 +141,14 @@ impl<'c> Declarations<'c> {
             printed,
             names,
         })
+    }
+
+    /// Every name the declarations take, and `q`: what a register avoids.
+    fn taken_names(&self) -> HashSet<String> {
+        let mut taken: HashSet<String> = HashSet::from(["q".to_string()]);
+        taken.extend(self.verbatim.iter().map(|d| d.name().to_string()));
+        taken.extend(self.printed.iter().map(|d| self.names.gate(d).to_string()));
+        taken
     }
 
     fn write(&self, out: &mut String) -> Result<(), CircuitError> {
@@ -250,11 +265,6 @@ pub(crate) fn write_qasm2(
     params: &[f64],
     exprs: &ExprArena,
 ) -> Result<String, CircuitError> {
-    // Until the export gives each bit an `IfBit` reads its own register
-    // (ADR 0011), no dynamic circuit is written.
-    if is_dynamic(gates) {
-        return Err(DYNAMIC);
-    }
     let mut out = String::new();
     out.push_str("OPENQASM 2.0;\n");
     out.push_str("include \"qelib1.inc\";\n");
@@ -265,26 +275,171 @@ pub(crate) fn write_qasm2(
     if num_qubits > 0 {
         let _ = writeln!(out, "qreg q[{num_qubits}];");
     }
-    if num_clbits > 0 {
-        let _ = writeln!(out, "creg c[{num_clbits}];");
-    }
+    let layout = ClassicalLayout::new(num_clbits, gates, &declarations);
+    layout.write(&mut out);
 
     let angles = Angles { params, exprs };
     let mut stack = Vec::new();
     for gate in normalized(gates, num_qubits) {
-        match statement(&gate) {
-            Statement::Gate(name) => write_gate(&mut out, name, &gate, angles, &mut stack)?,
-            Statement::Call(call) => write_call(&mut out, call, &declarations, angles, &mut stack)?,
-            Statement::Barrier(qubits) => write_barrier(&mut out, qubits),
-            Statement::Measure { qubit, cbit } => {
-                let _ = writeln!(out, "measure q[{qubit}] -> c[{cbit}];");
-            }
-            Statement::MeasureAll => write_measure_all(&mut out, num_qubits, num_clbits),
-            Statement::Dynamic => return Err(DYNAMIC),
-        }
+        let mut writer = Writer {
+            out: &mut out,
+            declarations: &declarations,
+            layout: &layout,
+            angles,
+            stack: &mut stack,
+            num_qubits,
+            num_clbits,
+        };
+        writer.instruction(&gate)?;
     }
 
     Ok(out)
+}
+
+/// One classical register of the export: the bits `start..start + len`.
+struct ClassicalRegister {
+    name: String,
+    start: usize,
+    len: usize,
+}
+
+/// How the classical bits are grouped into registers (see the module
+/// documentation).
+struct ClassicalLayout {
+    registers: Vec<ClassicalRegister>,
+}
+
+impl ClassicalLayout {
+    /// The registers for `width` bits. The names avoid the gate names the
+    /// export declares and `q` (OpenQASM 2.0 has one namespace).
+    fn new(width: usize, gates: &[GateInstruction], declarations: &Declarations<'_>) -> Self {
+        let mut read = vec![false; width];
+        let mut any_read = false;
+        for gate in gates {
+            if let GateInstruction::IfBit { cbit, .. } = gate {
+                if let Some(slot) = read.get_mut(*cbit) {
+                    *slot = true;
+                    any_read = true;
+                }
+            }
+        }
+        if width == 0 {
+            return Self { registers: vec![] };
+        }
+        if !any_read {
+            return Self {
+                registers: vec![ClassicalRegister {
+                    name: "c".to_string(),
+                    start: 0,
+                    len: width,
+                }],
+            };
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut bit = 0;
+        while bit < width {
+            let mut end = bit + 1;
+            if !read[bit] {
+                while end < width && !read[end] {
+                    end += 1;
+                }
+            }
+            spans.push((bit, end - bit));
+            bit = end;
+        }
+        let stems: Vec<String> = spans.iter().map(|&(s, l)| creg_stem(s, l)).collect();
+        let wanted: Vec<&str> = stems.iter().map(String::as_str).collect();
+        let mut taken = declarations.taken_names();
+        let names = assign(&wanted, 'c', Dialect::Qasm2, &mut taken);
+        Self {
+            registers: spans
+                .into_iter()
+                .zip(names)
+                .map(|((start, len), name)| ClassicalRegister { name, start, len })
+                .collect(),
+        }
+    }
+
+    fn write(&self, out: &mut String) {
+        for register in &self.registers {
+            let _ = writeln!(out, "creg {}[{}];", register.name, register.len);
+        }
+    }
+
+    /// Whether all the bits share the one register `c`.
+    fn is_single(&self) -> bool {
+        self.registers.len() <= 1
+    }
+
+    /// The register and the index in it of classical bit `bit`.
+    fn locate(&self, bit: usize) -> (&str, usize) {
+        let at = self.registers.partition_point(|r| r.start + r.len <= bit);
+        let register = &self.registers[at];
+        (&register.name, bit - register.start)
+    }
+}
+
+/// What writes the instructions of one export.
+struct Writer<'a> {
+    out: &'a mut String,
+    declarations: &'a Declarations<'a>,
+    layout: &'a ClassicalLayout,
+    angles: Angles<'a>,
+    stack: &'a mut Vec<f64>,
+    num_qubits: usize,
+    num_clbits: usize,
+}
+
+impl Writer<'_> {
+    fn instruction(&mut self, gate: &GateInstruction) -> Result<(), CircuitError> {
+        match statement(gate) {
+            Statement::Gate(name) => write_gate(self.out, name, gate, self.angles, self.stack),
+            Statement::Call(call) => {
+                write_call(self.out, call, self.declarations, self.angles, self.stack)
+            }
+            Statement::Barrier(qubits) => {
+                write_barrier(self.out, qubits);
+                Ok(())
+            }
+            Statement::Measure { qubit, cbit } => {
+                let (register, index) = self.layout.locate(cbit);
+                let _ = writeln!(self.out, "measure q[{qubit}] -> {register}[{index}];");
+                Ok(())
+            }
+            Statement::MeasureAll => {
+                self.measure_all();
+                Ok(())
+            }
+            Statement::Reset(qubit) => {
+                let _ = writeln!(self.out, "reset q[{qubit}];");
+                Ok(())
+            }
+            Statement::If { cbit, gate: inner } => {
+                let (register, _) = self.layout.locate(cbit);
+                let _ = write!(self.out, "if ({register} == 1) ");
+                match statement(inner) {
+                    Statement::Gate(_) | Statement::Call(_) => self.instruction(inner),
+                    _ => Err(CircuitError::InvalidConditionalGate {
+                        reason: "the conditioned instruction is not a unitary gate".into(),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// `measure q -> c;`, or one `measure` per qubit when the registers
+    /// differ in size (or the bits are split) and the register-wide form
+    /// would be invalid.
+    fn measure_all(&mut self) {
+        if self.layout.is_single() && self.num_clbits == self.num_qubits {
+            self.out.push_str("measure q -> c;\n");
+        } else {
+            for q in 0..self.num_qubits {
+                let (register, index) = self.layout.locate(q);
+                let _ = writeln!(self.out, "measure q[{q}] -> {register}[{index}];");
+            }
+        }
+    }
 }
 
 /// The values an export resolves angles with: the parameters' and the
@@ -314,14 +469,14 @@ enum Statement<'g> {
     Measure { qubit: usize, cbit: usize },
     /// `measure q -> c`.
     MeasureAll,
-    /// A reset or an `IfBit`, which this export does not write yet.
-    Dynamic,
+    /// `reset q[qubit]`.
+    Reset(usize),
+    /// `if (<register of cbit> == 1) gate`.
+    If {
+        cbit: usize,
+        gate: &'g GateInstruction,
+    },
 }
-
-/// What the OpenQASM 2.0 export returns for a dynamic circuit.
-const DYNAMIC: CircuitError = CircuitError::DynamicCircuit {
-    operation: "to_qasm2",
-};
 
 /// How `gate` is written. Exhaustive over the vocabulary (no wildcard arm),
 /// so a new instruction cannot compile until it says how it is exported.
@@ -379,7 +534,8 @@ fn statement(gate: &GateInstruction) -> Statement<'_> {
             }
         }
         G::MeasureAll => return Statement::MeasureAll,
-        G::Reset(_) | G::IfBit { .. } => return Statement::Dynamic,
+        G::Reset(qubit) => return Statement::Reset(*qubit),
+        G::IfBit { cbit, gate } => return Statement::If { cbit: *cbit, gate },
     })
 }
 
@@ -463,20 +619,6 @@ fn write_barrier(out: &mut String, qubits: &[usize]) {
         out.push_str("barrier");
         write_operands(out, qubits);
         out.push_str(";\n");
-    }
-}
-
-/// `measure q -> c;`, or one `measure` per qubit when the registers differ
-/// in size and the register-wide form would be invalid.
-fn write_measure_all(out: &mut String, num_qubits: usize, num_clbits: usize) {
-    if num_clbits == num_qubits {
-        out.push_str("measure q -> c;\n");
-    } else {
-        // Register sizes differ (mixed Measure/MeasureAll usage):
-        // `measure q -> c;` would be invalid, expand per qubit.
-        for q in 0..num_qubits {
-            let _ = writeln!(out, "measure q[{q}] -> c[{q}];");
-        }
     }
 }
 

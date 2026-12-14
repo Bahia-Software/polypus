@@ -15,3 +15,9 @@ When a circuit's branches do not fit the memory budget, pending branches are
 recomputed instead of stored, with the same counts.
 `StatevectorSimulator::run_and_sample_within` caps the statevectors a dynamic
 run keeps alive.
+`ConcreteCircuit::try_to_qasm2` and `to_qasm2_with_params` export dynamic circuits
+as OpenQASM 2.0 (encoding E1): a bit an `IfBit` reads gets a one-bit register, the
+other bits share registers in bit order, and counts keep the declared width. Aer
+runs a dynamic `polypus.Circuit` through that export; a user transpiler that does
+not declare `preserves_dynamic_instructions` is refused as on the native backend.
+`to_qasm3` still rejects dynamic circuits.

@@ -246,7 +246,7 @@ impl fmt::Display for CircuitError {
                 )?;
                 match *operation {
                     "to_qir" => write!(f, ": the QIR Base Profile has none")?,
-                    "to_qasm3" => write!(f, ": dynamic circuits are written in OpenQASM 2.0")?,
+                    "to_qasm3" => write!(f, ": write a dynamic circuit with to_qasm2 (OpenQASM 2.0)")?,
                     _ => {}
                 }
                 write!(f, "; see docs/adr/0011-dynamic-circuits.md")

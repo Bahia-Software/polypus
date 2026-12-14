@@ -281,15 +281,15 @@ class TestNativeCircuits:
 
     def test_dynamic_native_circuit_is_reported_not_raised(self):
         """A builder-made dynamic circuit (ADR 0011) gets a report, not an
-        exception: the native backend runs it on its branch engine, every
-        other backend rejects it with the reason its run raises."""
+        exception: the native backend runs it on its branch engine and Aer
+        runs the OpenQASM 2.0 export; CUNQA and QMIO reject it with the reason
+        their runs raise."""
         import polypus
 
         qc = polypus.Circuit(1).measure(0, 0).x(0)
         report = _report(qc)
         assert report["polypus"] == []
-        assert len(report["aer"]) == 1
-        assert "cannot be written in it" in report["aer"][0]
+        assert report["aer"] == []
         assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
         assert report["qmio"]
         _assert_coherent(qc, report)

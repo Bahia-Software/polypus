@@ -241,18 +241,9 @@ impl NativeStatevectorBackend {
     /// injected transpiler does not declare it keeps dynamic instructions,
     /// before the memory budget is consulted or the transpiler is called.
     fn refuse_dynamic_to_transpiler(&self, qcs: &[BoundCircuit]) -> Result<(), BackendError> {
-        if self.transpiler.preserves_dynamic_instructions() {
-            return Ok(());
-        }
-        let dynamic = qcs
-            .iter()
-            .any(|qc| matches!(qc, BoundCircuit::Native(cc) if cc.is_dynamic()));
-        if dynamic {
-            let err = BackendError::NativeCircuit(TRANSPILER_DROPS_DYNAMIC.to_string());
-            log::error!("native backend refused a circuit: {err}");
-            return Err(err);
-        }
-        Ok(())
+        refuse_dynamic_to_transpiler(self.transpiler.as_ref(), qcs).inspect_err(|e| {
+            log::error!("native backend refused a circuit: {e}");
+        })
     }
 
     /// The cancellation epoch now: a sampled call reads it as it starts.
@@ -1870,6 +1861,28 @@ const TRANSPILER_DROPS_DYNAMIC: &str =
     "the native backend's transpiler does not declare that it preserves dynamic instructions \
      (Transpiler::preserves_dynamic_instructions), so it is not given this dynamic circuit (a \
      mid-circuit measurement, reset or IfBit; see docs/adr/0011-dynamic-circuits.md)";
+
+/// The check behind [`NativeStatevectorBackend`]'s refusal of a dynamic native
+/// circuit for a `transpiler` that does not declare it preserves dynamic
+/// instructions, shared with the Aer backend, which hands native circuits to
+/// the same transpiler. [`TRANSPILER_DROPS_DYNAMIC`] is the error.
+pub(crate) fn refuse_dynamic_to_transpiler(
+    transpiler: &dyn Transpiler,
+    qcs: &[BoundCircuit],
+) -> Result<(), BackendError> {
+    if transpiler.preserves_dynamic_instructions() {
+        return Ok(());
+    }
+    let dynamic = qcs
+        .iter()
+        .any(|qc| matches!(qc, BoundCircuit::Native(cc) if cc.is_dynamic()));
+    if dynamic {
+        return Err(BackendError::NativeCircuit(
+            TRANSPILER_DROPS_DYNAMIC.to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// The error a simulation failure `e` reaches the caller as.
 fn simulation_failed(e: &SimError) -> BackendError {
