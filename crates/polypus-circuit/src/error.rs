@@ -46,10 +46,22 @@ pub enum CircuitError {
     ClbitOutOfRange { cbit: usize, max: usize },
     /// A two-qubit gate was given the same qubit twice.
     IdenticalQubits { qubit: usize },
-    /// A unitary gate acts on a qubit that was already measured, violating the
-    /// terminal-measurement model (contract C-4). See
-    /// `docs/adr/0001-terminal-measurements.md`.
-    QubitAlreadyMeasured { qubit: usize },
+    /// An [`IfBit`](crate::GateInstruction::IfBit) conditions an instruction
+    /// that is not a unitary: a measurement, a reset, a barrier or another
+    /// `IfBit`.
+    InvalidConditionalGate {
+        /// Human-readable description of the problem.
+        reason: String,
+    },
+    /// An operation that needs a terminal circuit (one final state, or a
+    /// format without mid-circuit measurement) was given a dynamic one: a
+    /// reset, an `IfBit`, or a gate after a measurement of one of its qubits
+    /// (see [`is_dynamic`](crate::is_dynamic) and
+    /// `docs/adr/0011-dynamic-circuits.md`).
+    DynamicCircuit {
+        /// The operation that refused the circuit (`inverse`, `QIR export`, …).
+        operation: &'static str,
+    },
     /// The OpenQASM 2.0 source could not be parsed
     /// (see [`ParameterizedCircuit::from_qasm2`](crate::ParameterizedCircuit::from_qasm2)).
     Parse {
@@ -205,9 +217,12 @@ impl fmt::Display for CircuitError {
                 f,
                 "two-qubit gate requires distinct qubits, got ({qubit}, {qubit})"
             ),
-            CircuitError::QubitAlreadyMeasured { qubit } => write!(
+            CircuitError::InvalidConditionalGate { reason } => {
+                write!(f, "invalid conditional gate (IfBit): {reason}")
+            }
+            CircuitError::DynamicCircuit { operation } => write!(
                 f,
-                "gate acts on qubit {qubit} after it was measured; Polypus circuits use terminal measurement (contract C-4)"
+                "{operation} does not support dynamic circuits (a mid-circuit measurement, reset or IfBit); see docs/adr/0011-dynamic-circuits.md"
             ),
             CircuitError::Parse { line, message } => {
                 write!(f, "QASM parse error at line {line}: {message}")

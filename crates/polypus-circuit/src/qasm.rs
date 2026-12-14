@@ -26,7 +26,7 @@
 use crate::custom_gate::{BodyOp, CustomGate, GateDefinition};
 use crate::error::CircuitError;
 use crate::expr::{fmt_number, print, Dialect, ExprArena};
-use crate::gate::{GateInstruction, GateParam};
+use crate::gate::{is_dynamic, GateInstruction, GateParam};
 use crate::naming::{reserved, DefinitionNames};
 use crate::qasm_import::normalized;
 use std::collections::{HashMap, HashSet};
@@ -250,6 +250,11 @@ pub(crate) fn write_qasm2(
     params: &[f64],
     exprs: &ExprArena,
 ) -> Result<String, CircuitError> {
+    // Until the export gives each bit an `IfBit` reads its own register
+    // (ADR 0011), no dynamic circuit is written.
+    if is_dynamic(gates) {
+        return Err(DYNAMIC);
+    }
     let mut out = String::new();
     out.push_str("OPENQASM 2.0;\n");
     out.push_str("include \"qelib1.inc\";\n");
@@ -275,6 +280,7 @@ pub(crate) fn write_qasm2(
                 let _ = writeln!(out, "measure q[{qubit}] -> c[{cbit}];");
             }
             Statement::MeasureAll => write_measure_all(&mut out, num_qubits, num_clbits),
+            Statement::Dynamic => return Err(DYNAMIC),
         }
     }
 
@@ -308,7 +314,14 @@ enum Statement<'g> {
     Measure { qubit: usize, cbit: usize },
     /// `measure q -> c`.
     MeasureAll,
+    /// A reset or an `IfBit`, which this export does not write yet.
+    Dynamic,
 }
+
+/// What the OpenQASM 2.0 export returns for a dynamic circuit.
+const DYNAMIC: CircuitError = CircuitError::DynamicCircuit {
+    operation: "OpenQASM 2.0 export",
+};
 
 /// How `gate` is written. Exhaustive over the vocabulary (no wildcard arm),
 /// so a new instruction cannot compile until it says how it is exported.
@@ -366,6 +379,7 @@ fn statement(gate: &GateInstruction) -> Statement<'_> {
             }
         }
         G::MeasureAll => return Statement::MeasureAll,
+        G::Reset(_) | G::IfBit { .. } => return Statement::Dynamic,
     })
 }
 

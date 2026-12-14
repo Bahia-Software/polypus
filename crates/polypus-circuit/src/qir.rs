@@ -198,10 +198,10 @@ impl QirWriter {
 ///
 /// - [`CircuitError::ParamIndexOutOfBounds`] if a gate references a parameter
 ///   index beyond `params` (only possible for manually assembled circuits).
-/// - [`CircuitError::QubitAlreadyMeasured`] if the sequence violates the
-///   terminal-measurement model (contract C-4). The Base Profile requires all
-///   measurements last, so a gate after a measurement is rejected outright —
-///   never silently reordered.
+/// - [`CircuitError::DynamicCircuit`] for a dynamic circuit (ADR 0011). The
+///   Base Profile requires all measurements last and has no reset or
+///   feedforward, so a gate after a measurement is rejected outright — never
+///   silently reordered.
 pub(crate) fn write_qir(
     num_qubits: usize,
     num_clbits: usize,
@@ -209,13 +209,18 @@ pub(crate) fn write_qir(
     params: &[f64],
     exprs: &ExprArena,
 ) -> Result<String, CircuitError> {
-    // Contract C-4: reject a gate acting on an already-measured qubit rather
-    // than deferring/reordering it past the measurement below.
-    if let Some(qubit) = crate::gate::terminal_measurement_violation(gates) {
-        return Err(CircuitError::QubitAlreadyMeasured { qubit });
+    // Reject a dynamic circuit rather than deferring/reordering a gate past
+    // the measurement below.
+    if crate::gate::is_dynamic(gates) {
+        return Err(DYNAMIC);
     }
     write_qir_module(num_qubits, num_clbits, gates, params, exprs)
 }
+
+/// What the QIR export returns for a dynamic circuit.
+const DYNAMIC: CircuitError = CircuitError::DynamicCircuit {
+    operation: "QIR export (Base Profile)",
+};
 
 /// Where [`lower`] resolves angles: the parameter values, the circuit's
 /// expressions, and scratch space to evaluate them.
@@ -430,6 +435,7 @@ fn lower(
                 measurements.insert(q, q);
             }
         }
+        GateInstruction::Reset(_) | GateInstruction::IfBit { .. } => return Err(DYNAMIC),
         // A call of a declared gate: expanded into built-in instructions
         // here, at the QIR lowering boundary, each lowered like any other.
         GateInstruction::Custom(call) => {

@@ -463,12 +463,13 @@ impl Simulator for StatevectorSimulator {
         if let Some(qubit) = polypus_circuit::repeated_qubit_violation(circuit.gates()) {
             return Err(SimError::RepeatedQubit { qubit });
         }
-        // Contract C-4: reject a gate acting on an already-measured qubit
-        // (defense in depth for hand-assembled circuits). `apply` treats
-        // measurements as no-ops, so without this the violation would be
-        // silently simulated as if the measurement were terminal.
-        if let Some(qubit) = polypus_circuit::terminal_measurement_violation(circuit.gates()) {
-            return Err(SimError::GateAfterMeasure { qubit });
+        // A dynamic circuit has no single final state. `apply` treats
+        // measurements as no-ops, so without this a gate after a measurement
+        // would be silently simulated as if the measurement were terminal.
+        if polypus_circuit::is_dynamic(circuit.gates()) {
+            return Err(SimError::DynamicCircuit {
+                operation: "the statevector simulator",
+            });
         }
         // Orchestration-level diagnostic, emitted once per run *outside* the
         // per-gate loop (never inside the hot kernels): which kernel path this

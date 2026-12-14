@@ -431,7 +431,7 @@ fn outside_basis(
 /// circuit cannot express (C-4), phrased like the OpenQASM importer's own
 /// rejections: `reset`, a gate on an already-measured qubit, classical control
 /// flow and legacy `c_if` conditions. A `barrier`, and measuring a qubit again,
-/// are allowed, exactly as in `polypus_circuit::terminal_measurement_violation`.
+/// are allowed, exactly as `polypus_circuit::is_dynamic` classifies them.
 fn dynamic_features(qc: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let py = qc.py();
     let mut measured = HashSet::new();

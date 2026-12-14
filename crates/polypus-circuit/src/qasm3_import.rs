@@ -869,7 +869,7 @@ struct Parser<'s> {
     num_cbits: usize,
     gate_defs: HashMap<String, Arc<GateDefinition>>,
     gates: Vec<GateInstruction>,
-    /// Qubits already measured, for the terminal-measurement check (C-4).
+    /// Qubits already measured: the profile is terminal (ADR 0011).
     measured: BTreeSet<usize>,
     exprs: ExprArena,
     /// Body statements the calls of declared gates may still visit, at parse
@@ -2027,7 +2027,7 @@ impl<'s> Parser<'s> {
             num_qubits: self.num_qubits,
             num_params: self.inputs.len(),
             gates: self.gates,
-            measured: Default::default(),
+            dynamic: Default::default(),
             exprs: self.exprs,
             param_names: self.inputs,
             // `num_cbits` is the running sum of every `bit` register, capped by

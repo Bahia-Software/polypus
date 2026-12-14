@@ -5108,14 +5108,11 @@ mod tests {
     fn an_invalid_concrete_circuit_is_an_error_not_a_panic() {
         use polypus_circuit::GateInstruction;
 
-        // A gate after the terminal measurement breaks C-4.
-        let invalid = ConcreteCircuit::new_unchecked(
-            1,
-            vec![GateInstruction::MeasureAll, GateInstruction::H(0)],
-        );
+        // A gate on a qubit outside the register.
+        let invalid = ConcreteCircuit::new_unchecked(1, vec![GateInstruction::H(1)]);
         assert!(matches!(
             parameterized_from_concrete(invalid),
-            Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
+            Err(CircuitError::QubitOutOfRange { qubit: 1, .. })
         ));
     }
 

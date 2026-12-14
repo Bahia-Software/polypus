@@ -352,13 +352,14 @@ fn body_angles_are_validated_at_each_call() {
     );
 }
 
-/// C-4 holds for calls: a declared gate is a unitary on all its qubits.
+/// A declared gate is a unitary on all its qubits: a call on a measured
+/// qubit makes the circuit dynamic (C-4).
 #[test]
-fn a_call_on_a_measured_qubit_is_rejected() {
+fn a_call_on_a_measured_qubit_is_dynamic() {
     let src = format!(
         "{HEADER}gate g a,b {{ cx a,b; }}\nqreg q[3];\ncreg c[1];\nmeasure q[2] -> c[0];\ng q[0],q[2];\n"
     );
-    assert_parse_err(&src, "qubit 2 after it was measured", 7);
+    assert!(ParameterizedCircuit::from_qasm2(&src).unwrap().is_dynamic());
 }
 
 // ─────────────────────── Resource limits (hostile input) ──────────────────
@@ -507,10 +508,9 @@ fn builder_validates_pushed_calls() {
     measured
         .try_push(GateInstruction::Measure { qubit: 0, cbit: 0 })
         .unwrap();
-    assert_eq!(
-        measured.try_push(imported.gates()[0].clone()),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
+    // A call on a measured qubit is accepted and makes the circuit dynamic.
+    measured.try_push(imported.gates()[0].clone()).unwrap();
+    assert!(measured.is_dynamic());
 }
 
 // ──────────────────────── Calls with free parameters ──────────────────────
