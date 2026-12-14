@@ -43,3 +43,8 @@ Python: `polypus.Circuit.reset(qubit)`, the context manager `Circuit.if_bit(cbit
 block is atomic and refuses `measure`, `measure_all`, `reset`, `barrier`, `compose`
 and a nested `if_bit` with `ValueError`), and the `Circuit.is_dynamic` property.
 `repr` of a dynamic circuit ends with `dynamic=True`.
+`shor_order_finding_semiclassical(a, modulus, rounds)` in
+`polypus_circuit::templates` and `polypus.circuits.templates`: Shor's order
+finding with a semiclassical inverse QFT on `2n + 3` qubits, one counting qubit
+measured and recycled per round; classical bit `j` holds bit `j` of the phase
+estimate.
