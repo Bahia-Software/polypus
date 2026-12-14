@@ -18,8 +18,13 @@ run keeps alive.
 `ConcreteCircuit::try_to_qasm2` and `to_qasm2_with_params` export dynamic circuits
 as OpenQASM 2.0 (encoding E1): a bit an `IfBit` reads gets a one-bit register, the
 other bits share registers in bit order, and counts keep the declared width. Aer
-runs a dynamic `polypus.Circuit` through that export; a user transpiler that does
-not declare `preserves_dynamic_instructions` is refused as on the native backend.
+runs a dynamic `polypus.Circuit` through that export, with qubit truncation off for
+a batch with classical control (Aer 0.17 fails on a condition on a qubit no
+measurement depends on); a user transpiler that does not declare
+`preserves_dynamic_instructions` is refused as on the native backend.
+A CI step (`just dynamic-aer`) compares native and Aer distributions on dynamic
+circuits (teleportation, active reset, semiclassical phase estimation and random
+circuits) with a chi-squared test at p = 1e-6.
 `to_qasm3` still rejects dynamic circuits.
 `ParameterizedCircuit::from_qasm2` imports `reset`, gates after a measurement and
 the single-bit condition `if (f == 1) <gate>;` on a one-bit register (a broadcast

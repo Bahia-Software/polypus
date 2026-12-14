@@ -52,8 +52,10 @@ jobs:
   # 180 minutes (#606). Runner speed varies: in a six-shard trial the same
   # unmutated tests took 12 s on some runners and 24 s on others, and the
   # shards took 47 to 91 minutes. Physics is sized for the slow runners, hence
-  # eight shards. The step stops cargo-mutants at 180 minutes, leaving the job
-  # 15 more to summarise and upload what it got. Keep `CRATES` in `report` in
+  # eight shards. Sim has 1067 mutants as of December 2026, 153 of them in
+  # the dynamic-circuit engine (src/dynamic, ADR 0011), hence five shards.
+  # The step stops cargo-mutants at 180 minutes, leaving the job 15 more to
+  # summarise and upload what it got. Keep `CRATES` in `report` in
   # step with this matrix.
   mutants:
     name: cargo-mutants (${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }})
@@ -65,9 +67,11 @@ jobs:
         include:
           - { crate: polypus-circuit, shard: 0, shards: 2 }
           - { crate: polypus-circuit, shard: 1, shards: 2 }
-          - { crate: polypus-sim, shard: 0, shards: 3 }
-          - { crate: polypus-sim, shard: 1, shards: 3 }
-          - { crate: polypus-sim, shard: 2, shards: 3 }
+          - { crate: polypus-sim, shard: 0, shards: 5 }
+          - { crate: polypus-sim, shard: 1, shards: 5 }
+          - { crate: polypus-sim, shard: 2, shards: 5 }
+          - { crate: polypus-sim, shard: 3, shards: 5 }
+          - { crate: polypus-sim, shard: 4, shards: 5 }
           - { crate: polypus-physics, shard: 0, shards: 8 }
           - { crate: polypus-physics, shard: 1, shards: 8 }
           - { crate: polypus-physics, shard: 2, shards: 8 }
@@ -176,7 +180,7 @@ jobs:
       TITLE: "mutation: weekly score"
       # Every crate of the matrix, with its number of shards.
       CRATES: >-
-        polypus-circuit:2 polypus-sim:3 polypus-physics:8 polypus-optimizers
+        polypus-circuit:2 polypus-sim:5 polypus-physics:8 polypus-optimizers
         polypus-observable polypus-backend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
