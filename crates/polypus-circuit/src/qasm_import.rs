@@ -1399,6 +1399,7 @@ impl Parser<'_> {
             (params.len(), args.len()),
             line,
         )?;
+        self.note_measured_arguments(args);
         check_instructions(self.gates.len(), broadcast_span(args), line)?;
         let params: Vec<GateParam> = params.iter().map(|&v| GateParam::Fixed(v)).collect();
         for qubits in Self::broadcast(args, line)? {
@@ -1427,6 +1428,7 @@ impl Parser<'_> {
             (params.len(), args.len()),
             line,
         )?;
+        self.note_measured_arguments(args);
         check_instructions(self.gates.len(), broadcast_span(args), line)?;
         self.expansion_budget = self
             .expansion_budget
@@ -1736,11 +1738,23 @@ impl Parser<'_> {
         ))
     }
 
+    /// Record a dynamic construct early: a gate application whose arguments
+    /// include a measured qubit, before any limit check can fail on it.
+    fn note_measured_arguments(&mut self, args: &[ArgIndices]) {
+        if args
+            .iter()
+            .any(|a| a.indices.iter().any(|q| self.measured.contains(q)))
+        {
+            self.seen_dynamic = true;
+        }
+    }
+
     /// Append a fully-resolved instruction within the instruction budget,
     /// wrapped in an `IfBit` while an `if` condition is being parsed. The
     /// single push point for every statement handler.
     fn push_validated(&mut self, gate: GateInstruction, line: usize) -> Result<(), CircuitError> {
-        check_instructions(self.gates.len(), 1, line)?;
+        // Before the limit check, so an error on the first gate after a
+        // measurement still marks the program dynamic.
         if gate
             .acts_on()
             .qubits()
@@ -1749,6 +1763,7 @@ impl Parser<'_> {
         {
             self.seen_dynamic = true;
         }
+        check_instructions(self.gates.len(), 1, line)?;
         if let GateInstruction::Measure { qubit, .. } = &gate {
             self.measured.insert(*qubit);
         }

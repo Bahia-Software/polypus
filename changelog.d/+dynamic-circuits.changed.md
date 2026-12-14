@@ -15,5 +15,6 @@ classical control included, until its real test passes) and a native backend
 whose `Transpiler` does not declare `preserves_dynamic_instructions`.
 `polypus.backend_compatibility` reports each of these reasons instead of
 raising on a dynamic `polypus.Circuit`.
-**BREAKING (Rust):** `max_statevector_concurrency` and `wave_concurrency` take
+**BREAKING (Rust):** `CircuitError::Parse` has a new public field `dynamic`, so a
+struct pattern on it needs `..`; `max_statevector_concurrency` and `wave_concurrency` take
 a `statevectors_per_circuit` argument (1 for terminal circuits).

@@ -27,3 +27,7 @@ the single-bit condition `if (f == 1) <gate>;` on a one-bit register (a broadcas
 circuit. Classical bits are numbered by `creg` declaration order. `if` on `== 0`,
 a register wider than one bit, or a `reset` or `measure` is refused with the reason;
 `from_qasm3` still rejects dynamic programs.
+`polypus_circuit::qasm2_has_dynamic_statement` reports whether OpenQASM 2.0 text has a
+statement that starts with `reset` or `if`, without parsing it;
+`CircuitError::is_dynamic_program` also holds for a parse error that follows a
+dynamic construct.
