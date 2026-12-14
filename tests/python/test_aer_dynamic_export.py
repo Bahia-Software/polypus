@@ -84,20 +84,67 @@ def test_condition_on_an_unmeasured_qubit_runs():
     assert counts == {"01": 25}
 
 
-def test_terminal_batch_keeps_truncation():
-    """Truncation changes Aer's counts for a seed, so a batch without control
-    flow keeps it: terminal circuits give the same counts as before."""
-    from polypus_python.local import _aer_options
+# Seeded Aer counts captured on main (3c8ccfa7), before dynamic circuits. A
+# terminal circuit with an idle qubit, which truncation drops, and a Qiskit
+# circuit with an ``if_else`` that Aer could already run. Aer seeds experiment
+# ``i`` of a batch from the run seed and ``i`` alone.
+_TERMINAL = (
+    'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\ncreg c[2];\n'
+    "h q[0];\nry(0.7) q[1];\nh q[2];\nmeasure q[0] -> c[0];\nmeasure q[1] -> c[1];\n"
+)
+_TERMINAL_AT_0 = {"11": 106, "10": 129, "00": 867, "01": 898}
+_TERMINAL_AT_1 = {"11": 104, "10": 118, "00": 915, "01": 863}
+_TERMINAL_AT_2 = {"11": 116, "01": 851, "10": 128, "00": 905}
+_FLOW_AT_0 = {"11": 494, "00": 514, "10": 476, "01": 516}
+_FLOW_AT_1 = {"11": 495, "10": 482, "00": 536, "01": 487}
+# Aer 0.17 cannot load this one with truncation on (see above).
+_UNLOADABLE = (
+    'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\ncreg c0[1];\n'
+    "creg c1[1];\nif (c1 == 1) x q[0];\nx q[2];\nmeasure q[2] -> c0[0];\n"
+)
+
+
+def _flow():
     from qiskit import QuantumCircuit
 
-    terminal = QuantumCircuit(2, 1)
-    terminal.h(0)
-    terminal.measure(0, 0)
-    assert _aer_options([terminal]) == {}
-    dynamic = terminal.copy()
-    with dynamic.if_test((dynamic.clbits[0], 1)):
-        dynamic.x(1)
-    assert _aer_options([terminal, dynamic]) == {"enable_truncation": False}
+    qc = QuantumCircuit(2, 2)
+    qc.h(0)
+    qc.measure(0, 0)
+    with qc.if_test((qc.clbits[0], 1)):
+        qc.x(0)
+    qc.h(1)
+    qc.measure(1, 1)
+    return qc
+
+
+def _run(qcs):
+    from polypus_python.local import Local
+
+    return Local().run_qcs(qcs=qcs, shots=2000, seed=5)
+
+
+def test_terminal_counts_alone_match_main():
+    assert _run([_TERMINAL]) == [_TERMINAL_AT_0]
+
+
+def test_counts_beside_control_flow_match_main():
+    assert _run([_flow(), _TERMINAL]) == [_FLOW_AT_0, _TERMINAL_AT_1]
+    assert _run([_TERMINAL, _flow(), _TERMINAL]) == [
+        _TERMINAL_AT_0,
+        _FLOW_AT_1,
+        _TERMINAL_AT_2,
+    ]
+
+
+def test_retry_keeps_each_circuit_at_its_seed():
+    """A batch Aer cannot load is run again: its terminal circuits truncated,
+    its control flow untruncated, each at its own index, so the terminal
+    circuits give the counts they would have beside a loadable circuit."""
+    unloadable, terminal = _run([_UNLOADABLE, _TERMINAL])
+    assert unloadable == {"01": 2000}
+    assert terminal == _TERMINAL_AT_1
+    *_, last = _run([_TERMINAL, _UNLOADABLE, _TERMINAL])
+    assert last == _TERMINAL_AT_2
 
 
 @pytest.mark.integration

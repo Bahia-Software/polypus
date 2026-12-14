@@ -18,9 +18,11 @@ run keeps alive.
 `ConcreteCircuit::try_to_qasm2` and `to_qasm2_with_params` export dynamic circuits
 as OpenQASM 2.0 (encoding E1): a bit an `IfBit` reads gets a one-bit register, the
 other bits share registers in bit order, and counts keep the declared width. Aer
-runs a dynamic `polypus.Circuit` through that export, with qubit truncation off for
-a batch with classical control (Aer 0.17 fails on a condition on a qubit no
-measurement depends on); a user transpiler that does not declare
+runs a dynamic `polypus.Circuit` through that export. A batch Aer 0.17 cannot load
+(a condition on a qubit no measurement depends on, which its qubit truncation drops)
+is run again with its control-flow circuits untruncated, every circuit at its
+original seed, so every batch Aer could load before keeps its seeded counts; a
+user transpiler that does not declare
 `preserves_dynamic_instructions` is refused as on the native backend.
 A CI step (`just dynamic-aer`) compares native and Aer distributions on dynamic
 circuits (teleportation, active reset, semiclassical phase estimation and random
