@@ -143,6 +143,11 @@ struct Report {
 /// `resources` is set.
 fn reasons(circuit: &Bound<'_, PyAny>, resources: bool) -> PyResult<Report> {
     let py = circuit.py();
+    // An open `if_bit` block is an error of its own, not a reason a backend
+    // rejects the circuit: raise it instead of folding it into the report.
+    if let Ok(native) = circuit.extract::<pyo3::PyRef<'_, super::circuit::Circuit>>() {
+        native.native()?;
+    }
     let bound = match super::extract::extract_bound_circuit(circuit) {
         Ok(bound) => bound,
         // A circuit with free parameters: no backend can run it. Each entry

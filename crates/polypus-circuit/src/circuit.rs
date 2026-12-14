@@ -1081,6 +1081,7 @@ impl ParameterizedCircuit {
     /// # Errors
     ///
     /// Those of [`try_if_bit`](Self::try_if_bit).
+    #[doc(hidden)]
     pub fn check_if_bit(&self, cbit: usize, gate: &GateInstruction) -> Result<(), CircuitError> {
         let probe = GateInstruction::IfBit {
             cbit,

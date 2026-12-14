@@ -19,11 +19,11 @@ use crate::infrastructure::BoundCircuit;
 /// template. A `polypus.Circuit` becomes [`CircuitSource::Native`] (binding
 /// will run GIL-free); any other object is assumed to be a Qiskit
 /// `QuantumCircuit`, preserving the original behaviour.
-pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> CircuitSource {
+pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> PyResult<CircuitSource> {
     if let Ok(native) = qc.extract::<PyRef<'_, Circuit>>() {
-        CircuitSource::Native(native.native().clone())
+        Ok(CircuitSource::Native(native.native()?.clone()))
     } else {
-        CircuitSource::Qiskit(qc.clone().unbind())
+        Ok(CircuitSource::Qiskit(qc.clone().unbind()))
     }
 }
 
@@ -39,7 +39,7 @@ const UNBOUND_PARAMETERS: &str = "circuit has unbound parameters and cannot be e
 ///   no backend binds them, and Aer would fail with its own error, issue #308).
 pub(super) fn extract_bound_circuit(qc: &Bound<'_, PyAny>) -> PyResult<BoundCircuit> {
     if let Ok(native) = qc.extract::<PyRef<'_, Circuit>>() {
-        let concrete = native.native().assign_parameters(&[]).map_err(|e| {
+        let concrete = native.native()?.assign_parameters(&[]).map_err(|e| {
             crate::exceptions::configuration_error(format!(
                 "{UNBOUND_PARAMETERS}: {e}. \
                  Bind values first via to_qasm2(params) or use polypus.train"

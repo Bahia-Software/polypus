@@ -233,3 +233,84 @@ def test_conditional_flip_runs_natively_and_round_trips():
     again = polypus.Circuit.from_qasm2(qc.to_qasm2())
     assert again.to_qasm2() == qc.to_qasm2()
     assert again.is_dynamic
+
+
+def _open_block_circuit():
+    qc = polypus.Circuit(2).x(0).measure(0, 0)
+    return qc, qc.if_bit(0)
+
+
+_READERS = {
+    "to_qasm2": lambda qc: qc.to_qasm2(),
+    "to_qasm3": lambda qc: qc.to_qasm3(),
+    "to_qir": lambda qc: qc.to_qir(),
+    "to_qir_bitcode": lambda qc: qc.to_qir_bitcode(),
+    "draw": lambda qc: qc.draw(),
+    "draw_svg": lambda qc: qc.draw("svg"),
+    "str": lambda qc: str(qc),
+    "repr_svg": lambda qc: qc._repr_svg_(),
+    "len": lambda qc: len(qc),
+    "is_dynamic": lambda qc: qc.is_dynamic,
+    "param_names": lambda qc: qc.param_names,
+    "num_params": lambda qc: qc.num_params,
+    "num_clbits": lambda qc: qc.num_clbits,
+    "clbits_width": lambda qc: qc.clbits_width,
+    "statevector": lambda qc: polypus.statevector(qc),
+    "run": lambda qc: polypus.run_quantum_circuit(
+        qc, shots=10, infrastructure="local", backend="polypus", seed=1
+    ),
+    "compatibility": lambda qc: polypus.backend_compatibility(qc),
+    "compose_source": lambda qc: polypus.Circuit(2).compose(qc),
+    "compose_self": lambda qc: qc.compose(qc),
+}
+
+
+@pytest.mark.parametrize("name", list(_READERS))
+def test_reading_inside_an_open_block_raises(name):
+    qc, block = _open_block_circuit()
+    with block:
+        qc.x(1)
+        with pytest.raises(ValueError, match=r"open if_bit\(0\) block"):
+            _READERS[name](qc)
+    # After a clean exit every reader sees the conditional gate.
+    assert len(qc) == 3
+    assert qc.is_dynamic
+    assert "if (" in qc.to_qasm2()
+    assert "c[0]==1" in qc.draw()
+
+
+def test_train_inside_an_open_block_raises():
+    qc = polypus.Circuit(1).rx(0, polypus.Param(0)).measure(0, 0)
+    with qc.if_bit(0):
+        qc.x(0)
+        with pytest.raises(ValueError, match=r"open if_bit\(0\) block"):
+            polypus.train(
+                qc,
+                polypus.DE(generations=1, population_size=4),
+                expectation_function=lambda counts: 0.0,
+                id="open_block",
+                shots=10,
+                n_qpus=1,
+                dimensions=1,
+                infrastructure="local",
+                nodes=1,
+                cores_per_qpu=1,
+            )
+
+
+def test_repr_inside_an_open_block_shows_the_block():
+    qc, block = _open_block_circuit()
+    with block:
+        qc.x(1)
+        assert "open if_bit(0) block with 1 pending" in repr(qc)
+    assert "open" not in repr(qc)
+
+
+def test_block_is_not_readable_after_a_discarded_block_either():
+    qc, block = _open_block_circuit()
+    with pytest.raises(RuntimeError):
+        with block:
+            qc.x(1)
+            raise RuntimeError("boom")
+    assert len(qc) == 2
+    qc.to_qasm2()

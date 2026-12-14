@@ -213,8 +213,25 @@ pub(crate) struct OpenBlock {
 impl Circuit {
     /// Access the wrapped native circuit (used by the entry points to build
     /// `CircuitSource::Native` / `BoundCircuit::Qasm2`).
-    pub(crate) fn native(&self) -> &ParameterizedCircuit {
-        &self.inner
+    ///
+    /// Raises `ValueError` while an `if_bit` block is open: the block's
+    /// pending gates are not in the circuit yet, so any reader would miss them.
+    pub(crate) fn native(&self) -> PyResult<&ParameterizedCircuit> {
+        self.ensure_closed()?;
+        Ok(&self.inner)
+    }
+
+    /// The one guard every reader of the circuit's contents goes through.
+    fn ensure_closed(&self) -> PyResult<()> {
+        match &self.block {
+            None => Ok(()),
+            Some(block) => Err(PyValueError::new_err(format!(
+                "the circuit cannot be read inside an open if_bit({}) block: its {} pending \
+                 gate(s) are added when the block exits",
+                block.cbit,
+                block.gates.len()
+            ))),
+        }
     }
 
     /// The gate angle for `arg`; an expression is stored in the circuit
@@ -398,7 +415,7 @@ pub fn statevector<'py>(
     super::calibration::prepare_native_threshold(qc.py())?;
     // Binding stays on this side of the release: it is O(gates), allocates
     // nothing of size `2^n`, and reads the circuit through the `PyRef`.
-    let concrete = qc.native().assign_parameters(&params).map_err(to_py_err)?;
+    let concrete = qc.native()?.assign_parameters(&params).map_err(to_py_err)?;
     // A dynamic circuit has no single final state (contract C-4, ADR 0011):
     // refused first, so one too wide to fit is still refused as dynamic.
     polypus_sim::reject_dynamic(&concrete).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -627,8 +644,9 @@ impl Circuit {
     /// to the circuit: they survive copies and the OpenQASM 3 round trip, and
     /// `to_qasm3` writes them as the program's inputs.
     #[getter]
-    fn param_names(&self) -> Vec<String> {
-        self.inner.param_names()
+    fn param_names(&self) -> PyResult<Vec<String>> {
+        self.ensure_closed()?;
+        Ok(self.inner.param_names())
     }
 
     /// Number of qubits in the quantum register.
@@ -639,24 +657,27 @@ impl Circuit {
 
     /// Number of free (trainable) parameters.
     #[getter]
-    fn num_params(&self) -> usize {
-        self.inner.num_params()
+    fn num_params(&self) -> PyResult<usize> {
+        self.ensure_closed()?;
+        Ok(self.inner.num_params())
     }
 
     /// Size of the implicit classical register: the bits the measurements
     /// need (`max(cbit) + 1`, `num_qubits` with `measure_all`, 0 without
     /// measurements).
     #[getter]
-    fn num_clbits(&self) -> usize {
-        self.inner.num_clbits()
+    fn num_clbits(&self) -> PyResult<usize> {
+        self.ensure_closed()?;
+        Ok(self.inner.num_clbits())
     }
 
     /// Width of the classical register the exports write and a measured
     /// circuit's counts are keyed at: the bits an imported program declares,
     /// or `num_clbits` if that is wider or nothing was declared (contract C-3).
     #[getter]
-    fn clbits_width(&self) -> usize {
-        self.inner.clbits_width()
+    fn clbits_width(&self) -> PyResult<usize> {
+        self.ensure_closed()?;
+        Ok(self.inner.clbits_width())
     }
 
     // ── Single-qubit gates ───────────────────────────────────────────────
@@ -1167,7 +1188,11 @@ impl Circuit {
     /// adds all its gates or, when a gate is refused or an exception leaves
     /// the block, none. Only unitary gates may be conditioned: `measure`,
     /// `measure_all`, `reset`, `barrier`, `compose` and a nested `if_bit`
-    /// raise `ValueError`. The circuit becomes dynamic.
+    /// raise `ValueError`. Catching a refused gate inside the block does not
+    /// save it: the block is discarded on exit. While the block is open the
+    /// circuit cannot be read (`len`, `is_dynamic`, the exports, `draw`, runs,
+    /// `statevector`): they raise `ValueError`, because the pending gates are
+    /// not in the circuit yet. The circuit becomes dynamic.
     ///
     /// ```python
     /// qc = polypus.Circuit(2).h(0).measure(0, 0)
@@ -1192,8 +1217,8 @@ impl Circuit {
     /// conditional gate, or a gate after a measurement of one of its qubits.
     /// Dynamic circuits run on the native and Aer backends only.
     #[getter]
-    fn is_dynamic(&self) -> bool {
-        self.inner.is_dynamic()
+    fn is_dynamic(&self) -> PyResult<bool> {
+        Ok(self.native()?.is_dynamic())
     }
 
     // ── Composition ──────────────────────────────────────────────────────
@@ -1236,11 +1261,11 @@ impl Circuit {
         let copy;
         let borrowed;
         let other = if other.is(slf) {
-            copy = other.try_borrow()?.inner.clone();
+            copy = other.try_borrow()?.native()?.clone();
             &copy
         } else {
             borrowed = other.try_borrow()?;
-            &borrowed.inner
+            borrowed.native()?
         };
         let qubits = qubits.unwrap_or_else(|| (0..other.num_qubits()).collect());
         let mut this = slf.try_borrow_mut()?;
@@ -1278,7 +1303,7 @@ impl Circuit {
         &self,
         #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
     ) -> PyResult<String> {
-        self.inner
+        self.native()?
             .to_qasm2_with_params(&params.unwrap_or_default())
             .map_err(to_py_err)
     }
@@ -1310,7 +1335,7 @@ impl Circuit {
         py: Python<'_>,
         #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
     ) -> PyResult<String> {
-        let circuit = &self.inner;
+        let circuit = self.native()?;
         py.detach(|| match &params {
             None => circuit.to_qasm3(),
             Some(values) => circuit.to_qasm3_with_params(values),
@@ -1335,7 +1360,7 @@ impl Circuit {
         &self,
         #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
     ) -> PyResult<String> {
-        self.inner
+        self.native()?
             .to_qir_with_params(&params.unwrap_or_default())
             .map_err(to_py_err)
     }
@@ -1350,7 +1375,7 @@ impl Circuit {
         #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let bitcode = self
-            .inner
+            .native()?
             .to_qir_bitcode_with_params(&params.unwrap_or_default())
             .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &bitcode))
@@ -1382,6 +1407,7 @@ impl Circuit {
         text_signature = "($self, output='text', *, ascii=False, fold=80)"
     )]
     fn draw(&self, output: &str, ascii: bool, fold: Option<Index>) -> PyResult<String> {
+        self.ensure_closed()?;
         let fold = fold.map(|fold| index("fold", &fold)).transpose()?;
         match output {
             "text" => Ok(self.inner.draw_text(TextOptions { ascii, fold })),
@@ -1392,17 +1418,17 @@ impl Circuit {
         }
     }
 
-    fn __str__(&self) -> String {
-        self.inner.draw_text(TextOptions::default())
+    fn __str__(&self) -> PyResult<String> {
+        Ok(self.native()?.draw_text(TextOptions::default()))
     }
 
     /// The SVG drawing, which IPython/Jupyter displays for a circuit.
-    fn _repr_svg_(&self) -> String {
-        self.inner.draw_svg()
+    fn _repr_svg_(&self) -> PyResult<String> {
+        Ok(self.native()?.draw_svg())
     }
 
-    fn __len__(&self) -> usize {
-        self.inner.gates().len()
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(self.native()?.gates().len())
     }
 
     fn __repr__(&self) -> String {
@@ -1411,8 +1437,16 @@ impl Circuit {
         } else {
             ""
         };
+        // Inside an open block the repr shows the block instead of raising.
+        let open = self.block.as_ref().map_or_else(String::new, |b| {
+            format!(
+                ", open if_bit({}) block with {} pending gate(s)",
+                b.cbit,
+                b.gates.len()
+            )
+        });
         format!(
-            "Circuit(num_qubits={}, num_params={}, gates={}{dynamic})",
+            "Circuit(num_qubits={}, num_params={}, gates={}{dynamic}{open})",
             self.inner.num_qubits(),
             self.inner.num_params(),
             self.inner.gates().len()
