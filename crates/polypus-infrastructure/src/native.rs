@@ -98,10 +98,10 @@ impl NativeStatevectorBackend {
     /// `circuit`: the steps [`run_circuits`](QuantumBackend::run_circuits) takes
     /// first, with the error it would fail with — an OpenQASM 2.0 program the
     /// importer rejects (`reset`, `if`, a gate after a measurement, a syntax
-    /// error) and a dynamic native circuit (a reset, an `IfBit` or a gate after
-    /// a measurement, which the simulator refuses before allocating; contract
-    /// C-4) are [`BackendError::NativeCircuit`], a Qiskit circuit is
-    /// [`BackendError::UnsupportedCircuit`]. GIL-free and side-effect free:
+    /// error) is [`BackendError::NativeCircuit`], a Qiskit circuit is
+    /// [`BackendError::UnsupportedCircuit`]. A dynamic native circuit (a reset,
+    /// an `IfBit` or a gate after a measurement; ADR 0011) passes: the sampling
+    /// paths run it on the branch engine. GIL-free and side-effect free:
     /// unlike execution, it writes no log record for a rejected circuit.
     ///
     /// Structural only: the qubit ceiling and the memory budget, which depend on
@@ -109,8 +109,7 @@ impl NativeStatevectorBackend {
     /// does. Neither is an injected transpiler, which this associated function
     /// does not see.
     pub fn check_circuit(circuit: &BoundCircuit) -> Result<(), BackendError> {
-        let source = native_source(circuit)?;
-        polypus_sim::reject_dynamic(&source.circuit).map_err(|e| simulation_failed(&e))
+        native_source(circuit).map(|_| ())
     }
 
     /// Check, without allocating anything, that this backend can hold
@@ -207,7 +206,7 @@ impl NativeStatevectorBackend {
             // Only when it widened, so the common path reads no budget per circuit.
             let width = transpiled.num_qubits();
             if width > source.circuit.num_qubits() {
-                self.check_memory(width)?;
+                self.check_memory(width, 1)?;
             }
             Ok(NativeSource {
                 circuit: Cow::Owned(transpiled),
@@ -216,27 +215,42 @@ impl NativeStatevectorBackend {
         }
     }
 
-    /// Contract C-4 (ADR 0011): refuse a dynamic native circuit in `qcs`
-    /// before the memory budget is consulted or the transpiler is called, so
-    /// one too wide to fit is still refused as dynamic. A transpiler that does
-    /// not declare it keeps dynamic instructions gets its own reason
-    /// ([`TRANSPILER_DROPS_DYNAMIC`]); otherwise the error is the one its
-    /// simulation and [`check_circuit`](Self::check_circuit) give. An OpenQASM
-    /// program cannot be dynamic here: the importer refuses one.
+    /// Contract C-4 (ADR 0011) for the paths that need one final state:
+    /// refuse a dynamic native circuit in `qcs` before the memory budget is
+    /// consulted or the transpiler is called, so one too wide to fit is still
+    /// refused as dynamic. A transpiler that does not declare it keeps dynamic
+    /// instructions gets its own reason ([`TRANSPILER_DROPS_DYNAMIC`]);
+    /// otherwise the error is the simulator's. An OpenQASM program cannot be
+    /// dynamic here: the importer refuses one.
     fn reject_dynamic_natives(&self, qcs: &[BoundCircuit]) -> Result<(), BackendError> {
+        self.refuse_dynamic_to_transpiler(qcs)?;
         for qc in qcs {
             let BoundCircuit::Native(cc) = qc else {
                 continue;
             };
-            if cc.is_dynamic() && !self.transpiler.preserves_dynamic_instructions() {
-                let err = BackendError::NativeCircuit(TRANSPILER_DROPS_DYNAMIC.to_string());
-                log::error!("native backend refused a circuit: {err}");
-                return Err(err);
-            }
             polypus_sim::reject_dynamic(cc).map_err(|e| {
                 log::error!("native backend refused a circuit: {e}");
                 simulation_failed(&e)
             })?;
+        }
+        Ok(())
+    }
+
+    /// Review Focus 5 (ADR 0011), on the sampling paths, which run dynamic
+    /// circuits: refuse one with [`TRANSPILER_DROPS_DYNAMIC`] when the
+    /// injected transpiler does not declare it keeps dynamic instructions,
+    /// before the memory budget is consulted or the transpiler is called.
+    fn refuse_dynamic_to_transpiler(&self, qcs: &[BoundCircuit]) -> Result<(), BackendError> {
+        if self.transpiler.preserves_dynamic_instructions() {
+            return Ok(());
+        }
+        let dynamic = qcs
+            .iter()
+            .any(|qc| matches!(qc, BoundCircuit::Native(cc) if cc.is_dynamic()));
+        if dynamic {
+            let err = BackendError::NativeCircuit(TRANSPILER_DROPS_DYNAMIC.to_string());
+            log::error!("native backend refused a circuit: {err}");
+            return Err(err);
         }
         Ok(())
     }
@@ -259,6 +273,9 @@ impl NativeStatevectorBackend {
     /// indexing with the highest classical bit on the left, so the counts are
     /// interchangeable with those from the Aer backend.
     ///
+    /// `max_live` caps the statevectors a dynamic circuit keeps alive (see
+    /// [`engine_max_live`]); a terminal circuit ignores it.
+    ///
     /// `epoch` is the one the call read as it started: once
     /// [`cancel`](QuantumBackend::cancel) moves it on, the circuit is not
     /// started, or its simulation stops at its next checkpoint, with
@@ -270,6 +287,7 @@ impl NativeStatevectorBackend {
         seed: u64,
         opts: &TranspileOptions,
         parallel_threshold: usize,
+        max_live: usize,
         epoch: u64,
     ) -> Result<HashMap<String, u64>, BackendError> {
         if self.cancelled_since(epoch) {
@@ -285,10 +303,17 @@ impl NativeStatevectorBackend {
             parallel_threshold,
             fusion: self.simulator.fusion,
         };
-        // `run_and_sample`, with a cancellation hook on the simulation.
+        // `run_and_sample`, with a cancellation hook on the simulation and, for
+        // a dynamic circuit, at most `max_live` statevectors alive.
         let mut hook = || self.cancelled_since(epoch);
         let raw = simulator
-            .run_and_sample_cancellable(&source.circuit, shots as usize, seed, Some(&mut hook))
+            .run_and_sample_within(
+                &source.circuit,
+                shots as usize,
+                seed,
+                Some(&mut hook),
+                max_live,
+            )
             .map_err(|e| match e {
                 SimError::Cancelled => native_run_cancelled(),
                 e => {
@@ -308,8 +333,20 @@ impl NativeStatevectorBackend {
     /// the blind fallback budget (no limit detected) the ceiling is 30 qubits
     /// (issue #428): a wider circuit fails here with that same ceiling error,
     /// naming `POLYPUS_MEM_BUDGET` as the way to lift it.
-    fn check_memory(&self, num_qubits: usize) -> Result<(), BackendError> {
-        self.check_memory_against(num_qubits, active_budget())
+    ///
+    /// Each circuit may hold up to `statevectors_per_circuit` statevectors at
+    /// once (more than 1 for a dynamic circuit, ADR 0011). Only one has to fit
+    /// (the factor of [`check_fits`] is 1): a dynamic circuit whose tree does
+    /// not fit recomputes branches instead. Returns how many statevectors one
+    /// circuit may hold under the budget ([`live_allowance`]).
+    fn check_memory(
+        &self,
+        num_qubits: usize,
+        statevectors_per_circuit: usize,
+    ) -> Result<usize, BackendError> {
+        let budget = active_budget();
+        self.check_memory_against(num_qubits, budget)?;
+        Ok(live_allowance(budget, num_qubits, statevectors_per_circuit))
     }
 
     /// [`check_memory`](Self::check_memory) against an explicit `budget`, so the
@@ -332,6 +369,53 @@ impl NativeStatevectorBackend {
         })
     }
 
+    /// [`run_shots_distributed`](QuantumBackend::run_shots_distributed) for a
+    /// dynamic circuit: one branch tree per batch, seeded as `run_circuits`
+    /// would seed it, one at a time, each keeping at most as many statevectors
+    /// alive as the budget allows ([`engine_max_live`]).
+    fn run_dynamic_batches(
+        &self,
+        source: &NativeSource<'_>,
+        shot_batches: &[u32],
+        epoch: u64,
+    ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        let concrete = source.circuit.as_ref();
+        let most = shot_batches.iter().copied().max().unwrap_or(0);
+        let factor = polypus_sim::statevectors_per_circuit(concrete, most as usize);
+        let max_live = engine_max_live(self.check_memory(concrete.num_qubits(), factor)?);
+        let start = self
+            .counter
+            .fetch_add(shot_batches.len() as u64, Ordering::Relaxed);
+        shot_batches
+            .iter()
+            .enumerate()
+            .map(|(i, &shots)| {
+                if self.cancelled_since(epoch) {
+                    return Err(native_run_cancelled());
+                }
+                let seed = circuit_seed(self.base_seed, start.wrapping_add(i as u64));
+                let mut hook = || self.cancelled_since(epoch);
+                let raw = self
+                    .simulator
+                    .run_and_sample_within(
+                        concrete,
+                        shots as usize,
+                        seed,
+                        Some(&mut hook),
+                        max_live,
+                    )
+                    .map_err(|e| match e {
+                        SimError::Cancelled => native_run_cancelled(),
+                        e => {
+                            log::error!("native statevector simulation failed: {e}");
+                            simulation_failed(&e)
+                        }
+                    })?;
+                Ok(format_counts(concrete, source.declared_clbits, raw))
+            })
+            .collect()
+    }
+
     /// Run `qcs` while holding at most `cap` statevectors in memory at once.
     ///
     /// This is a pure resource bound: the per-circuit seed index is reserved as
@@ -348,6 +432,7 @@ impl NativeStatevectorBackend {
         sources: Vec<Result<NativeSource<'_>, BackendError>>,
         config: &RunParams,
         cap: usize,
+        max_live: usize,
         epoch: u64,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
         // Tuning travels as an argument; the strategy is the injected field.
@@ -368,7 +453,7 @@ impl NativeStatevectorBackend {
         // the previous behaviour (rayon already bounds in-flight tasks to the pool).
         if cap >= threads || cap >= len {
             let pt = self.gate_parallel_threshold(len, threads);
-            return self.simulate_window(sources, config.shots, &opts, start, pt, epoch);
+            return self.simulate_window(sources, config.shots, &opts, start, pt, max_live, epoch);
         }
 
         // Budget-throttled path: process the batch in windows of `cap` so at most
@@ -392,6 +477,7 @@ impl NativeStatevectorBackend {
                 &opts,
                 start + offset as u64,
                 pt,
+                max_live,
                 epoch,
             )?;
             out.extend(block);
@@ -412,6 +498,7 @@ impl NativeStatevectorBackend {
         opts: &TranspileOptions,
         global_start: u64,
         parallel_threshold: usize,
+        max_live: usize,
         epoch: u64,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
         window
@@ -419,7 +506,15 @@ impl NativeStatevectorBackend {
             .enumerate()
             .map(|(i, source)| {
                 let seed = circuit_seed(self.base_seed, global_start.wrapping_add(i as u64));
-                self.simulate_one(source, shots, seed, opts, parallel_threshold, epoch)
+                self.simulate_one(
+                    source,
+                    shots,
+                    seed,
+                    opts,
+                    parallel_threshold,
+                    max_live,
+                    epoch,
+                )
             })
             .collect()
     }
@@ -1209,7 +1304,8 @@ impl NativeStatevectorBackend {
                 BackendError::from(e)
             })?;
         }
-        let cap = max_statevector_concurrency(adjoint_width(widest), rayon::current_num_threads());
+        let cap =
+            max_statevector_concurrency(adjoint_width(widest), rayon::current_num_threads(), 1);
         self.run_adjoint_with_cap(tasks, should_cancel, cap)
     }
 
@@ -1391,6 +1487,48 @@ fn concurrency_under(budget: MemBudget, num_qubits: usize, threads: usize) -> us
     let statevector = statevector_bytes(num_qubits);
     let by_budget = usize::try_from((budget.bytes / statevector).max(1)).unwrap_or(usize::MAX);
     threads.max(1).min(by_budget)
+}
+
+/// Statevectors one circuit may hold at once under `budget`: as many
+/// `num_qubits`-qubit statevectors as it holds, at most
+/// `statevectors_per_circuit` and at least 1.
+///
+/// When the batch's concurrency was sized with the same factor, this is the
+/// share of each circuit: either all `statevectors_per_circuit` fit beside
+/// the others, or the batch runs one circuit at a time and it gets the
+/// whole budget.
+fn live_allowance(budget: MemBudget, num_qubits: usize, statevectors_per_circuit: usize) -> usize {
+    let held = usize::try_from(budget.bytes / statevector_bytes(num_qubits)).unwrap_or(usize::MAX);
+    held.min(statevectors_per_circuit).max(1)
+}
+
+/// The `max_live` a dynamic circuit runs with when `allowance` statevectors
+/// are its share ([`live_allowance`]): one less, the room left for the
+/// transient half statevector of storing or restoring a branch (see
+/// [`polypus_sim::live_statevectors`]), and at least 1. With 1 nothing is
+/// stored, so there is no transient.
+fn engine_max_live(allowance: usize) -> usize {
+    allowance.saturating_sub(1).max(1)
+}
+
+/// Statevectors to plan for when `circuit` runs `shots` shots: more than 1
+/// only for a dynamic native circuit ([`polypus_sim::statevectors_per_circuit`]).
+/// An OpenQASM program cannot be dynamic here (the importer refuses one) and
+/// a foreign circuit is rejected at execution.
+fn circuit_statevectors(circuit: &BoundCircuit, shots: u32) -> usize {
+    match circuit {
+        BoundCircuit::Native(cc) => polypus_sim::statevectors_per_circuit(cc, shots as usize),
+        _ => 1,
+    }
+}
+
+/// The factor every circuit of a `shots`-shot batch is planned with: the
+/// largest of [`circuit_statevectors`], 1 for an empty or terminal batch.
+fn batch_statevectors(qcs: &[BoundCircuit], shots: u32) -> usize {
+    qcs.iter()
+        .map(|qc| circuit_statevectors(qc, shots))
+        .max()
+        .unwrap_or(1)
 }
 
 /// Bytes of one `num_qubits`-qubit statevector (`16 · 2^n`), saturated to
@@ -2005,12 +2143,18 @@ impl QuantumBackend for NativeStatevectorBackend {
         // many run at once by the batch's widest circuit. This is a pure resource
         // bound — counts are unchanged (see `run_batch_with_cap`). A widest circuit
         // that cannot fit even alone is refused before any window starts.
-        self.reject_dynamic_natives(qcs)?;
+        //
+        // A dynamic circuit (ADR 0011) holds up to `statevectors_per_circuit`
+        // statevectors, so every circuit of a batch with one counts as that
+        // many. When even one circuit's tree does not fit, the engine keeps
+        // what does and recomputes the rest: same counts, more time.
+        self.refuse_dynamic_to_transpiler(qcs)?;
         let widest = widest_read(&circuits);
-        self.check_memory(widest)?;
-        let cap = max_statevector_concurrency(widest, rayon::current_num_threads());
+        let factor = batch_statevectors(qcs, config.shots);
+        let allowance = self.check_memory(widest, factor)?;
+        let cap = max_statevector_concurrency(widest, rayon::current_num_threads(), factor);
         let sources = circuits.into_iter().map(|circuit| circuit.source).collect();
-        self.run_batch_with_cap(sources, config, cap, epoch)
+        self.run_batch_with_cap(sources, config, cap, engine_max_live(allowance), epoch)
     }
 
     /// Report the wave size the planner should use for this batch, derived from
@@ -2055,11 +2199,18 @@ impl QuantumBackend for NativeStatevectorBackend {
             .filter_map(|t| qubit_width(t.circuit))
             .max()
             .unwrap_or(0);
+        // A dynamic circuit counts as the statevectors its tree holds.
+        let factor = tasks
+            .iter()
+            .map(|t| circuit_statevectors(t.circuit, t.shots))
+            .max()
+            .unwrap_or(1);
         Ok(BackendCapabilities {
             max_concurrency: crate::wave_concurrency(
                 widest,
                 rayon::current_num_threads(),
                 tasks.len(),
+                factor,
             ),
             supports_shot_distribution: true,
         })
@@ -2076,6 +2227,10 @@ impl QuantumBackend for NativeStatevectorBackend {
     /// [`sample_projected`] with a given seed yields byte-identical counts to a
     /// full `run_and_sample`. Shot conservation is preserved too (contract
     /// C-3): a zero-shot batch samples nothing and returns an empty map.
+    ///
+    /// A dynamic circuit (ADR 0011) has no single final state to share: each
+    /// batch runs its own branch tree with the batch's seed, exactly what
+    /// `run_circuits` would run for it, one tree at a time.
     fn run_shots_distributed(
         &self,
         qc: &BoundCircuit,
@@ -2089,10 +2244,13 @@ impl QuantumBackend for NativeStatevectorBackend {
         // Evolve the shared circuit exactly once; the statevector is reused for
         // every batch's sampling. The evolution stops at its next checkpoint
         // once `cancel` is called; the sampling is not a checkpoint.
-        self.reject_dynamic_natives(std::slice::from_ref(qc))?;
+        self.refuse_dynamic_to_transpiler(std::slice::from_ref(qc))?;
         let source = self.concrete_circuit(qc, &opts)?;
         let concrete = source.circuit.as_ref();
-        self.check_memory(concrete.num_qubits())?;
+        if concrete.is_dynamic() {
+            return self.run_dynamic_batches(&source, shot_batches, epoch);
+        }
+        self.check_memory(concrete.num_qubits(), 1)?;
         let mut hook = || self.cancelled_since(epoch);
         let sv = self
             .simulator
@@ -2150,7 +2308,8 @@ impl QuantumBackend for NativeStatevectorBackend {
     /// 2²¹ units (about 2.3 ms of simulation) per thread it can keep
     /// busy (its circuits, at most the pool's threads) up. A circuit whose gates
     /// cannot be counted without parsing it (OpenQASM text) makes the wave
-    /// watched, as does one that is not native (it fails at once anyway).
+    /// watched, as does one that is not native (it fails at once anyway) and a
+    /// dynamic one (ADR 0011), whose branch tree its gate count does not bound.
     fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
         let busy_threads = rayon::current_num_threads().min(tasks.len()).max(1);
         let threshold = WATCH_WORK_PER_THREAD.saturating_mul(busy_threads as u64);
@@ -2159,6 +2318,11 @@ impl QuantumBackend for NativeStatevectorBackend {
             let BoundCircuit::Native(circuit) = task.circuit else {
                 return true;
             };
+            // A dynamic circuit's gate count does not bound the work of its
+            // branch tree: always watched.
+            if circuit.is_dynamic() {
+                return true;
+            }
             let amplitudes = u32::try_from(circuit.num_qubits())
                 .ok()
                 .and_then(|n| 1u64.checked_shl(n))
@@ -2389,6 +2553,7 @@ mod tests {
                 7,
                 &TranspileOptions::default(),
                 backend.simulator.parallel_threshold,
+                usize::MAX,
                 backend.cancel_epoch(),
             )
             .unwrap();
@@ -2417,6 +2582,7 @@ mod tests {
                     42,
                     &opts,
                     default_backend.simulator.parallel_threshold,
+                    usize::MAX,
                     default_backend.cancel_epoch(),
                 )
                 .unwrap(),
@@ -2427,6 +2593,7 @@ mod tests {
                     42,
                     &opts,
                     explicit_backend.simulator.parallel_threshold,
+                    usize::MAX,
                     explicit_backend.cancel_epoch(),
                 )
                 .unwrap(),
@@ -2450,6 +2617,7 @@ mod tests {
                 1,
                 &TranspileOptions::default(),
                 backend.simulator.parallel_threshold,
+                usize::MAX,
                 backend.cancel_epoch(),
             )
             .unwrap();
@@ -2470,6 +2638,7 @@ mod tests {
                 5,
                 &opts,
                 backend.simulator.parallel_threshold,
+                usize::MAX,
                 backend.cancel_epoch(),
             )
             .unwrap();
@@ -2480,6 +2649,7 @@ mod tests {
                 5,
                 &opts,
                 backend.simulator.parallel_threshold,
+                usize::MAX,
                 backend.cancel_epoch(),
             )
             .unwrap();
@@ -2591,19 +2761,73 @@ mod tests {
 
         // Reference: whole batch in one window (cap >= len => fast path).
         let full = NativeStatevectorBackend::new(2024)
-            .run_batch_with_cap(sources(&batch), &cfg.run_params(), usize::MAX, 0)
+            .run_batch_with_cap(
+                sources(&batch),
+                &cfg.run_params(),
+                usize::MAX,
+                usize::MAX,
+                0,
+            )
             .unwrap();
         assert_eq!(full.len(), n);
 
         for cap in [1usize, 2, 3, n - 1, n, n + 100] {
             let capped = NativeStatevectorBackend::new(2024)
-                .run_batch_with_cap(sources(&batch), &cfg.run_params(), cap, 0)
+                .run_batch_with_cap(sources(&batch), &cfg.run_params(), cap, usize::MAX, 0)
                 .unwrap();
             assert_eq!(
                 capped, full,
                 "cap={cap} must yield byte-identical counts to the full batch"
             );
         }
+    }
+
+    /// A dynamic circuit's share of the budget: as many statevectors as fit,
+    /// at most its factor, at least 1; the engine keeps one free for the
+    /// transient of storing or restoring a branch.
+    #[test]
+    fn live_allowance_and_engine_max_live() {
+        use polypus_backend::BudgetSource;
+        let mib = MemBudget {
+            bytes: 1 << 20,
+            source: BudgetSource::Explicit,
+        };
+        // 14 qubits = 256 KiB: four fit in 1 MiB.
+        assert_eq!(live_allowance(mib, 14, 12), 4);
+        assert_eq!(live_allowance(mib, 14, 3), 3);
+        assert_eq!(live_allowance(mib, 14, 1), 1);
+        // One fits exactly, or none: still one, recomputing every branch.
+        assert_eq!(live_allowance(mib, 16, 12), 1);
+        assert_eq!(live_allowance(mib, 20, 12), 1);
+        assert_eq!(live_allowance(mib, 200, 12), 1);
+        assert_eq!(live_allowance(mib, 14, 0), 1);
+        assert_eq!(engine_max_live(12), 11);
+        assert_eq!(engine_max_live(4), 3);
+        assert_eq!(engine_max_live(2), 1);
+        assert_eq!(engine_max_live(1), 1);
+        // A terminal batch plans with 1, a dynamic one with live + 1.
+        let feedforward = |shots| {
+            batch_statevectors(
+                &[
+                    BoundCircuit::Native(bell()),
+                    BoundCircuit::Native(
+                        ParameterizedCircuit::new(2)
+                            .h(0)
+                            .measure(0, 0)
+                            .if_bit(0, GateInstruction::X(1))
+                            .measure(1, 1)
+                            .assign_parameters(&[])
+                            .unwrap(),
+                    ),
+                ],
+                shots,
+            )
+        };
+        assert_eq!(batch_statevectors(&[BoundCircuit::Native(bell())], 1024), 1);
+        assert_eq!(batch_statevectors(&[], 1024), 1);
+        // One split: live_statevectors(1024, 1) = 2, planned as 3.
+        assert_eq!(feedforward(1024), 3);
+        assert_eq!(feedforward(1), 2);
     }
 
     /// Issue #215: a circuit whose statevector does not fit in a *known* budget is
@@ -3398,7 +3622,7 @@ mod tests {
             }
         }
         // A dynamic native circuit (the builder makes one from Python): the
-        // check refuses it with the error the run fails with (ADR 0011).
+        // check accepts it, as the run does (ADR 0011).
         let dynamic = BoundCircuit::Native(
             ParameterizedCircuit::new(1)
                 .measure(0, 0)
@@ -3406,15 +3630,10 @@ mod tests {
                 .assign_parameters(&[])
                 .unwrap(),
         );
-        let checked = NativeStatevectorBackend::check_circuit(&dynamic)
-            .expect_err("a dynamic native circuit is rejected by the check")
-            .to_string();
-        let run = backend
+        assert!(NativeStatevectorBackend::check_circuit(&dynamic).is_ok());
+        assert!(backend
             .run_circuits(std::slice::from_ref(&dynamic), &cfg.run_params())
-            .expect_err("a dynamic native circuit is rejected by execution")
-            .to_string();
-        assert!(checked.contains("dynamic circuits"), "{checked}");
-        assert_eq!(checked, run);
+            .is_ok());
         pyo3::Python::initialize();
         let foreign = pyo3::Python::attach(|py| crate::QiskitCircuit::into_bound(py.None()));
         assert!(matches!(
@@ -3604,6 +3823,7 @@ mod tests {
                 5,
                 &TranspileOptions::default(),
                 backend.simulator.parallel_threshold,
+                usize::MAX,
                 backend.cancel_epoch(),
             )
             .unwrap();
@@ -5264,7 +5484,13 @@ mod tests {
             cancelled_after_100ms(&backend, || {
                 // One circuit per window: three windows in one call.
                 let epoch = backend.cancel_epoch();
-                backend.run_batch_with_cap(sources(&three), &sampled_params(8), 1, epoch)
+                backend.run_batch_with_cap(
+                    sources(&three),
+                    &sampled_params(8),
+                    1,
+                    usize::MAX,
+                    epoch,
+                )
             }),
             "run_circuits, several windows",
         );

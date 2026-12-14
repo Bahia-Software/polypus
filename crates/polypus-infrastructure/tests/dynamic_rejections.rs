@@ -2,7 +2,9 @@
 //! consumer that needs one final state, QMIO and a native backend with a
 //! transpiler that does not declare it keeps dynamic instructions refuse a
 //! dynamic circuit (a reset, an `IfBit`, or a gate after a measurement of its
-//! qubit) with a typed error, before any simulation or submission.
+//! qubit) with a typed error, before any simulation or submission. The native
+//! sampling paths (`run_circuits`, `run_shots_distributed`) run one; see
+//! `dynamic_native.rs`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -225,24 +227,44 @@ fn run_adjoint_rejects_dynamic() {
 }
 
 /// The pre-check `polypus.backend_compatibility` reports is the step a run
-/// takes first, with the error it fails with: a dynamic native circuit is
-/// refused by both with the same message.
+/// takes first: a dynamic native circuit passes both, and the sampling runs
+/// return every shot.
 #[test]
-fn check_circuit_rejects_a_dynamic_native_circuit_as_the_run_does() {
+fn check_circuit_accepts_a_dynamic_native_circuit_as_the_run_does() {
     let backend = NativeStatevectorBackend::new(0);
-    // Wide copies too: the runs refuse them before the memory budget.
-    let wide = dynamic_circuits()
-        .into_iter()
-        .map(|c| ConcreteCircuit::new(MAX_QUBITS, c.gates().to_vec()));
-    for dynamic in dynamic_circuits().into_iter().chain(wide) {
+    for dynamic in dynamic_circuits() {
         let circuit = BoundCircuit::Native(dynamic);
-        let checked = native_message(NativeStatevectorBackend::check_circuit(&circuit));
-        let run = native_message(backend.run_circuits(std::slice::from_ref(&circuit), &params()));
-        let distributed =
-            native_message(backend.run_shots_distributed(&circuit, &[7, 5], &params()));
-        assert_dynamic_message(&checked);
-        assert_eq!(checked, run);
-        assert_eq!(checked, distributed);
+        NativeStatevectorBackend::check_circuit(&circuit).expect("the check accepts it");
+        let run = backend
+            .run_circuits(std::slice::from_ref(&circuit), &params())
+            .expect("run_circuits runs it");
+        assert_eq!(run[0].values().sum::<u64>(), 16);
+        let distributed = backend
+            .run_shots_distributed(&circuit, &[7, 5], &params())
+            .expect("run_shots_distributed runs it");
+        let shots: Vec<u64> = distributed.iter().map(|c| c.values().sum()).collect();
+        assert_eq!(shots, [7, 5]);
+    }
+    // As wide as a circuit can be: structurally fine, refused by the memory
+    // budget (or the fallback's ceiling), not as dynamic.
+    for dynamic in dynamic_circuits() {
+        let circuit =
+            BoundCircuit::Native(ConcreteCircuit::new(MAX_QUBITS, dynamic.gates().to_vec()));
+        NativeStatevectorBackend::check_circuit(&circuit).expect("the check is structural");
+        for err in [
+            backend
+                .run_circuits(std::slice::from_ref(&circuit), &params())
+                .unwrap_err(),
+            backend
+                .run_shots_distributed(&circuit, &[7, 5], &params())
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, BackendError::InsufficientMemory(_))
+                    || matches!(&err, BackendError::NativeCircuit(m) if m.contains("POLYPUS_MEM_BUDGET")),
+                "{err:?}"
+            );
+        }
     }
 }
 
@@ -266,9 +288,8 @@ impl Transpiler for CountingTranspiler {
 /// Review Focus 5: a user `Transpiler` that does not declare it keeps
 /// dynamic instructions is never handed a dynamic circuit (it could strip a
 /// condition and run the gate unconditionally); the run fails, typed, before
-/// it is called, naming the transpiler. One that declares it gets the plain
-/// dynamic rejection: until the branch engine lands, the native backend refuses
-/// a dynamic circuit before any work, the transpiler's included.
+/// it is called, naming the transpiler. One that declares it transpiles the
+/// circuit, which then runs on the branch engine.
 #[test]
 fn non_identity_transpiler_rejects_dynamic() {
     for preserves in [false, true] {
@@ -281,16 +302,20 @@ fn non_identity_transpiler_rejects_dynamic() {
             }),
         );
         let circuit = BoundCircuit::Native(unmeasured_ifbit());
-        let message = native_message(backend.run_circuits(&[circuit], &params()));
+        let run = backend.run_circuits(std::slice::from_ref(&circuit), &params());
+        let distributed = backend.run_shots_distributed(&circuit, &[7, 5], &params());
         if preserves {
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert_dynamic_message(&message);
+            assert_eq!(run.expect("it runs")[0].values().sum::<u64>(), 16);
+            distributed.expect("it runs in batches");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         } else {
-            assert_eq!(calls.load(Ordering::SeqCst), 0, "{message}");
-            assert!(
-                message.contains("transpiler") && message.contains("dynamic"),
-                "{message}"
-            );
+            for message in [native_message(run), native_message(distributed)] {
+                assert!(
+                    message.contains("transpiler") && message.contains("dynamic"),
+                    "{message}"
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
     }
     // A terminal circuit still goes through the transpiler.

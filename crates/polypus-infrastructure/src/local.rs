@@ -112,7 +112,7 @@ impl QuantumBackend for LocalBackend {
                 let cores = std::thread::available_parallelism()
                     .map(|c| c.get())
                     .unwrap_or(1);
-                let max_parallel_experiments = max_statevector_concurrency(widest, cores);
+                let max_parallel_experiments = max_statevector_concurrency(widest, cores, 1);
                 kwargs
                     .set_item("max_parallel_experiments", max_parallel_experiments)
                     .map_err(conv)?;
@@ -213,7 +213,7 @@ impl QuantumBackend for LocalBackend {
             },
         )?;
         Ok(BackendCapabilities {
-            max_concurrency: crate::wave_concurrency(widest, cores, tasks.len()),
+            max_concurrency: crate::wave_concurrency(widest, cores, tasks.len(), 1),
             supports_shot_distribution: true,
         })
     }

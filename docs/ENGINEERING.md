@@ -202,7 +202,9 @@ boundary stays out-of-process and explicit; see
   `backend.capabilities_for(tasks).max_concurrency`, a **batch-aware** companion
   to the frozen, argument-free `QuantumBackend::capabilities()`. The native and
   local backends cap their real concurrency by a statevector memory budget scaled
-  by the batch's *widest* circuit (`mem_budget::max_statevector_concurrency`);
+  by the batch's *widest* circuit (`mem_budget::max_statevector_concurrency`),
+  counting a dynamic circuit as the statevectors its branch tree holds
+  (`polypus_sim::statevectors_per_circuit`, ADR 0011);
   they override `capabilities_for` to expose that cap **only when the whole batch
   cannot be held in the budget at once** — the high-qubit regime — so a high-qubit
   batch is split into several waves and the between-wave interrupt check (the

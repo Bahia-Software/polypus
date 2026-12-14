@@ -179,13 +179,17 @@ widest circuit), override `capabilities_for` instead and leave `capabilities()`
 alone — it is a frozen seam paired against planners up front.
 
 The built-in native and local backends do exactly that with
-`max_statevector_concurrency(widest_qubits, threads)` / `wave_concurrency`, which
-read the **active memory budget**: `POLYPUS_MEM_BUDGET` when valid (a byte count
+`max_statevector_concurrency(widest_qubits, threads, statevectors_per_circuit)` /
+`wave_concurrency`, which read the **active memory budget**: `POLYPUS_MEM_BUDGET` when valid (a byte count
 with an optional base-1024 `K`/`M`/`G`/`T` suffix — `32G`, `512M`), else the
 detected `MemAvailable`/cgroup limit minus a reserve, else a 16 GiB fallback
 (`mem_budget::active_budget()` reports the value and its `BudgetSource`). The cap
 throttles only; refusing a statevector that cannot fit even alone is
-`check_statevector_fits` (see `InsufficientMemory` above). Who refuses what, among
+`check_statevector_fits` (see `InsufficientMemory` above). `statevectors_per_circuit`
+is 1 for a terminal circuit; a dynamic one (ADR 0011) holds up to
+`polypus_sim::statevectors_per_circuit` statevectors, and when they do not fit the
+native backend recomputes branches instead of refusing, with the same counts. Who
+refuses what, among
 the built-in backends: native, `polypus.statevector` and Aer with
 `sim_method="statevector"` refuse in Rust on the `16 · 2^n` model; Aer with any
 other method receives the known budget as `max_memory_mb` and refuses by itself
@@ -824,9 +828,10 @@ CUNQA 3.0.0 family with `tests/python/test_cunqa_real.py`.
 
 ### Which backend can run a circuit: `polypus.backend_compatibility`
 
-The native backend does not run dynamic circuits yet (a mid-circuit measurement, a
-`reset` or an `if`; contract C-4, [ADR 0011](adr/0011-dynamic-circuits.md)); Aer runs
-dynamic Qiskit circuits, and only Aer runs a Qiskit `QuantumCircuit`. Aer does
+The native backend runs a dynamic `polypus.Circuit` (a mid-circuit measurement, a
+`reset` or an `if_bit`; contract C-4, [ADR 0011](adr/0011-dynamic-circuits.md)), but
+not yet the same program as OpenQASM 2.0 text; Aer runs dynamic Qiskit circuits, and
+only Aer runs a Qiskit `QuantumCircuit`. Aer does
 not unroll instructions outside its basis (`ch`, `u0`, `rccx`, declared gates, …), but
 the local backend lowers them with `qiskit.transpile` before running, so they are
 not a reason to prefer one backend. `polypus.backend_compatibility`

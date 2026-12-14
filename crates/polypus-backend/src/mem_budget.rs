@@ -524,23 +524,44 @@ fn statevector_bytes(num_qubits: usize) -> u64 {
     statevector_bytes_checked(num_qubits).unwrap_or(u64::MAX)
 }
 
-/// Maximum `n`-qubit statevectors that may be simulated concurrently under the
-/// [active budget](active_budget), never exceeding `num_threads` and never below
-/// 1 (plan §4.5): `max(1, min(num_threads, budget / (16 · 2^n)))`.
+/// Maximum `n`-qubit circuits that may be simulated concurrently under the
+/// [active budget](active_budget), each holding up to `statevectors_per_circuit`
+/// statevectors at once, never exceeding `num_threads` and never below 1 (plan
+/// §4.5): `max(1, min(num_threads, budget / (16 · 2^n · k)))` with `k =
+/// statevectors_per_circuit`.
+///
+/// `k` is 1 for a terminal circuit, evolved once. A dynamic circuit (ADR 0011)
+/// runs as a tree of branches and needs `polypus_sim::statevectors_per_circuit`
+/// of them; a factor of 0 counts as 1.
 ///
 /// This only *throttles*; whether a single statevector fits at all is
 /// [`check_fits`]'s decision.
-pub fn max_statevector_concurrency(num_qubits: usize, num_threads: usize) -> usize {
-    concurrency_for(active_budget().bytes, num_qubits, num_threads)
+pub fn max_statevector_concurrency(
+    num_qubits: usize,
+    num_threads: usize,
+    statevectors_per_circuit: usize,
+) -> usize {
+    concurrency_for(
+        active_budget().bytes,
+        num_qubits,
+        num_threads,
+        statevectors_per_circuit,
+    )
 }
 
 /// Pure budget arithmetic behind [`max_statevector_concurrency`], split out so it
 /// can be unit-tested without touching the process environment.
-pub(crate) fn concurrency_for(budget_bytes: u64, num_qubits: usize, num_threads: usize) -> usize {
-    let sv = statevector_bytes(num_qubits);
-    // `sv >= 16 > 0`, so the division never traps; `.max(1)` keeps at least one
-    // circuit in flight even when a single vector exceeds the whole budget.
-    let by_budget = usize::try_from((budget_bytes / sv).max(1)).unwrap_or(usize::MAX);
+pub(crate) fn concurrency_for(
+    budget_bytes: u64,
+    num_qubits: usize,
+    num_threads: usize,
+    statevectors_per_circuit: usize,
+) -> usize {
+    let factor = u64::try_from(statevectors_per_circuit.max(1)).unwrap_or(u64::MAX);
+    let per_circuit = statevector_bytes(num_qubits).saturating_mul(factor);
+    // `per_circuit >= 16 > 0`, so the division never traps; `.max(1)` keeps at
+    // least one circuit in flight even when it exceeds the whole budget.
+    let by_budget = usize::try_from((budget_bytes / per_circuit).max(1)).unwrap_or(usize::MAX);
     num_threads.max(1).min(by_budget)
 }
 
@@ -851,16 +872,16 @@ mod tests {
         // At 8 qubits a statevector is 4 KiB; a 16 GiB budget dwarfs it, so the
         // cap is purely `num_threads` — i.e. today's unbounded-`par_iter` behaviour
         // is preserved exactly for the common low-qubit workloads.
-        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 8, 32), 32);
-        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 20, 32), 32);
+        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 8, 32, 1), 32);
+        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 20, 32, 1), 32);
     }
 
     #[test]
     fn high_qubit_counts_are_throttled_by_the_budget() {
         // 28 qubits => 4 GiB/vector => 16 GiB / 4 GiB = 4 concurrent vectors.
-        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 28, 32), 4);
+        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 28, 32, 1), 4);
         // 30 qubits => 16 GiB/vector => exactly one fits in 16 GiB.
-        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 30, 32), 1);
+        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 30, 32, 1), 1);
     }
 
     #[test]
@@ -868,22 +889,47 @@ mod tests {
         // 30-qubit vector (16 GiB) under a 1 GiB budget: cannot fit, but we must
         // never return 0 — the throttle's answer is exactly one at a time (the
         // refusal, when the budget is a known limit, is `check_fits`'s job).
-        assert_eq!(concurrency_for(GIB, 30, 32), 1);
+        assert_eq!(concurrency_for(GIB, 30, 32, 1), 1);
         // Absurd qubit count saturates the statevector size to u64::MAX instead of
         // overflowing; even the largest possible budget then fits exactly one.
-        assert_eq!(concurrency_for(u64::MAX, 100, 8), 1);
+        assert_eq!(concurrency_for(u64::MAX, 100, 8, 1), 1);
     }
 
     #[test]
     fn a_larger_budget_recovers_concurrency_at_high_qubits() {
         // Doubling the budget to 32 GiB doubles the 28-qubit cap from 4 to 8: the
         // override an HPC job sets recovers concurrency the default throttled.
-        assert_eq!(concurrency_for(32 * GIB, 28, 32), 8);
+        assert_eq!(concurrency_for(32 * GIB, 28, 32, 1), 8);
+    }
+
+    #[test]
+    fn factor_divides_concurrency() {
+        // A dynamic circuit holds up to `statevectors_per_circuit` statevectors:
+        // the budget's count of statevectors is divided by it, rounded down and
+        // never below one circuit.
+        for (budget, qubits) in [(DEFAULT_MEM_BUDGET_BYTES, 20), (32 * GIB, 26), (GIB, 30)] {
+            let old = concurrency_for(budget, qubits, usize::MAX, 1);
+            assert_eq!(
+                concurrency_for(budget, qubits, usize::MAX, 11),
+                (old / 11).max(1),
+                "{budget} bytes, {qubits} qubits"
+            );
+        }
+        // 16 GiB holds 1024 20-qubit (16 MiB) statevectors: 93 circuits of 11.
+        assert_eq!(
+            concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 20, usize::MAX, 11),
+            93
+        );
+        // The thread bound still applies, and a factor of 0 counts as 1.
+        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 20, 8, 11), 8);
+        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 28, 32, 0), 4);
+        // An absurd factor saturates instead of overflowing.
+        assert_eq!(concurrency_for(u64::MAX, 40, 8, usize::MAX), 1);
     }
 
     #[test]
     fn concurrency_is_never_below_one_even_with_zero_threads() {
-        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 30, 0), 1);
+        assert_eq!(concurrency_for(DEFAULT_MEM_BUDGET_BYTES, 30, 0, 1), 1);
     }
 
     #[test]
@@ -1457,16 +1503,21 @@ mod tests {
         let bytes = active_budget().bytes;
         for (qubits, threads) in [(1, 8), (4, 3), (200, 8)] {
             assert_eq!(
-                max_statevector_concurrency(qubits, threads),
-                concurrency_for(bytes, qubits, threads),
+                max_statevector_concurrency(qubits, threads, 1),
+                concurrency_for(bytes, qubits, threads, 1),
+                "{qubits} qubits, {threads} threads"
+            );
+            assert_eq!(
+                max_statevector_concurrency(qubits, threads, 12),
+                concurrency_for(bytes, qubits, threads, 12),
                 "{qubits} qubits, {threads} threads"
             );
         }
         // Any real budget holds eight 1-qubit (32-byte) statevectors, so the cap
         // is the thread count; a 200-qubit one is still run one at a time.
         assert!(bytes >= 8 * 32, "budget {bytes}");
-        assert_eq!(max_statevector_concurrency(1, 8), 8);
-        assert_eq!(max_statevector_concurrency(200, 8), 1);
+        assert_eq!(max_statevector_concurrency(1, 8, 1), 8);
+        assert_eq!(max_statevector_concurrency(200, 8, 1), 1);
     }
 
     #[test]
