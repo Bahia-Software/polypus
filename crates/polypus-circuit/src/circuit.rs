@@ -1075,10 +1075,28 @@ impl ParameterizedCircuit {
         Ok(self)
     }
 
+    /// Check that [`try_push`](Self::try_push) would accept
+    /// `IfBit { cbit, gate }`, without appending it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`try_if_bit`](Self::try_if_bit).
+    pub fn check_if_bit(&self, cbit: usize, gate: &GateInstruction) -> Result<(), CircuitError> {
+        let probe = GateInstruction::IfBit {
+            cbit,
+            gate: Box::new(gate.clone()),
+        };
+        check_instruction(&probe, self.num_qubits, &self.exprs)
+    }
+
     /// Append the block of [`try_if_bit_block`](Self::try_if_bit_block) in
     /// place. Every instruction is checked before any is appended, so on an
     /// error `self` is unchanged.
-    fn push_if_bit_block(
+    ///
+    /// # Errors
+    ///
+    /// Those of [`try_if_bit_block`](Self::try_if_bit_block).
+    pub fn push_if_bit_block(
         &mut self,
         cbit: usize,
         gates: impl IntoIterator<Item = GateInstruction>,

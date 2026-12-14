@@ -31,3 +31,8 @@ a register wider than one bit, or a `reset` or `measure` is refused with the rea
 statement that starts with `reset` or `if`, without parsing it;
 `CircuitError::is_dynamic_program` also holds for a parse error that follows a
 dynamic construct.
+Python: `polypus.Circuit.reset(qubit)`, the context manager `Circuit.if_bit(cbit)`
+(each gate added inside the block is applied when that classical bit holds 1; the
+block is atomic and refuses `measure`, `measure_all`, `reset`, `barrier`, `compose`
+and a nested `if_bit` with `ValueError`), and the `Circuit.is_dynamic` property.
+`repr` of a dynamic circuit ends with `dynamic=True`.

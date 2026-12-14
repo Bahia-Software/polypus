@@ -196,6 +196,18 @@ impl<'a, 'py> FromPyObject<'a, 'py> for AngleArg {
 #[pyclass(module = "polypus")]
 pub struct Circuit {
     pub(crate) inner: ParameterizedCircuit,
+    /// The `with circuit.if_bit(k):` block in progress, if any.
+    pub(crate) block: Option<OpenBlock>,
+}
+
+/// A conditional block in progress: the gates it holds are checked as they
+/// come but appended only when the block exits cleanly, so a block either
+/// adds all its gates or none.
+pub(crate) struct OpenBlock {
+    cbit: usize,
+    gates: Vec<GateInstruction>,
+    /// A gate was refused inside the block: the block is discarded on exit.
+    poisoned: bool,
 }
 
 impl Circuit {
@@ -219,8 +231,93 @@ impl Circuit {
 /// Push `gate` onto the builder, translating errors to Python exceptions and
 /// returning `self` for chaining.
 fn push(mut slf: PyRefMut<'_, Circuit>, gate: GateInstruction) -> PyResult<PyRefMut<'_, Circuit>> {
-    slf.inner.try_push(gate).map_err(to_py_err)?;
+    let this = &mut *slf;
+    match this.block.as_mut() {
+        // Inside `if_bit`: check now, append on a clean exit.
+        Some(block) => match this.inner.check_if_bit(block.cbit, &gate) {
+            Ok(()) => block.gates.push(gate),
+            Err(e) => {
+                block.poisoned = true;
+                return Err(to_py_err(e));
+            }
+        },
+        None => this.inner.try_push(gate).map_err(to_py_err)?,
+    }
     Ok(slf)
+}
+
+/// The context manager `Circuit.if_bit` returns.
+#[pyclass(module = "polypus", skip_from_py_object)]
+struct IfBitBlock {
+    circuit: Py<Circuit>,
+    cbit: usize,
+    /// Entered and not yet exited.
+    open: bool,
+}
+
+#[pymethods]
+impl IfBitBlock {
+    fn __enter__(&mut self, py: Python<'_>) -> PyResult<Py<Circuit>> {
+        if self.open {
+            return Err(PyValueError::new_err("this if_bit block is already open"));
+        }
+        let mut circuit = self.circuit.try_borrow_mut(py)?;
+        if circuit.block.is_some() {
+            return Err(PyValueError::new_err(
+                "if_bit blocks cannot be nested: a conditional gate must be a single unitary",
+            ));
+        }
+        // A bit past the classical bound fails here, not at the first gate.
+        if let Some(e) = circuit
+            .inner
+            .check_if_bit(self.cbit, &GateInstruction::Id(0))
+            .err()
+        {
+            if !matches!(e, CircuitError::QubitOutOfRange { .. }) {
+                return Err(to_py_err(e));
+            }
+        }
+        circuit.block = Some(OpenBlock {
+            cbit: self.cbit,
+            gates: Vec::new(),
+            poisoned: false,
+        });
+        self.open = true;
+        drop(circuit);
+        Ok(self.circuit.clone_ref(py))
+    }
+
+    #[pyo3(signature = (exc_type=None, exc_value=None, traceback=None))]
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_value: Option<&Bound<'_, PyAny>>,
+        traceback: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        let _ = (exc_value, traceback);
+        if !self.open {
+            return Ok(false);
+        }
+        self.open = false;
+        let mut circuit = self.circuit.try_borrow_mut(py)?;
+        let Some(block) = circuit.block.take() else {
+            return Ok(false);
+        };
+        if exc_type.is_some() {
+            return Ok(false);
+        }
+        if block.poisoned {
+            return Err(PyValueError::new_err(
+                "an if_bit block that refused a gate adds nothing; the block was discarded",
+            ));
+        }
+        circuit
+            .inner
+            .push_if_bit_block(block.cbit, block.gates)
+            .map_err(to_py_err)?;
+        Ok(false)
+    }
 }
 
 /// Compute the full statevector of a native `polypus.Circuit` with the pure-Rust
@@ -448,6 +545,7 @@ impl Circuit {
     fn new(num_qubits: Index) -> PyResult<Self> {
         Ok(Circuit {
             inner: ParameterizedCircuit::new(index("num_qubits", &num_qubits)?),
+            block: None,
         })
     }
 
@@ -471,6 +569,7 @@ impl Circuit {
     fn from_qasm2(source: &str) -> PyResult<Self> {
         Ok(Circuit {
             inner: ParameterizedCircuit::from_qasm2(source).map_err(to_py_err)?,
+            block: None,
         })
     }
 
@@ -517,7 +616,7 @@ impl Circuit {
         let inner = py
             .detach(|| ParameterizedCircuit::from_qasm3(source))
             .map_err(to_py_err)?;
-        Ok(Circuit { inner })
+        Ok(Circuit { inner, block: None })
     }
 
     /// The name of each free parameter, in index order (`num_params` names).
@@ -1055,6 +1154,48 @@ impl Circuit {
         push(slf, GateInstruction::MeasureAll)
     }
 
+    /// Reset `qubit` to `|0>`. The circuit becomes dynamic.
+    fn reset(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
+        push(slf, GateInstruction::Reset(qubit))
+    }
+
+    /// Context manager: every gate added inside the `with` block is applied
+    /// only when classical bit `cbit` holds 1 (an unwritten bit reads 0).
+    ///
+    /// Each gate becomes one conditional instruction. The block is atomic: it
+    /// adds all its gates or, when a gate is refused or an exception leaves
+    /// the block, none. Only unitary gates may be conditioned: `measure`,
+    /// `measure_all`, `reset`, `barrier`, `compose` and a nested `if_bit`
+    /// raise `ValueError`. The circuit becomes dynamic.
+    ///
+    /// ```python
+    /// qc = polypus.Circuit(2).h(0).measure(0, 0)
+    /// with qc.if_bit(0):
+    ///     qc.x(1)
+    /// ```
+    fn if_bit(slf: &Bound<'_, Self>, cbit: Index) -> PyResult<IfBitBlock> {
+        let cbit = index("cbit", &cbit)?;
+        if slf.try_borrow()?.block.is_some() {
+            return Err(PyValueError::new_err(
+                "if_bit blocks cannot be nested: a conditional gate must be a single unitary",
+            ));
+        }
+        Ok(IfBitBlock {
+            circuit: slf.clone().unbind(),
+            cbit,
+            open: false,
+        })
+    }
+
+    /// Whether the circuit needs one run per branch: it holds a `reset`, a
+    /// conditional gate, or a gate after a measurement of one of its qubits.
+    /// Dynamic circuits run on the native and Aer backends only.
+    #[getter]
+    fn is_dynamic(&self) -> bool {
+        self.inner.is_dynamic()
+    }
+
     // ── Composition ──────────────────────────────────────────────────────
 
     /// Append the instructions of `other`, placing its qubit `i` on
@@ -1103,6 +1244,11 @@ impl Circuit {
         };
         let qubits = qubits.unwrap_or_else(|| (0..other.num_qubits()).collect());
         let mut this = slf.try_borrow_mut()?;
+        if this.block.is_some() {
+            return Err(PyValueError::new_err(
+                "compose is not allowed inside an if_bit block",
+            ));
+        }
         let target = &mut this.inner;
         slf.py()
             .detach(|| target.try_compose(other, &qubits))
@@ -1260,8 +1406,13 @@ impl Circuit {
     }
 
     fn __repr__(&self) -> String {
+        let dynamic = if self.inner.is_dynamic() {
+            ", dynamic=True"
+        } else {
+            ""
+        };
         format!(
-            "Circuit(num_qubits={}, num_params={}, gates={})",
+            "Circuit(num_qubits={}, num_params={}, gates={}{dynamic})",
             self.inner.num_qubits(),
             self.inner.num_params(),
             self.inner.gates().len()
@@ -1299,7 +1450,7 @@ pub fn qft(py: Python<'_>, num_qubits: Index, inverse: bool, swaps: bool) -> PyR
     let inner = py
         .detach(|| polypus_circuit::templates::qft_with_options(num_qubits, inverse, swaps))
         .map_err(to_py_err)?;
-    Ok(Circuit { inner })
+    Ok(Circuit { inner, block: None })
 }
 
 /// The order-finding circuit of Shor's algorithm, as a `polypus.Circuit`:
@@ -1353,7 +1504,7 @@ pub fn shor_order_finding(
     let inner = py
         .detach(|| polypus_circuit::templates::shor_order_finding(a, modulus, counting_qubits))
         .map_err(to_py_err)?;
-    Ok(Circuit { inner })
+    Ok(Circuit { inner, block: None })
 }
 
 #[cfg(test)]

@@ -1030,6 +1030,7 @@ mod tests {
                     inner: polypus_circuit::ParameterizedCircuit::new(1)
                         .x(0)
                         .measure_all(),
+                    block: None,
                 },
             )
             .expect("the pyclass instantiates");
@@ -1051,6 +1052,7 @@ mod tests {
                     inner: polypus_circuit::ParameterizedCircuit::new(1)
                         .ry(0, polypus_circuit::GateParam::Param(0))
                         .measure_all(),
+                    block: None,
                 },
             )
             .expect("the pyclass instantiates");
