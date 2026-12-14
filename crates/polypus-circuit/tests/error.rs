@@ -67,6 +67,7 @@ fn test_circuit_error_display_parse() {
     let err = CircuitError::Parse {
         line: 10,
         message: "unexpected token".to_string(),
+        dynamic: false,
     };
 
     let msg = format!("{err}");

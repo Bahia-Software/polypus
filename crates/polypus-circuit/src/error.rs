@@ -71,6 +71,11 @@ pub enum CircuitError {
         line: usize,
         /// Human-readable description of the problem.
         message: String,
+        /// Whether the importer had read a dynamic construct (a `reset`, an
+        /// `if`, or a gate on a measured qubit) by the failing statement, so
+        /// the program is dynamic whatever else is wrong with it. See
+        /// [`CircuitError::is_dynamic_program`].
+        dynamic: bool,
     },
     /// A call of a declared gate was given a different number of angles or
     /// qubits than the declaration takes
@@ -169,7 +174,8 @@ pub enum CircuitError {
 
 impl CircuitError {
     /// Whether this is an OpenQASM importer's refusal of a dynamic program: a
-    /// `reset`, an `if`, or a gate on a qubit after its measurement, as
+    /// `reset`, an `if`, or a gate on a qubit after its measurement, or one of those
+    /// seen before the error that stops the parse, as
     /// the OpenQASM 3 importer refuses them, or an `if` form the OpenQASM 2.0
     /// importer cannot express (ADR 0011). A consumer that forwards OpenQASM
     /// text unread (QMIO's OpenQASM format) uses this, for text that does not
@@ -179,8 +185,11 @@ impl CircuitError {
             GATE_AFTER_MEASURE, IF_FORM_UNSUPPORTED, IF_UNSUPPORTED, RESET_UNSUPPORTED,
         };
         match self {
-            CircuitError::Parse { message, .. } => {
-                message.starts_with(IF_UNSUPPORTED)
+            CircuitError::Parse {
+                message, dynamic, ..
+            } => {
+                *dynamic
+                    || message.starts_with(IF_UNSUPPORTED)
                     || message.starts_with(IF_FORM_UNSUPPORTED)
                     || message.starts_with(RESET_UNSUPPORTED)
                     || message.contains(GATE_AFTER_MEASURE)
@@ -255,7 +264,7 @@ impl fmt::Display for CircuitError {
                 }
                 write!(f, "; see docs/adr/0011-dynamic-circuits.md")
             }
-            CircuitError::Parse { line, message } => {
+            CircuitError::Parse { line, message, .. } => {
                 write!(f, "QASM parse error at line {line}: {message}")
             }
             CircuitError::GateSignature {

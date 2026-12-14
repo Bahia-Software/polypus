@@ -270,7 +270,7 @@ fn skips_comments_and_blank_lines() {
 /// Helper: assert parsing fails with a message containing `needle` at `line`.
 fn assert_parse_err(src: &str, needle: &str, expected_line: usize) {
     match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line, message }) => {
+        Err(CircuitError::Parse { line, message, .. }) => {
             assert!(
                 message.contains(needle),
                 "expected message containing {needle:?}, got {message:?}"
@@ -358,7 +358,9 @@ fn dynamic(body: &str) -> Result<ParameterizedCircuit, CircuitError> {
 fn assert_if_rejected(body: &str, line: usize, reason: &str) {
     let err = dynamic(body).unwrap_err();
     match &err {
-        CircuitError::Parse { line: l, message } => {
+        CircuitError::Parse {
+            line: l, message, ..
+        } => {
             assert_eq!(*l, line + 2, "{message}");
             assert!(message.contains(reason), "{message}");
             assert!(
@@ -512,6 +514,46 @@ fn if_on_a_bit_or_an_unknown_register_is_an_error() {
         err.to_string().contains("undeclared classical register"),
         "{err}"
     );
+}
+
+#[test]
+fn split_equals_sign_is_rejected() {
+    assert_if_rejected_or_error("qreg q[1];\ncreg f[1];\nif (f = = 1) x q[0];\n");
+}
+
+fn assert_if_rejected_or_error(body: &str) {
+    let err = dynamic(body).unwrap_err();
+    assert!(err.to_string().contains("expected '=='"), "{err}");
+    assert!(err.is_dynamic_program(), "{err}");
+}
+
+/// A parse error after a dynamic construct, or text with one it never reached.
+#[test]
+fn a_later_error_keeps_the_program_dynamic() {
+    for body in [
+        "qreg q[1];\ncreg c[1];\nreset q[0];\nfoo q[0];\n",
+        "qreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nx q[0];\nfoo q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif (c == 1) foo q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif (c == -1) x q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif ((c) == 1) x q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif (q == 1) x q[0];\n",
+    ] {
+        let err = dynamic(body).unwrap_err();
+        assert!(err.is_dynamic_program(), "{body}: {err}");
+    }
+    let err = dynamic("qreg q[1];\nfoo q[0];\n").unwrap_err();
+    assert!(!err.is_dynamic_program(), "{err}");
+}
+
+#[test]
+fn the_text_scan_finds_a_statement_initial_reset_or_if() {
+    use polypus_circuit::qasm2_has_dynamic_statement as scan;
+    assert!(scan("foo q[0]; reset q[0];"));
+    assert!(scan("foo q[0];\n// c\nif(c==1) x q[0];"));
+    assert!(!scan("foo q[0];"));
+    assert!(!scan(
+        "// reset q[0];\nx q[0]; rx(1) q[0]; ifx q[0]; resetx q[0];"
+    ));
 }
 
 /// A condition does not leak to the statement after it.

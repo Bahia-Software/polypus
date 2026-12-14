@@ -585,8 +585,24 @@ fn dynamic_fuzz_seeds_import() {
         let qc = ParameterizedCircuit::from_qasm2(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(qc.is_dynamic(), "{name}");
     }
-    let src = std::fs::read_to_string(dir.join("if_rejected_forms.qasm")).unwrap();
-    assert!(ParameterizedCircuit::from_qasm2(&src).is_err());
+    // One seed per rejected `if` form: each is an error and a dynamic program.
+    let mut rejected = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("if_reject_")
+        {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        let err = ParameterizedCircuit::from_qasm2(&src).unwrap_err();
+        assert!(err.is_dynamic_program(), "{}: {err}", path.display());
+        rejected += 1;
+    }
+    assert_eq!(rejected, 5);
 }
 
 /// An imported program's classical width survives the round trip (issue
@@ -1136,10 +1152,10 @@ fn assert_dynamic_imported(src: &str) {
 }
 
 /// `id` is a unitary (the identity) like any gate: after a measurement of its
-/// qubit the builder makes the circuit dynamic, and the importer rejects the
-/// program.
+/// qubit the builder makes the circuit dynamic, and the importer reads the
+/// program as dynamic.
 #[test]
-fn c4_id_after_measure_is_dynamic_in_builder_and_rejected_by_importer() {
+fn c4_id_after_measure_is_dynamic_in_builder_and_importer() {
     let mut qc = ParameterizedCircuit::new(1);
     qc.try_push(GateInstruction::Measure { qubit: 0, cbit: 0 })
         .unwrap();
@@ -1152,7 +1168,8 @@ fn c4_id_after_measure_is_dynamic_in_builder_and_rejected_by_importer() {
 
 /// The classification holds at every arity: a three-qubit gate makes the
 /// circuit dynamic if *any* of its operands was measured. The builder accepts
-/// it; the importer and the QIR exporter (Base Profile) reject it.
+/// it and the importer reads it as dynamic; the QIR exporter (Base Profile)
+/// rejects it.
 #[test]
 fn c4_three_qubit_gates_on_any_measured_operand_are_dynamic() {
     for (measured, gate) in [

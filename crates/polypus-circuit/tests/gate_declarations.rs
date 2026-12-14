@@ -15,7 +15,7 @@ fn parse(src: &str) -> ParameterizedCircuit {
 
 fn assert_parse_err(src: &str, needle: &str, expected_line: usize) {
     match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line, message }) => {
+        Err(CircuitError::Parse { line, message, .. }) => {
             assert!(
                 message.contains(needle),
                 "expected message containing {needle:?}, got {message:?}"

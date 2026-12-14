@@ -61,6 +61,7 @@ pub use gate::{
     is_dynamic, qubit_index_violation, repeated_qubit_violation, AngleRef, GateInstruction,
     GateParam,
 };
+pub use qasm_import::qasm2_has_dynamic_statement;
 // Variant re-exports so call sites can write `Param(0)` / `Fixed(0.5)` directly.
 pub use gate::GateParam::{Fixed, Param};
 pub use single_frequency::{AngleForm, SingleFrequencyError};

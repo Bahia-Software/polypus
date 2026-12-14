@@ -1961,12 +1961,15 @@ impl<'s> Parser<'s> {
             div_lines: Vec::new(),
         };
         parser.expr(0).map_err(|e| match e {
-            CircuitError::Parse { line, message } if message.starts_with("unknown identifier") => {
-                CircuitError::Parse {
-                    line,
-                    message: format!("{message} (in the body of gate '{gate}')"),
-                }
-            }
+            CircuitError::Parse {
+                line,
+                message,
+                dynamic,
+            } if message.starts_with("unknown identifier") => CircuitError::Parse {
+                line,
+                message: format!("{message} (in the body of gate '{gate}')"),
+                dynamic,
+            },
             other => other,
         })?;
         Ok(FormalExpr::from_nodes(parser.nodes))

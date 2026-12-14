@@ -97,10 +97,43 @@ pub(crate) const GATE_AFTER_MEASURE: &str =
     "after it was measured: the OpenQASM 3 importer does not read dynamic circuits";
 pub(crate) const IF_FORM_UNSUPPORTED: &str = "this 'if' form is not supported";
 
+/// Whether OpenQASM 2.0 `src` has a statement that starts with `reset` or
+/// `if`, found by a token scan that needs no valid program. For text that does
+/// not parse: dynamic text that fails before its dynamic construct is still
+/// dynamic. (A `//` comment is skipped; a string is not read.)
+pub fn qasm2_has_dynamic_statement(src: &str) -> bool {
+    let mut statement_start = true;
+    let mut rest = src;
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            rest = &rest[c.len_utf8()..];
+        } else if rest.starts_with("//") {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+        } else if matches!(c, ';' | '{' | '}') {
+            statement_start = true;
+            rest = &rest[1..];
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let end = rest
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .unwrap_or(rest.len());
+            if statement_start && matches!(&rest[..end], "reset" | "if") {
+                return true;
+            }
+            statement_start = false;
+            rest = &rest[end..];
+        } else {
+            statement_start = false;
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    false
+}
+
 pub(crate) fn err(line: usize, message: impl Into<String>) -> CircuitError {
     CircuitError::Parse {
         line,
         message: message.into(),
+        dynamic: false,
     }
 }
 
@@ -130,6 +163,8 @@ enum Tok {
     LBrace,
     RBrace,
     Eq,
+    /// `==`, the comparison of an `if` condition.
+    EqEq,
 }
 
 impl Tok {
@@ -155,6 +190,7 @@ impl Tok {
             Tok::LBrace => "'{'".into(),
             Tok::RBrace => "'}'".into(),
             Tok::Eq => "'='".into(),
+            Tok::EqEq => "'=='".into(),
         }
     }
 }
@@ -200,6 +236,10 @@ impl Lexer<'_> {
                 '^' => Some(Tok::Caret),
                 '{' => Some(Tok::LBrace),
                 '}' => Some(Tok::RBrace),
+                '=' if rest.starts_with("==") => {
+                    self.pos += 1;
+                    Some(Tok::EqEq)
+                }
                 '=' => Some(Tok::Eq),
                 '-' if rest.starts_with("->") => {
                     self.pos += 1;
@@ -807,6 +847,11 @@ struct Parser<'src> {
     /// The classical bit the `if` being parsed reads: every gate pushed while
     /// it is set becomes an `IfBit` on it.
     condition: Option<usize>,
+    /// Qubits already measured, and whether a dynamic construct (a `reset`,
+    /// an `if`, a gate on a measured qubit) has been read: a parse error that
+    /// follows one still marks the program dynamic.
+    measured: BTreeSet<usize>,
+    seen_dynamic: bool,
     /// Gates declared so far with `gate` blocks, by name.
     gate_defs: HashMap<String, Arc<GateDefinition>>,
     /// Formal parameter names in scope while parsing a gate body (`None` at
@@ -847,6 +892,8 @@ pub(crate) fn parse_qasm2(src: &str) -> Result<ParameterizedCircuit, CircuitErro
         num_cbits: 0,
         gates: Vec::new(),
         condition: None,
+        measured: BTreeSet::new(),
+        seen_dynamic: false,
         gate_defs: HashMap::new(),
         param_scope: None,
         expansion_budget: MAX_VALIDATED_EXPANSION,
@@ -854,11 +901,21 @@ pub(crate) fn parse_qasm2(src: &str) -> Result<ParameterizedCircuit, CircuitErro
         list_nodes: 0,
         body_nodes: 0,
     };
-    p.header()?;
-    while !p.at_end() {
-        p.statement()?;
+    let result = p.header().and_then(|()| {
+        while !p.at_end() {
+            p.statement()?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(p.finish()),
+        Err(CircuitError::Parse { line, message, .. }) => Err(CircuitError::Parse {
+            line,
+            message,
+            dynamic: p.seen_dynamic,
+        }),
+        Err(other) => Err(other),
     }
-    Ok(p.finish())
 }
 
 impl Parser<'_> {
@@ -972,8 +1029,14 @@ impl Parser<'_> {
             "measure" => self.measure_stmt(),
             "gate" => self.gate_decl(line),
             "opaque" => self.opaque_decl(line),
-            "if" => self.if_stmt(line),
-            "reset" => self.reset_stmt(),
+            "if" => {
+                self.seen_dynamic = true;
+                self.if_stmt(line)
+            }
+            "reset" => {
+                self.seen_dynamic = true;
+                self.reset_stmt()
+            }
             _ => self.gate_stmt(name, line),
         }
     }
@@ -1171,8 +1234,7 @@ impl Parser<'_> {
                 format!("'if' compares a whole register, not a bit of it; declare a one-bit register for the bit and write `if ({name} == 1)`"),
             ));
         }
-        self.expect(Tok::Eq)?;
-        self.expect(Tok::Eq)?;
+        self.expect(Tok::EqEq)?;
         let value = match self.next("a comparison value")? {
             (Tok::Int(v), _) => Some(v),
             (Tok::Real(_), _) => None,
@@ -1679,6 +1741,17 @@ impl Parser<'_> {
     /// single push point for every statement handler.
     fn push_validated(&mut self, gate: GateInstruction, line: usize) -> Result<(), CircuitError> {
         check_instructions(self.gates.len(), 1, line)?;
+        if gate
+            .acts_on()
+            .qubits()
+            .iter()
+            .any(|q| self.measured.contains(q))
+        {
+            self.seen_dynamic = true;
+        }
+        if let GateInstruction::Measure { qubit, .. } = &gate {
+            self.measured.insert(*qubit);
+        }
         let gate = match self.condition {
             Some(cbit) => GateInstruction::IfBit {
                 cbit,
@@ -2026,7 +2099,9 @@ mod tests {
     fn broadcast_rejects_register_size_mismatch_at_any_arity() {
         let args = [reg(0..2), reg(2..5), bit(5)];
         match Parser::broadcast(&args, 7) {
-            Err(CircuitError::Parse { line: 7, message }) => {
+            Err(CircuitError::Parse {
+                line: 7, message, ..
+            }) => {
                 assert!(message.contains("register size mismatch"), "{message}")
             }
             other => panic!("expected a size-mismatch error, got {other:?}"),
@@ -2052,7 +2127,9 @@ mod tests {
             ),
         ] {
             match Parser::check_distinct(qubits, 9) {
-                Err(CircuitError::Parse { line: 9, message }) => assert_eq!(message, expected),
+                Err(CircuitError::Parse {
+                    line: 9, message, ..
+                }) => assert_eq!(message, expected),
                 other => panic!("expected a distinct-qubits error, got {other:?}"),
             }
         }

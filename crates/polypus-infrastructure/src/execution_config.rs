@@ -312,7 +312,11 @@ pub fn qmio_rejects_as_dynamic(circuit: &polypus_backend::BoundCircuit) -> bool 
         BoundCircuit::Qasm2(qasm) => {
             match polypus_circuit::ParameterizedCircuit::from_qasm2(qasm) {
                 Ok(pc) => pc.is_dynamic(),
-                Err(err) => err.is_dynamic_program(),
+                // A parse failure is dynamic when the importer had read a
+                // dynamic construct, or when the text has one it never reached.
+                Err(err) => {
+                    err.is_dynamic_program() || polypus_circuit::qasm2_has_dynamic_statement(qasm)
+                }
             }
         }
         BoundCircuit::Foreign(_) => false,

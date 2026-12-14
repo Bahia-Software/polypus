@@ -401,6 +401,20 @@ fn qmio_programs() -> Vec<(String, bool)> {
             true,
         ),
         (format!("{QASM_HEAD}if (c == 1) reset q[0];\n"), true),
+        // A later parse error does not hide the dynamic construct before it,
+        // and a dynamic construct after the error is found by the text scan.
+        (format!("{QASM_HEAD}reset q[0];\nfoo q[0];\n"), true),
+        (
+            format!("{QASM_HEAD}measure q[0] -> c[0];\nx q[0];\nfoo q[0];\n"),
+            true,
+        ),
+        (format!("{QASM_HEAD}if (c == 1) foo q[0];\n"), true),
+        (format!("{QASM_HEAD}if (c == -1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}if ((c) == 1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}if (q == 1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}foo q[0];\nreset q[0];\n"), true),
+        (format!("{QASM_HEAD}foo q[0];\nif (c == 1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}foo q[0];\n"), false),
     ]
 }
 
