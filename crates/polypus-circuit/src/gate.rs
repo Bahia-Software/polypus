@@ -1391,6 +1391,22 @@ pub fn is_dynamic(gates: &[GateInstruction]) -> bool {
     false
 }
 
+/// Whether `gates` hold a [`Measure`](GateInstruction::Measure) or
+/// [`MeasureAll`](GateInstruction::MeasureAll). A `Reset` or an `IfBit` is not
+/// a measurement (ruling R10): a circuit without one is read out in full.
+///
+/// Shared by the native simulator's dynamic engine and the native backend's
+/// counts formatting so the two cannot disagree on the read-out width.
+#[doc(hidden)]
+pub fn measures_anything(gates: &[GateInstruction]) -> bool {
+    gates.iter().any(|g| {
+        matches!(
+            g,
+            GateInstruction::Measure { .. } | GateInstruction::MeasureAll
+        )
+    })
+}
+
 /// The first qubit index in `gates` that is out of range for a register of
 /// `num_qubits` qubits (i.e. `>= num_qubits`), if any.
 ///
@@ -2250,6 +2266,22 @@ mod tests {
         }];
         assert!(is_dynamic(&gates));
         assert!(!is_dynamic(&[]));
+    }
+
+    #[test]
+    fn measures_anything_sees_measure_and_measure_all_only() {
+        let m = GateInstruction::Measure { qubit: 0, cbit: 0 };
+        assert!(measures_anything(&[GateInstruction::H(0), m.clone()]));
+        assert!(measures_anything(&[GateInstruction::MeasureAll]));
+        assert!(!measures_anything(&[]));
+        // Neither a reset nor a condition is a measurement (ruling R10).
+        assert!(!measures_anything(&[
+            GateInstruction::Reset(0),
+            GateInstruction::IfBit {
+                cbit: 0,
+                gate: Box::new(GateInstruction::X(0)),
+            },
+        ]));
     }
 
     #[test]

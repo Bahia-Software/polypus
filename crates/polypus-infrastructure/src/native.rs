@@ -2127,14 +2127,10 @@ fn counts_width(concrete: &ConcreteCircuit, declared_clbits: Option<usize>) -> u
     declared_clbits.map_or(c, |declared| declared.max(c))
 }
 
-/// Whether `concrete` holds a `Measure` or `MeasureAll`.
+/// Whether `concrete` holds a `Measure` or `MeasureAll` (the predicate the
+/// native simulator's dynamic engine uses too).
 fn measures_anything(concrete: &ConcreteCircuit) -> bool {
-    concrete.gates().iter().any(|g| {
-        matches!(
-            g,
-            GateInstruction::Measure { .. } | GateInstruction::MeasureAll
-        )
-    })
+    polypus_circuit::measures_anything(concrete.gates())
 }
 
 /// `state` as a `width`-character bitstring, most significant bit first. Built

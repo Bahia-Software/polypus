@@ -193,12 +193,7 @@ fn run<'a, 'c>(
         sim,
         circuit,
         plan: plan(circuit.gates(), circuit.num_qubits()),
-        measures: circuit.gates().iter().any(|g| {
-            matches!(
-                g,
-                GateInstruction::Measure { .. } | GateInstruction::MeasureAll
-            )
-        }),
+        measures: polypus_circuit::measures_anything(circuit.gates()),
         cancellation: CancellationCheck::new(cancel, circuit.num_qubits()),
         max_stored: max_live.max(1) - 1,
         stored: 0,
