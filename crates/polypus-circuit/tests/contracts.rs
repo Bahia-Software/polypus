@@ -16,9 +16,10 @@
 //!   numbers them (the order of `AngleRef`), are its OpenQASM 2.0 arguments
 //!   in order.
 //! - **C-4 · Dynamic circuits.** A gate acting on an already-measured qubit
-//!   makes a circuit dynamic: the builder and the OpenQASM 2.0 importer accept
-//!   it, the QIR exporter rejects it (the simulator half lives in the
-//!   `polypus-sim` tests).
+//!   makes a circuit dynamic: the builder accepts it; the OpenQASM 2.0
+//!   importer (until the export can write it, keeping C-2 symmetric) and the
+//!   QIR exporter reject it (the simulator half lives in the `polypus-sim`
+//!   tests).
 
 use polypus_circuit::{
     CircuitError, ConcreteCircuit, GateInstruction, GateParam, Param, ParamExpr,
@@ -1100,10 +1101,28 @@ fn c4_fluent_builder_accepts_gate_after_measure() {
     assert!(qc.is_dynamic());
 }
 
+/// The importer's rejection of a dynamic program: a parse error at `line`
+/// naming the qubit, saying dynamic circuits are not importable yet.
+fn assert_dynamic_rejected(src: &str, line: usize, qubit: usize) {
+    match ParameterizedCircuit::from_qasm2(src) {
+        Err(CircuitError::Parse { line: l, message }) => {
+            assert_eq!(l, line, "wrong line for {message:?}");
+            assert!(
+                message.contains(&format!("qubit {qubit} after it was measured"))
+                    && message.contains("not yet importable")
+                    && message.contains("adr/0011"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a parse error at line {line}, got {other:?}"),
+    }
+}
+
 /// `id` is a unitary (the identity) like any gate: after a measurement of its
-/// qubit it makes the circuit dynamic, built or imported.
+/// qubit the builder makes the circuit dynamic, and the importer rejects the
+/// program.
 #[test]
-fn c4_id_after_measure_is_dynamic_in_builder_and_importer() {
+fn c4_id_after_measure_is_dynamic_in_builder_and_rejected_by_importer() {
     let mut qc = ParameterizedCircuit::new(1);
     qc.try_push(GateInstruction::Measure { qubit: 0, cbit: 0 })
         .unwrap();
@@ -1111,18 +1130,12 @@ fn c4_id_after_measure_is_dynamic_in_builder_and_importer() {
     assert!(qc.is_dynamic());
 
     let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nid q[0];\n";
-    let imported = ParameterizedCircuit::from_qasm2(src).unwrap();
-    assert!(imported.is_dynamic());
-    // A one-qubit `measure q[0] -> c[0]` reads back as the canonical `MeasureAll`.
-    assert_eq!(
-        imported.gates(),
-        [GateInstruction::MeasureAll, GateInstruction::Id(0)]
-    );
+    assert_dynamic_rejected(src, 5, 0);
 }
 
 /// The classification holds at every arity: a three-qubit gate makes the
-/// circuit dynamic if *any* of its operands was measured. The builder and the
-/// importer accept it; the QIR exporter (Base Profile) rejects it.
+/// circuit dynamic if *any* of its operands was measured. The builder accepts
+/// it; the importer and the QIR exporter (Base Profile) reject it.
 #[test]
 fn c4_three_qubit_gates_on_any_measured_operand_are_dynamic() {
     for (measured, gate) in [
@@ -1150,7 +1163,7 @@ fn c4_three_qubit_gates_on_any_measured_operand_are_dynamic() {
 
     let src =
         "OPENQASM 2.0;\nqreg q[3];\ncreg c[1];\nmeasure q[1] -> c[0];\ncswap q[0],q[2],q[1];\n";
-    assert!(ParameterizedCircuit::from_qasm2(src).unwrap().is_dynamic());
+    assert_dynamic_rejected(src, 5, 1);
 }
 
 #[test]
@@ -1166,16 +1179,12 @@ fn c4_barrier_and_remeasure_after_measure_stay_terminal() {
     assert!(!qc.is_dynamic());
 }
 
+/// Until the OpenQASM 2.0 export writes dynamic circuits, the importer rejects
+/// them, so whatever imports also exports (C-2).
 #[test]
-fn c4_importer_accepts_gate_after_measure() {
+fn c4_importer_rejects_gate_after_measure_with_line() {
     let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nx q[0];\n";
-    let qc = ParameterizedCircuit::from_qasm2(src).unwrap();
-    // A one-qubit `measure q[0] -> c[0]` reads back as the canonical `MeasureAll`.
-    assert_eq!(
-        qc.gates(),
-        [GateInstruction::MeasureAll, GateInstruction::X(0)]
-    );
-    assert!(qc.is_dynamic());
+    assert_dynamic_rejected(src, 5, 0);
 }
 
 #[test]

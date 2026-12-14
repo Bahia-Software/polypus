@@ -28,8 +28,8 @@
 //! Unsupported statements (`opaque`, `if`, `reset`) and gates that are neither
 //! built in nor declared are rejected with a [`CircuitError::Parse`] carrying
 //! the 1-based line number and naming the construct — never silently dropped.
-//! A gate acting on an already-measured qubit is accepted and makes the
-//! circuit dynamic (contract C-4, ADR 0011).
+//! A gate acting on an already-measured qubit is likewise rejected: dynamic
+//! circuits are not importable yet (ADR 0011).
 //!
 //! This is an **untrusted input surface**, so resource limits guard against
 //! denial-of-service inputs, each surfaced as a [`CircuitError::Parse`]. The
@@ -634,9 +634,9 @@ pub(crate) fn check_distinct(qubits: &[usize], line: usize) -> Result<(), Circui
     Parser::check_distinct(qubits, line)
 }
 
-/// The OpenQASM 3 importer's terminal check: its profile stays straight-line
-/// and terminal (ADR 0011), so a unitary on one of the qubits already
-/// `measured` is rejected with the offending line.
+/// The importers' terminal check: a unitary on one of the qubits already
+/// `measured` makes a dynamic program, which neither importer reads yet
+/// (ADR 0011), so it is rejected with the offending line.
 pub(crate) fn check_terminal(
     measured: &BTreeSet<usize>,
     gate: &GateInstruction,
@@ -653,7 +653,7 @@ pub(crate) fn check_terminal(
         Some(q) => Err(err(
             line,
             format!(
-                "gate acts on qubit {q} after it was measured; the OpenQASM 3 profile is terminal (dynamic circuits are read from OpenQASM 2.0, docs/adr/0011-dynamic-circuits.md)"
+                "gate acts on qubit {q} after it was measured: dynamic circuits are not yet importable (docs/adr/0011-dynamic-circuits.md)"
             ),
         )),
         None => Ok(()),
@@ -785,6 +785,10 @@ struct Parser<'src> {
     num_qubits: usize,
     num_cbits: usize,
     gates: Vec<GateInstruction>,
+    /// Qubits already measured, for the dynamic-program check. The parser
+    /// emits per-qubit `Measure`s (never `MeasureAll`, which `finish`
+    /// synthesizes later), so tracking a qubit set is sufficient.
+    measured: BTreeSet<usize>,
     /// Gates declared so far with `gate` blocks, by name.
     gate_defs: HashMap<String, Arc<GateDefinition>>,
     /// Formal parameter names in scope while parsing a gate body (`None` at
@@ -824,6 +828,7 @@ pub(crate) fn parse_qasm2(src: &str) -> Result<ParameterizedCircuit, CircuitErro
         num_qubits: 0,
         num_cbits: 0,
         gates: Vec::new(),
+        measured: BTreeSet::new(),
         gate_defs: HashMap::new(),
         param_scope: None,
         expansion_budget: MAX_VALIDATED_EXPANSION,
@@ -1568,11 +1573,16 @@ impl Parser<'_> {
         ))
     }
 
-    /// Append a fully-resolved instruction within the instruction budget.
-    /// The single push point for every statement handler. A gate after a
-    /// measurement is accepted: it makes the circuit dynamic (ADR 0011).
+    /// Append a fully-resolved instruction within the instruction budget,
+    /// rejecting a unitary on an already-measured qubit with the offending
+    /// line: the program would be dynamic, and the export cannot write one yet
+    /// (ADR 0011). The single push point for every statement handler.
     fn push_validated(&mut self, gate: GateInstruction, line: usize) -> Result<(), CircuitError> {
         check_instructions(self.gates.len(), 1, line)?;
+        check_terminal(&self.measured, &gate, line)?;
+        if let GateInstruction::Measure { qubit, .. } = &gate {
+            self.measured.insert(*qubit);
+        }
         self.gates.push(gate);
         Ok(())
     }

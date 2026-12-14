@@ -869,7 +869,7 @@ struct Parser<'s> {
     num_cbits: usize,
     gate_defs: HashMap<String, Arc<GateDefinition>>,
     gates: Vec<GateInstruction>,
-    /// Qubits already measured: the profile is terminal (ADR 0011).
+    /// Qubits already measured: dynamic programs are not importable (ADR 0011).
     measured: BTreeSet<usize>,
     exprs: ExprArena,
     /// Body statements the calls of declared gates may still visit, at parse

@@ -352,14 +352,14 @@ fn body_angles_are_validated_at_each_call() {
     );
 }
 
-/// A declared gate is a unitary on all its qubits: a call on a measured
-/// qubit makes the circuit dynamic (C-4).
+/// A declared gate is a unitary on all its qubits: a call on a measured qubit
+/// makes a dynamic program, which the importer does not read yet (C-4).
 #[test]
-fn a_call_on_a_measured_qubit_is_dynamic() {
+fn a_call_on_a_measured_qubit_is_rejected() {
     let src = format!(
         "{HEADER}gate g a,b {{ cx a,b; }}\nqreg q[3];\ncreg c[1];\nmeasure q[2] -> c[0];\ng q[0],q[2];\n"
     );
-    assert!(ParameterizedCircuit::from_qasm2(&src).unwrap().is_dynamic());
+    assert_parse_err(&src, "qubit 2 after it was measured", 7);
 }
 
 // ─────────────────────── Resource limits (hostile input) ──────────────────
