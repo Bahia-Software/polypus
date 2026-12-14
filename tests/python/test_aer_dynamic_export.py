@@ -70,6 +70,36 @@ def test_condition_without_a_measurement_reads_out_every_qubit():
     assert counts == {"01": 25}
 
 
+def test_condition_on_an_unmeasured_qubit_runs():
+    """Aer 0.17's qubit truncation drops q[0], which no measured qubit depends
+    on, but keeps the ``if`` that acts on it, and fails with
+    ``_Map_base::at``. The seam turns truncation off for control flow."""
+    from polypus_python.local import Local
+
+    source = (
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\ncreg c0[1];\n'
+        "creg c1[1];\nif (c1 == 1) x q[0];\nx q[2];\nmeasure q[2] -> c0[0];\n"
+    )
+    [counts] = Local().run_qcs(qcs=[source], shots=25, seed=1)
+    assert counts == {"01": 25}
+
+
+def test_terminal_batch_keeps_truncation():
+    """Truncation changes Aer's counts for a seed, so a batch without control
+    flow keeps it: terminal circuits give the same counts as before."""
+    from polypus_python.local import _aer_options
+    from qiskit import QuantumCircuit
+
+    terminal = QuantumCircuit(2, 1)
+    terminal.h(0)
+    terminal.measure(0, 0)
+    assert _aer_options([terminal]) == {}
+    dynamic = terminal.copy()
+    with dynamic.if_test((dynamic.clbits[0], 1)):
+        dynamic.x(1)
+    assert _aer_options([terminal, dynamic]) == {"enable_truncation": False}
+
+
 @pytest.mark.integration
 def test_aer_and_native_agree_on_a_gate_after_a_measurement():
     """A dynamic ``polypus.Circuit`` runs on both backends."""

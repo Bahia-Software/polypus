@@ -194,6 +194,19 @@ def _control_flow_outside(qc, supported):
     return None
 
 
+def _aer_options(qcs):
+    """``AerSimulator`` options a batch needs beyond the defaults.
+
+    Aer 0.17 truncates the qubits no measured qubit depends on, but keeps an
+    ``if_else`` that acts on one, and then fails to load the circuit
+    (``_Map_base::at``). A batch with control flow runs untruncated. A batch
+    without keeps truncation, which changes the counts for a given seed, so
+    terminal circuits give the counts they always did."""
+    if any(not CONTROL_FLOW_OP_NAMES.isdisjoint(qc.count_ops()) for qc in qcs):
+        return {"enable_truncation": False}
+    return {}
+
+
 class _LoweredQasmCache:
     """The lowered circuits of the last OpenQASM programs that needed lowering,
     keyed by their text. Least recently used first out, bounded both in entries
@@ -419,8 +432,11 @@ class Local(Infraestructure):
         # default (the host's memory), and 0 would mean "no limit" to Aer.
         max_memory_mb = args.get("max_memory_mb", None)
         # Both limits are options of this run, not of the simulator, which
-        # `_SIMULATORS` reuses across calls.
-        run_options = {"max_parallel_experiments": max_parallel_experiments}
+        # `_SIMULATORS` reuses across calls; so are the batch's own options.
+        run_options = {
+            "max_parallel_experiments": max_parallel_experiments,
+            **_aer_options(qcs),
+        }
         if max_memory_mb is not None:
             run_options["max_memory_mb"] = max_memory_mb
 
