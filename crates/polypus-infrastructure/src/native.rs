@@ -95,18 +95,22 @@ impl NativeStatevectorBackend {
     }
 
     /// Check, without simulating anything, that this backend can execute
-    /// `circuit`: the step [`run_circuits`](QuantumBackend::run_circuits) takes
+    /// `circuit`: the steps [`run_circuits`](QuantumBackend::run_circuits) takes
     /// first, with the error it would fail with — an OpenQASM 2.0 program the
     /// importer rejects (`reset`, `if`, a gate after a measurement, a syntax
-    /// error; contract C-4) is [`BackendError::NativeCircuit`], a Qiskit circuit
-    /// is [`BackendError::UnsupportedCircuit`]. GIL-free and side-effect free:
+    /// error) and a dynamic native circuit (a reset, an `IfBit` or a gate after
+    /// a measurement, which the simulator refuses before allocating; contract
+    /// C-4) are [`BackendError::NativeCircuit`], a Qiskit circuit is
+    /// [`BackendError::UnsupportedCircuit`]. GIL-free and side-effect free:
     /// unlike execution, it writes no log record for a rejected circuit.
     ///
     /// Structural only: the qubit ceiling and the memory budget, which depend on
     /// the host, are not checked; [`check_resources`](Self::check_resources)
-    /// does.
+    /// does. Neither is an injected transpiler, which this associated function
+    /// does not see.
     pub fn check_circuit(circuit: &BoundCircuit) -> Result<(), BackendError> {
-        native_source(circuit).map(|_| ())
+        let source = native_source(circuit)?;
+        polypus_sim::reject_dynamic(&source.circuit).map_err(|e| simulation_failed(&e))
     }
 
     /// Check, without allocating anything, that this backend can hold
@@ -187,6 +191,14 @@ impl NativeStatevectorBackend {
         if self.transpiler.is_identity() {
             Ok(source)
         } else {
+            // Review Focus 5 (ADR 0011): a transpiler that does not declare it
+            // keeps dynamic instructions could drop a condition and run its
+            // gate unconditionally, so it is never handed a dynamic circuit.
+            if source.circuit.is_dynamic() && !self.transpiler.preserves_dynamic_instructions() {
+                let err = BackendError::NativeCircuit(TRANSPILER_DROPS_DYNAMIC.to_string());
+                log::error!("native backend refused a circuit: {err}");
+                return Err(err);
+            }
             let transpiled = self.transpiler.transpile(&source.circuit, opts);
             // The batch was checked at its input width. A transpiler that adds
             // qubits (none in this repository does) would skip that check, which
@@ -1675,6 +1687,13 @@ struct NativeSource<'a> {
     circuit: Cow<'a, ConcreteCircuit>,
     declared_clbits: Option<usize>,
 }
+
+/// Why a native backend with a non-identity [`Transpiler`] refuses a dynamic
+/// circuit: see [`Transpiler::preserves_dynamic_instructions`].
+const TRANSPILER_DROPS_DYNAMIC: &str =
+    "the native backend's transpiler does not declare that it preserves dynamic instructions \
+     (Transpiler::preserves_dynamic_instructions), so it is not given this dynamic circuit (a \
+     mid-circuit measurement, reset or IfBit; see docs/adr/0011-dynamic-circuits.md)";
 
 /// The error a simulation failure `e` reaches the caller as.
 fn simulation_failed(e: &SimError) -> BackendError {
@@ -3338,6 +3357,24 @@ mod tests {
                 }
             }
         }
+        // A dynamic native circuit (the builder makes one from Python): the
+        // check refuses it with the error the run fails with (ADR 0011).
+        let dynamic = BoundCircuit::Native(
+            ParameterizedCircuit::new(1)
+                .measure(0, 0)
+                .x(0)
+                .assign_parameters(&[])
+                .unwrap(),
+        );
+        let checked = NativeStatevectorBackend::check_circuit(&dynamic)
+            .expect_err("a dynamic native circuit is rejected by the check")
+            .to_string();
+        let run = backend
+            .run_circuits(std::slice::from_ref(&dynamic), &cfg.run_params())
+            .expect_err("a dynamic native circuit is rejected by execution")
+            .to_string();
+        assert!(checked.contains("dynamic circuits"), "{checked}");
+        assert_eq!(checked, run);
         pyo3::Python::initialize();
         let foreign = pyo3::Python::attach(|py| crate::QiskitCircuit::into_bound(py.None()));
         assert!(matches!(

@@ -78,6 +78,53 @@ def _lower_to_cunqa_basis(qc):
         return transpile(qc, basis_gates=basis_gates, optimization_level=0)
 
 
+# Why the CUNQA path refuses a dynamic circuit (contract C-4, ADR 0011): the
+# text of `CUNQA_REJECTS_DYNAMIC` in crates/polypus-infrastructure/src/cunqa.rs,
+# which the entry points raise before `qraise`. This seal refuses one again for
+# a circuit that reaches it without them (the circuits of a QML model).
+_REJECTS_DYNAMIC = (
+    'infrastructure="cunqa" does not run dynamic circuits (a mid-circuit '
+    "measurement, a reset or a classically controlled gate) yet: CUNQA's dynamic "
+    "executor drops conditions and resets without an error; see "
+    "docs/adr/0011-dynamic-circuits.md"
+)
+
+# Qiskit's classical control flow; each makes a dynamic circuit.
+_CONTROL_FLOW = ("if_else", "while_loop", "for_loop", "switch_case")
+
+
+def _is_dynamic(qc):
+    """Whether the Qiskit circuit ``qc`` is dynamic, as
+    ``polypus_circuit::is_dynamic`` and ``dynamic_features`` in
+    ``crates/polypus/src/bindings/compatibility.rs`` classify it: a ``reset``,
+    classical control flow, a legacy ``c_if`` condition, or a gate on a qubit
+    after its measurement (a ``barrier`` and a second ``measure`` are not)."""
+    measured = set()
+    for instruction in qc.data:
+        operation = instruction.operation
+        name = operation.name
+        if name in _CONTROL_FLOW or name == "reset":
+            return True
+        if getattr(operation, "condition", None) is not None:
+            return True
+        qubits = {qc.find_bit(q).index for q in instruction.qubits}
+        if name == "measure":
+            measured |= qubits
+        elif name != "barrier" and qubits & measured:
+            return True
+    return False
+
+
+def _reject_dynamic(qc):
+    if _is_dynamic(qc):
+        # Imported here, not at module level: `polypus` (the extension)
+        # imports this package at runtime, so a top-level import would be
+        # circular.
+        from polypus import CunqaError
+
+        raise CunqaError(_REJECTS_DYNAMIC)
+
+
 def _prepare(qc):
     """The circuit ``run_qcs`` sends for ``qc`` and the classical bits to read
     its counts from (``_with_full_readout``).
@@ -89,9 +136,12 @@ def _prepare(qc):
     Contract C-3 reads a circuit without measurements out on the full quantum
     register. CUNQA's vQPUs return no counts for one (CUNQA 3.0.0 fails the job
     with "key 'counts' not found", #253), so the read-out is added here as on
-    the local Aer path, after lowering."""
+    the local Aer path, after lowering.
+
+    A dynamic circuit raises ``polypus.CunqaError`` (``_reject_dynamic``)."""
     if isinstance(qc, str):
         qc = QuantumCircuit.from_qasm_str(qc)
+    _reject_dynamic(qc)
     return _with_full_readout(_lower_to_cunqa_basis(qc))
 
 

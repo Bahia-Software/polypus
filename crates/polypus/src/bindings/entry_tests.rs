@@ -1188,3 +1188,43 @@ fn qml_kernel_matrix_checks_in_a_fixed_order() {
         );
     });
 }
+
+/// Contract C-4 on CUNQA (ADR 0011): `run_quantum_circuit` and `train` refuse a
+/// dynamic native circuit with `polypus.CunqaError` before building the
+/// backend, so before `qraise` asks SLURM for anything. A terminal circuit is
+/// not refused (it fails later, building the backend without CUNQA here).
+#[test]
+fn cunqa_rejects_dynamic_before_qraise() {
+    take_backend_builds();
+    Python::initialize();
+    Python::attach(|py| {
+        let reason = crate::infrastructure::CUNQA_REJECTS_DYNAMIC;
+        let dynamic = native_circuit(
+            py,
+            polypus_circuit::ParameterizedCircuit::new(1)
+                .measure(0, 0)
+                .x(0),
+        );
+        let (class, text) = failure(py, run_case(dynamic, 8, "cunqa", "aer", Some(1)));
+        assert_eq!((class.as_str(), text.as_str()), ("CunqaError", reason));
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
+
+        let template = native_circuit(
+            py,
+            polypus_circuit::ParameterizedCircuit::new(1)
+                .ry(0, polypus_circuit::GateParam::Param(0))
+                .measure(0, 0)
+                .x(0),
+        );
+        let (class, text) = failure(
+            py,
+            train_case(py, template, de(py, 4), 16, "cunqa", "aer", None),
+        );
+        assert_eq!((class.as_str(), text.as_str()), ("CunqaError", reason));
+        assert_eq!(take_backend_builds(), 0, "refused, then built a backend");
+
+        // A terminal circuit passes the check and reaches the backend.
+        let _ = run_case(bound_native_circuit(py), 8, "cunqa", "aer", Some(1));
+        assert_eq!(take_backend_builds(), 1);
+    });
+}

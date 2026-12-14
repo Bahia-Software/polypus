@@ -219,7 +219,7 @@ pub(crate) fn write_qir(
 
 /// What the QIR export returns for a dynamic circuit.
 const DYNAMIC: CircuitError = CircuitError::DynamicCircuit {
-    operation: "QIR export (Base Profile)",
+    operation: "to_qir",
 };
 
 /// Where [`lower`] resolves angles: the parameter values, the circuit's

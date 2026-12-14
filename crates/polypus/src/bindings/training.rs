@@ -254,6 +254,9 @@ pub fn train<'py>(
         &selection,
         matches!(circuit_source, CircuitSource::Qiskit(_)),
     )?;
+    prepare::reject_dynamic_on_cunqa(&selection, || {
+        super::compatibility::template_is_dynamic(qc.py(), &circuit_source)
+    })?;
     // Rotosolve's step is exact only on single-frequency circuits: checked
     // before any backend, and so any CUNQA allocation, exists.
     if is_rotosolve(&method) {

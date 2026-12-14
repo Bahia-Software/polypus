@@ -199,6 +199,87 @@ def test_qiskit_circuit_runs_as_given(monkeypatch):
     assert result.merged_counts == {"10": 20}
 
 
+def _foreign_if_test():
+    qc = QuantumCircuit(2, 2)
+    qc.h(0)
+    qc.measure(0, 0)
+    with qc.if_test((qc.clbits[0], 1)):
+        qc.x(1)
+    qc.measure(1, 1)
+    return qc
+
+
+def _foreign_reset():
+    qc = QuantumCircuit(1, 1)
+    qc.x(0)
+    qc.reset(0)
+    qc.measure(0, 0)
+    return qc
+
+
+_QASM_IF = (
+    'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\ncreg c[2];\nx q[0];\n'
+    "measure q[0] -> c[0];\nif(c==1) x q[1];\nmeasure q[1] -> c[1];\n"
+)
+
+# What the CUNQA path raises for a dynamic circuit (ADR 0011, C-4).
+_DYNAMIC_REASON = 'infrastructure="cunqa" does not run dynamic circuits'
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        _foreign_if_test,
+        _foreign_reset,
+        lambda: polypus.Circuit(1).measure(0, 0).x(0),
+        lambda: _QASM_IF,
+    ],
+    ids=["qiskit_if_test", "qiskit_reset", "native_measure_x", "qasm_if"],
+)
+def test_cunqa_rejects_foreign_dynamic_qiskit_circuit(monkeypatch, make):
+    # CUNQA's dynamic executor drops conditions and resets without an error,
+    # so a dynamic circuit, a foreign Qiskit one included, is a CunqaError
+    # raised before any QPU is raised: no `qraise`, no job.
+    fake = FakeCunqa()
+    with pytest.raises(polypus.CunqaError, match=_DYNAMIC_REASON):
+        _run(fake, monkeypatch, qc=make(), seed=1)
+    assert fake.calls == []
+    assert fake.runs == []
+
+
+def test_train_rejects_a_dynamic_template_before_any_qpu(monkeypatch):
+    fake = FakeCunqa().install(monkeypatch)
+    with pytest.raises(polypus.CunqaError, match=_DYNAMIC_REASON):
+        polypus.train(
+            polypus.Circuit(1).ry(0, polypus.Param(0)).measure(0, 0).x(0),
+            polypus.DE(generations=1, population_size=4),
+            shots=16,
+            n_qpus=2,
+            dimensions=1,
+            expectation_function=lambda bits: float(bits == "1"),
+            infrastructure="cunqa",
+            nodes=1,
+            cores_per_qpu=1,
+            id="cunqa_dynamic",
+            backend="aer",
+            seed=3,
+        )
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("make", [_foreign_if_test, _foreign_reset])
+def test_the_seal_rejects_a_dynamic_circuit_it_is_handed(monkeypatch, make):
+    # The seal's own check, for a circuit that reaches `run_qcs` without the
+    # entry points' (a QML model's circuits): still no job.
+    fake = FakeCunqa().install(monkeypatch)
+    from polypus_python.cunqa import Cunqa
+
+    fake.qraise(1, "00:10:00", family="fam")
+    with pytest.raises(polypus.CunqaError, match=_DYNAMIC_REASON):
+        Cunqa().run_qcs(qcs=[make()], shots=8, family_id="fam")
+    assert fake.runs == []
+
+
 def test_qpus_are_dropped_when_a_job_fails(monkeypatch):
     # The reservation is released even when the run raises (RAII, C-1).
     fake = FakeCunqa(run_error=RuntimeError("vQPU crashed"))

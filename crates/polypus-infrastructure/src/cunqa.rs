@@ -24,6 +24,18 @@ use std::time::Duration;
 /// attach a fresh one again, which can panic or hang at shutdown; don't.
 type ReleaseFn = Box<dyn Fn(Python<'_>) -> PyResult<()> + Send + Sync>;
 
+/// Why the CUNQA path refuses a dynamic circuit (a mid-circuit measurement, a
+/// reset or an `IfBit`; for a Qiskit circuit, also classical control flow),
+/// before `qraise` at the entry points and before conversion in the seal.
+/// CUNQA 3.x's dynamic executor reads neither the conditions nor the resets
+/// its converter writes, logs the failure and runs the job without them, so
+/// the counts would be wrong with no error (ADR 0011, "CUNQA"). The gate opens
+/// when the opt-in real test passes with the seal's rewrite.
+pub const CUNQA_REJECTS_DYNAMIC: &str =
+    "infrastructure=\"cunqa\" does not run dynamic circuits (a mid-circuit measurement, a \
+     reset or a classically controlled gate) yet: CUNQA's dynamic executor drops conditions \
+     and resets without an error; see docs/adr/0011-dynamic-circuits.md";
+
 /// SLURM walltime of the virtual QPUs when the caller does not set one.
 pub const DEFAULT_WALLTIME: &str = "10:00:00";
 
@@ -166,6 +178,16 @@ impl CunqaBackend {
         // backend; do not reach the seal with it.
         if qcs.is_empty() {
             return Ok(Vec::new());
+        }
+        // The seal's own C-4 gate for native circuits (ADR 0011): refused
+        // before anything is converted. The entry points refuse every dynamic
+        // circuit before `qraise`, and the Python seal the Qiskit ones.
+        if qcs
+            .iter()
+            .any(|qc| matches!(qc, BoundCircuit::Native(cc) if cc.is_dynamic()))
+        {
+            log::error!("CUNQA refused a circuit: {CUNQA_REJECTS_DYNAMIC}");
+            return Err(BackendError::Cunqa(CUNQA_REJECTS_DYNAMIC.to_string()));
         }
         // Native circuits are transpiled in pure Rust and written as OpenQASM
         // 2.0 before attaching, so the export does not hold the GIL (#430);
@@ -645,6 +667,40 @@ mod tests {
             1,
             "release must run exactly once across close/close/drop"
         );
+    }
+
+    /// CUNQA's dynamic executor drops conditions and resets silently (ADR
+    /// 0011), so the seal refuses a dynamic native circuit, typed, before it
+    /// converts anything or attaches to the interpreter; the entry points
+    /// refuse it before `qraise`.
+    #[test]
+    fn cunqa_rejects_dynamic_before_qraise() {
+        use crate::OptLevel;
+        let backend = CunqaBackend::with_releaser(Box::new(|_py| Ok(())));
+        let params = RunParams {
+            id: "dynamic".to_string(),
+            shots: 8,
+            seed: Some(1),
+            opt_level: OptLevel::default(),
+        };
+        let dynamic = BoundCircuit::Native(
+            polypus_circuit::ParameterizedCircuit::new(1)
+                .measure(0, 0)
+                .x(0)
+                .assign_parameters(&[])
+                .unwrap(),
+        );
+        for result in [
+            backend.run_circuits(std::slice::from_ref(&dynamic), &params),
+            backend.run_shots_distributed(&dynamic, &[4, 4], &params),
+        ] {
+            match result {
+                Err(BackendError::Cunqa(message)) => {
+                    assert_eq!(message, CUNQA_REJECTS_DYNAMIC)
+                }
+                other => panic!("expected Cunqa, got {other:?}"),
+            }
+        }
     }
 
     /// Raising the QPUs and running circuits, both reached while the run is

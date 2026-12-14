@@ -288,6 +288,16 @@ impl Clone for BackendConfig {
     }
 }
 
+/// Why the QMIO path refuses a dynamic circuit (a mid-circuit measurement, a
+/// reset or an `IfBit`), before it serializes or sends anything: the QPU takes
+/// QIR Base Profile programs and terminal OpenQASM (ADR 0011). Defined outside
+/// the `qmio` module so `polypus.backend_compatibility` reports it in every
+/// build.
+pub const QMIO_REJECTS_DYNAMIC: &str =
+    "QMIO runs terminal circuits only (no mid-circuit measurement, reset or classically \
+     controlled gate; QIR Base Profile), and this circuit is dynamic; see \
+     docs/adr/0011-dynamic-circuits.md";
+
 /// Representation of the program sent to the QMIO QPU.
 ///
 /// The legible/compiled axis applies to QIR (a `.ll` text module vs assembled

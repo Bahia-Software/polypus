@@ -568,7 +568,7 @@ pub(crate) fn write_qasm3(
 
 /// What the OpenQASM 3 export returns for a dynamic circuit.
 const DYNAMIC: CircuitError = CircuitError::DynamicCircuit {
-    operation: "OpenQASM 3 export (dynamic circuits are written in OpenQASM 2.0)",
+    operation: "to_qasm3",
 };
 
 fn check_size(out: &str) -> Result<(), CircuitError> {

@@ -308,6 +308,25 @@ pub(super) fn reject_foreign_circuit(
     Ok(())
 }
 
+/// Contract C-4 on CUNQA (ADR 0011): a dynamic circuit is refused with
+/// `polypus.CunqaError` before the backend exists, so before `qraise` asks
+/// SLURM for anything. CUNQA's dynamic executor drops conditions and resets
+/// without an error until the opt-in real test opens the gate. `dynamic` is
+/// only evaluated on CUNQA, where it may parse an OpenQASM program.
+pub(super) fn reject_dynamic_on_cunqa(
+    selection: &Selection,
+    dynamic: impl FnOnce() -> bool,
+) -> PyResult<()> {
+    if selection.infrastructure == "cunqa" && dynamic() {
+        return Err(crate::exceptions::backend_error_to_pyerr(
+            crate::infrastructure::BackendError::Cunqa(
+                crate::infrastructure::CUNQA_REJECTS_DYNAMIC.to_string(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The [`BackendConfig`] the run goes to: `selection` resolved with the
 /// `allocation` [`check_arguments`] checked and `options`, and mapped by
 /// [`build_backend_config`], with the run's resolved `seed`

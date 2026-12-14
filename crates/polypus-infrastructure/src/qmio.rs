@@ -83,7 +83,9 @@
 //!    Verify acceptance against the live QPU (point 6).
 
 use crate::error::BackendError;
-use crate::{record_cleanup_failure, BoundCircuit, QuantumBackend, RunParams};
+use crate::{
+    record_cleanup_failure, BoundCircuit, QuantumBackend, RunParams, QMIO_REJECTS_DYNAMIC,
+};
 use polypus_backend::BackendBuildContext;
 use polypus_circuit::{CircuitError, ConcreteCircuit, ParameterizedCircuit};
 use serde_json::json;
@@ -480,7 +482,15 @@ impl QmioBackend {
 
     /// Serialise one bound circuit into the program payload for the configured
     /// [`QmioProgramFormat`].
+    ///
+    /// A dynamic native circuit is refused first, whatever the format
+    /// ([`QMIO_REJECTS_DYNAMIC`]): nothing is serialized or sent. An OpenQASM
+    /// 2.0 program is imported for the QIR formats, whose importer refuses a
+    /// dynamic program, and forwarded unread in the OpenQASM format.
     fn serialize_program(&self, circuit: &BoundCircuit) -> Result<ProgramPayload, QmioError> {
+        if matches!(circuit, BoundCircuit::Native(cc) if cc.is_dynamic()) {
+            return Err(QmioError::Circuit(QMIO_REJECTS_DYNAMIC.to_string()));
+        }
         match self.program_format {
             QmioProgramFormat::OpenQasm => Ok(ProgramPayload::Text(self.qasm_text(circuit)?)),
             QmioProgramFormat::QirText => self
@@ -1861,7 +1871,7 @@ mod tests {
     /// #350: a circuit the QIR exporter rejects is a `Circuit` error, not a
     /// panic in the export.
     #[test]
-    fn qir_text_reports_an_unexportable_circuit() {
+    fn every_format_rejects_a_dynamic_circuit_before_serializing() {
         use polypus_circuit::{ConcreteCircuit, GateInstruction};
         let after_measure = ConcreteCircuit::new_unchecked(
             1,
@@ -1870,12 +1880,16 @@ mod tests {
                 GateInstruction::X(0),
             ],
         );
-        match backend(QmioProgramFormat::QirText)
-            .serialize_program(&BoundCircuit::Native(after_measure))
-        {
-            Err(QmioError::Circuit(msg)) => assert!(msg.contains("measured"), "{msg}"),
-            Err(e) => panic!("unexpected error: {e}"),
-            Ok(_) => panic!("a gate after a measurement must not export"),
+        for format in [
+            QmioProgramFormat::OpenQasm,
+            QmioProgramFormat::QirText,
+            QmioProgramFormat::QirBitcode,
+        ] {
+            match backend(format).serialize_program(&BoundCircuit::Native(after_measure.clone())) {
+                Err(QmioError::Circuit(msg)) => assert_eq!(msg, QMIO_REJECTS_DYNAMIC),
+                Err(e) => panic!("{format:?}: unexpected error: {e}"),
+                Ok(_) => panic!("{format:?}: a dynamic circuit must not be serialized"),
+            }
         }
     }
 

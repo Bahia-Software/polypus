@@ -152,23 +152,17 @@ fn assert_dynamic_error<T: std::fmt::Debug>(result: Result<T, CircuitError>, ope
 fn to_qir_rejects_dynamic() {
     let qc = dynamic_circuit();
     let concrete = qc.assign_parameters(&[]).unwrap();
-    assert!(qc.to_qir_with_params(&[]).is_err());
-    assert!(matches!(
-        qc.to_qir_with_params(&[]),
-        Err(CircuitError::DynamicCircuit { .. })
-    ));
-    assert!(matches!(
-        qc.to_qir_bitcode_with_params(&[]),
-        Err(CircuitError::DynamicCircuit { .. })
-    ));
-    assert!(matches!(
-        concrete.try_to_qir(),
-        Err(CircuitError::DynamicCircuit { .. })
-    ));
-    assert!(matches!(
-        concrete.to_qir_bitcode(),
-        Err(CircuitError::DynamicCircuit { .. })
-    ));
+    assert_dynamic_error(qc.to_qir_with_params(&[]), "to_qir");
+    assert_dynamic_error(qc.to_qir_bitcode_with_params(&[]), "to_qir");
+    assert_dynamic_error(concrete.try_to_qir(), "to_qir");
+    assert_dynamic_error(concrete.to_qir_bitcode(), "to_qir");
+    // The operation is the method's name; the context stays in the message.
+    let message = concrete.try_to_qir().unwrap_err().to_string();
+    assert!(
+        message.starts_with("to_qir does not support dynamic circuits"),
+        "{message}"
+    );
+    assert!(message.contains("Base Profile"), "{message}");
 }
 
 #[test]
@@ -188,14 +182,14 @@ fn to_qasm2_panics_on_dynamic() {
 #[test]
 fn to_qasm3_rejects_dynamic() {
     let qc = dynamic_circuit();
-    assert!(matches!(
-        qc.to_qasm3(),
-        Err(CircuitError::DynamicCircuit { .. })
-    ));
-    assert!(matches!(
-        qc.to_qasm3_with_params(&[]),
-        Err(CircuitError::DynamicCircuit { .. })
-    ));
+    assert_dynamic_error(qc.to_qasm3(), "to_qasm3");
+    assert_dynamic_error(qc.to_qasm3_with_params(&[]), "to_qasm3");
+    let message = qc.to_qasm3().unwrap_err().to_string();
+    assert!(
+        message.starts_with("to_qasm3 does not support dynamic circuits"),
+        "{message}"
+    );
+    assert!(message.contains("OpenQASM 2.0"), "{message}");
 }
 
 #[test]

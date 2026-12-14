@@ -60,7 +60,8 @@ pub enum CircuitError {
     /// (see [`is_dynamic`](crate::is_dynamic) and
     /// `docs/adr/0011-dynamic-circuits.md`).
     DynamicCircuit {
-        /// The operation that refused the circuit (`inverse`, `QIR export`, …).
+        /// The public method that refused the circuit, as users call it:
+        /// `to_qasm2`, `to_qasm3`, `to_qir` (every QIR export) or `inverse`.
         operation: &'static str,
     },
     /// The OpenQASM 2.0 source could not be parsed
@@ -221,10 +222,18 @@ impl fmt::Display for CircuitError {
             CircuitError::InvalidConditionalGate { reason } => {
                 write!(f, "invalid conditional gate (IfBit): {reason}")
             }
-            CircuitError::DynamicCircuit { operation } => write!(
-                f,
-                "{operation} does not support dynamic circuits (a mid-circuit measurement, reset or IfBit); see docs/adr/0011-dynamic-circuits.md"
-            ),
+            CircuitError::DynamicCircuit { operation } => {
+                write!(
+                    f,
+                    "{operation} does not support dynamic circuits (a mid-circuit measurement, reset or IfBit)"
+                )?;
+                match *operation {
+                    "to_qir" => write!(f, ": the QIR Base Profile has none")?,
+                    "to_qasm3" => write!(f, ": dynamic circuits are written in OpenQASM 2.0")?,
+                    _ => {}
+                }
+                write!(f, "; see docs/adr/0011-dynamic-circuits.md")
+            }
             CircuitError::Parse { line, message } => {
                 write!(f, "QASM parse error at line {line}: {message}")
             }
