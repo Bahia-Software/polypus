@@ -320,7 +320,7 @@ enum Statement<'g> {
 
 /// What the OpenQASM 2.0 export returns for a dynamic circuit.
 const DYNAMIC: CircuitError = CircuitError::DynamicCircuit {
-    operation: "OpenQASM 2.0 export",
+    operation: "to_qasm2",
 };
 
 /// How `gate` is written. Exhaustive over the vocabulary (no wildcard arm),

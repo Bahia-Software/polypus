@@ -1071,6 +1071,18 @@ impl ParameterizedCircuit {
         cbit: usize,
         gates: impl IntoIterator<Item = GateInstruction>,
     ) -> Result<Self, CircuitError> {
+        self.push_if_bit_block(cbit, gates)?;
+        Ok(self)
+    }
+
+    /// Append the block of [`try_if_bit_block`](Self::try_if_bit_block) in
+    /// place. Every instruction is checked before any is appended, so on an
+    /// error `self` is unchanged.
+    fn push_if_bit_block(
+        &mut self,
+        cbit: usize,
+        gates: impl IntoIterator<Item = GateInstruction>,
+    ) -> Result<(), CircuitError> {
         let block: Vec<GateInstruction> = gates
             .into_iter()
             .map(|gate| GateInstruction::IfBit {
@@ -1084,7 +1096,7 @@ impl ParameterizedCircuit {
         for gate in block {
             self.try_push(gate)?;
         }
-        Ok(self)
+        Ok(())
     }
 
     // ── Introspection ────────────────────────────────────────────────────
@@ -1189,8 +1201,9 @@ impl ParameterizedCircuit {
                     }
                     _ => gate.try_map_params(&mut resolve)?,
                 },
-                // Exhaustive over the vocabulary (no wildcard arm), so a new
-                // parameterised gate can never slip through unbound.
+                // `try_map_params` is exhaustive over the vocabulary (it has no
+                // wildcard arm), so a new parameterised gate can never slip
+                // through unbound.
                 _ => gate.try_map_params(&mut resolve)?,
             };
             gates.push(bound);
@@ -1537,7 +1550,9 @@ impl ConcreteCircuit {
     /// # Panics
     ///
     /// Panics where [`try_to_qasm2`](Self::try_to_qasm2) returns an error:
-    /// if the circuit calls a gate declared in OpenQASM 3 whose body OpenQASM
+    /// if the circuit is dynamic (a reset, an `IfBit` or a gate after a
+    /// measurement; ADR 0011), which the OpenQASM 2.0 export does not yet
+    /// write ([`CircuitError::DynamicCircuit`]), if the circuit calls a gate declared in OpenQASM 3 whose body OpenQASM
     /// 2.0 cannot express ([`CircuitError::GateNotExpressible`]), or two
     /// different gates declared in OpenQASM 2.0 under one name
     /// ([`CircuitError::ConflictingGateDefinitions`], only possible when calls
@@ -1554,7 +1569,7 @@ impl ConcreteCircuit {
     )]
     pub fn to_qasm2(&self) -> String {
         self.try_to_qasm2().expect(
-            "ConcreteCircuit contains an unbound Param or Expr, a non-finite fixed angle, two different declared gates under one name, or a declared gate OpenQASM 2.0 cannot express; use ParameterizedCircuit::assign_parameters and to_qasm2_with_params, or try_to_qasm2",
+            "ConcreteCircuit is dynamic (a reset, an IfBit or a gate after a measurement; OpenQASM 2.0 export of dynamic circuits is not available yet), or contains an unbound Param or Expr, a non-finite fixed angle, two different declared gates under one name, or a declared gate OpenQASM 2.0 cannot express; use ParameterizedCircuit::assign_parameters and to_qasm2_with_params, or try_to_qasm2",
         )
     }
 
@@ -1571,6 +1586,8 @@ impl ConcreteCircuit {
     ///
     /// # Errors
     ///
+    /// [`CircuitError::DynamicCircuit`] for a dynamic circuit (ADR 0011),
+    /// until the export writes them;
     /// [`CircuitError::GateNotExpressible`] for a declared gate imported
     /// from OpenQASM 3 whose body uses `arcsin`, `arccos` or `arctan`, which
     /// OpenQASM 2.0 lacks; [`CircuitError::ConflictingGateDefinitions`] if the
@@ -1689,6 +1706,26 @@ pub(crate) fn num_clbits(num_qubits: usize, gates: &[GateInstruction]) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn if_bit_block_is_atomic() {
+        let mut qc = ParameterizedCircuit::new(2).h(0).measure(0, 0);
+        let gates = qc.gates().to_vec();
+        let dynamic = qc.is_dynamic();
+        let err = qc
+            .push_if_bit_block(0, [GateInstruction::X(1), GateInstruction::X(9)])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CircuitError::QubitOutOfRange { qubit: 9, .. }
+        ));
+        assert_eq!(qc.gates(), gates);
+        assert_eq!(qc.is_dynamic(), dynamic);
+        assert!(!qc.is_dynamic());
+        // The same block without the bad gate lands, and turns it dynamic.
+        qc.push_if_bit_block(0, [GateInstruction::X(1)]).unwrap();
+        assert!(qc.is_dynamic());
+    }
     use crate::Param;
 
     fn named(names: &[&str]) -> ParameterizedCircuit {

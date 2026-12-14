@@ -1411,7 +1411,10 @@ pub fn qubit_index_violation(gates: &[GateInstruction], num_qubits: usize) -> Op
                 .iter()
                 .copied()
                 .find(|&q| q >= num_qubits),
-            ActsOn::None => match gate {
+            // Whatever an `IfBit` conditions is range-checked like the bare
+            // instruction, including a non-unitary one only a hand-assembled
+            // circuit can hold.
+            ActsOn::None => match gate.unconditioned() {
                 GateInstruction::Measure { qubit, .. } | GateInstruction::Reset(qubit) => {
                     (*qubit >= num_qubits).then_some(*qubit)
                 }

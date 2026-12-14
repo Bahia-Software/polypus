@@ -435,7 +435,16 @@ fn conditioned(op: Op, condition: &str) -> Op {
             qubits: vec![a, b],
             numbered: false,
         },
-        other @ (Target::Measure { .. } | Target::Barrier(_)) => other,
+        Target::Measure { qubit, .. } => Target::Box {
+            label: format!("M {condition}"),
+            qubits: vec![qubit],
+            numbered: false,
+        },
+        Target::Barrier(qubits) => Target::Box {
+            label: format!("Barrier {condition}"),
+            qubits,
+            numbered: false,
+        },
     };
     Op { target, ..op }
 }

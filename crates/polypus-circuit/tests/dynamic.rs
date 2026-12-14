@@ -2,7 +2,11 @@
 //! builder helpers that make them, and the `is_dynamic` classifier that
 //! replaced the terminal-measurement check.
 
-use polypus_circuit::{is_dynamic, CircuitError, GateInstruction, GateParam, ParameterizedCircuit};
+use polypus_circuit::draw::TextOptions;
+use polypus_circuit::{
+    is_dynamic, CircuitError, ConcreteCircuit, GateInstruction, GateParam, Param,
+    ParameterizedCircuit,
+};
 
 /// The importers' and the builder's bound on classical bits.
 const MAX_REGISTER_BITS: usize = 1_000_000;
@@ -124,4 +128,234 @@ fn ifbit_cbit_bounded_like_measure() {
     assert!(ParameterizedCircuit::new(1)
         .try_if_bit(MAX_REGISTER_BITS - 1, GateInstruction::X(0))
         .is_ok());
+}
+
+// ──────────────── every match site (Task 3) ────────────────
+
+/// A dynamic circuit: a reset and a gate conditioned on bit 0.
+fn dynamic_circuit() -> ParameterizedCircuit {
+    ParameterizedCircuit::new(2)
+        .h(0)
+        .measure(0, 0)
+        .if_bit(0, GateInstruction::X(1))
+        .reset(0)
+}
+
+fn assert_dynamic_error<T: std::fmt::Debug>(result: Result<T, CircuitError>, operation: &str) {
+    match result {
+        Err(CircuitError::DynamicCircuit { operation: got }) => assert_eq!(got, operation),
+        other => panic!("expected DynamicCircuit({operation}), got {other:?}"),
+    }
+}
+
+#[test]
+fn to_qir_rejects_dynamic() {
+    let qc = dynamic_circuit();
+    let concrete = qc.assign_parameters(&[]).unwrap();
+    assert!(qc.to_qir_with_params(&[]).is_err());
+    assert!(matches!(
+        qc.to_qir_with_params(&[]),
+        Err(CircuitError::DynamicCircuit { .. })
+    ));
+    assert!(matches!(
+        qc.to_qir_bitcode_with_params(&[]),
+        Err(CircuitError::DynamicCircuit { .. })
+    ));
+    assert!(matches!(
+        concrete.try_to_qir(),
+        Err(CircuitError::DynamicCircuit { .. })
+    ));
+    assert!(matches!(
+        concrete.to_qir_bitcode(),
+        Err(CircuitError::DynamicCircuit { .. })
+    ));
+}
+
+#[test]
+#[should_panic(expected = "dynamic")]
+#[allow(deprecated)]
+fn to_qir_panics_on_dynamic() {
+    let _ = dynamic_circuit().assign_parameters(&[]).unwrap().to_qir();
+}
+
+#[test]
+#[should_panic(expected = "dynamic")]
+#[allow(deprecated)]
+fn to_qasm2_panics_on_dynamic() {
+    let _ = dynamic_circuit().assign_parameters(&[]).unwrap().to_qasm2();
+}
+
+#[test]
+fn to_qasm3_rejects_dynamic() {
+    let qc = dynamic_circuit();
+    assert!(matches!(
+        qc.to_qasm3(),
+        Err(CircuitError::DynamicCircuit { .. })
+    ));
+    assert!(matches!(
+        qc.to_qasm3_with_params(&[]),
+        Err(CircuitError::DynamicCircuit { .. })
+    ));
+}
+
+#[test]
+fn try_to_qasm2_rejects_dynamic_until_e1() {
+    let qc = dynamic_circuit();
+    assert_dynamic_error(qc.to_qasm2_with_params(&[]), "to_qasm2");
+    assert_dynamic_error(
+        qc.assign_parameters(&[]).unwrap().try_to_qasm2(),
+        "to_qasm2",
+    );
+}
+
+#[test]
+fn inverse_rejects_dynamic() {
+    let concrete = dynamic_circuit().assign_parameters(&[]).unwrap();
+    assert_dynamic_error(concrete.inverse(), "inverse");
+    let reset_only = ConcreteCircuit::new(1, vec![GateInstruction::Reset(0)]);
+    assert_dynamic_error(reset_only.inverse(), "inverse");
+}
+
+#[test]
+fn compose_keeps_ifbit_cbit_unmapped() {
+    let fragment = ParameterizedCircuit::new(1).if_bit(0, GateInstruction::X(0));
+    let mut qc = ParameterizedCircuit::new(3).measure(1, 1);
+    qc.try_compose(&fragment, &[2]).unwrap();
+    assert_eq!(
+        qc.gates(),
+        [
+            GateInstruction::Measure { qubit: 1, cbit: 1 },
+            if_bit(0, GateInstruction::X(2)),
+        ]
+    );
+    assert!(qc.is_dynamic());
+    // A 2-qubit fragment placed at offset 2 of a 3-qubit host: the qubit
+    // moves, the classical bit does not.
+    let fragment = ParameterizedCircuit::new(1).if_bit(0, GateInstruction::X(0));
+    let qc = ParameterizedCircuit::new(3).compose(&fragment, &[2]);
+    assert_eq!(qc.gates(), [if_bit(0, GateInstruction::X(2))]);
+}
+
+#[test]
+fn compose_range_checks_ifbit_inner_qubit() {
+    let fragment = ParameterizedCircuit::new(2).if_bit(0, GateInstruction::X(1));
+    let mut host = ParameterizedCircuit::new(3);
+    let err = host.try_compose(&fragment, &[0, 5]).unwrap_err();
+    assert!(matches!(
+        err,
+        CircuitError::QubitOutOfRange { qubit: 5, .. }
+    ));
+}
+
+const TWO_PI_GATE: &str =
+    "OPENQASM 2.0;\ninclude \"qelib1.inc\";\ngate g(t) a { rz(t) a; }\nqreg q[2];\ng(0) q[0];\n";
+
+#[test]
+fn ifbit_inner_parameters_bind() {
+    let qc = ParameterizedCircuit::new(2).if_bit(
+        0,
+        GateInstruction::P {
+            qubit: 1,
+            lam: Param(0),
+        },
+    );
+    assert_eq!(qc.num_params(), 1);
+    let bound = qc.assign_parameters(&[0.3]).unwrap();
+    assert_eq!(
+        bound.gates(),
+        [if_bit(
+            0,
+            GateInstruction::P {
+                qubit: 1,
+                lam: GateParam::Fixed(0.3),
+            }
+        )]
+    );
+    assert!(matches!(
+        qc.assign_parameters(&[]),
+        Err(CircuitError::WrongNumberOfParams {
+            expected: 1,
+            got: 0
+        })
+    ));
+}
+
+#[test]
+fn ifbit_custom_inner_parameters_bind() {
+    let imported = ParameterizedCircuit::from_qasm2(TWO_PI_GATE).unwrap();
+    let GateInstruction::Custom(template) = &imported.gates()[0] else {
+        panic!("expected a call");
+    };
+    let call = template.with_arguments(vec![Param(0)], vec![1]).unwrap();
+    let qc = ParameterizedCircuit::new(2).if_bit(0, GateInstruction::Custom(call));
+    assert_eq!(qc.num_params(), 1);
+    let bound = qc.assign_parameters(&[0.3]).unwrap();
+    let [GateInstruction::IfBit { cbit: 0, gate }] = bound.gates() else {
+        panic!("binding must keep the IfBit: {:?}", bound.gates());
+    };
+    let GateInstruction::Custom(bound_call) = &**gate else {
+        panic!("binding must keep the call");
+    };
+    assert_eq!(bound_call.params(), [GateParam::Fixed(0.3)]);
+    assert!(matches!(
+        qc.assign_parameters(&[]),
+        Err(CircuitError::WrongNumberOfParams {
+            expected: 1,
+            got: 0
+        })
+    ));
+}
+
+#[test]
+fn draw_shows_condition() {
+    let qc = ParameterizedCircuit::new(2)
+        .measure(0, 0)
+        .if_bit(0, GateInstruction::X(1))
+        .reset(0);
+    for ascii in [false, true] {
+        let text = qc.draw_text(TextOptions { ascii, fold: None });
+        assert!(text.contains("c[0]==1"), "{text}");
+        assert!(text.contains("|0>"), "{text}");
+    }
+}
+
+#[test]
+fn draw_shows_condition_on_any_inner_gate() {
+    // Unreachable through checked construction; drawing stays total.
+    let qc = ConcreteCircuit::new_unchecked(
+        2,
+        vec![
+            if_bit(1, GateInstruction::Measure { qubit: 0, cbit: 0 }),
+            if_bit(1, GateInstruction::Barrier(vec![0, 1])),
+        ],
+    );
+    let text = qc.draw_text(TextOptions {
+        ascii: true,
+        fold: None,
+    });
+    assert!(text.contains("c[1]==1"), "{text}");
+}
+
+#[test]
+fn qubit_range_check_covers_any_inner_gate() {
+    use polypus_circuit::qubit_index_violation;
+    for inner in [
+        GateInstruction::Measure { qubit: 7, cbit: 0 },
+        GateInstruction::Reset(7),
+        GateInstruction::Barrier(vec![0, 7]),
+        GateInstruction::X(7),
+    ] {
+        assert_eq!(
+            qubit_index_violation(&[if_bit(0, inner.clone())], 2),
+            Some(7),
+            "{inner:?}"
+        );
+    }
+    assert_eq!(
+        qubit_index_violation(
+            &[if_bit(0, GateInstruction::Measure { qubit: 1, cbit: 0 })],
+            2
+        ),
+        None
+    );
 }

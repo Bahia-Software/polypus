@@ -41,8 +41,9 @@ pub enum CircuitError {
     },
     /// A gate addresses a qubit index `>= num_qubits`.
     QubitOutOfRange { qubit: usize, num_qubits: usize },
-    /// A measurement targets a classical bit index `>= max`, the bound on a
-    /// circuit's classical bits (the importers' `MAX_REGISTER_BITS`).
+    /// A measurement targets, or an `IfBit` reads, a classical bit index
+    /// `>= max`, the bound on a circuit's classical bits (the importers'
+    /// `MAX_REGISTER_BITS`).
     ClbitOutOfRange { cbit: usize, max: usize },
     /// A two-qubit gate was given the same qubit twice.
     IdenticalQubits { qubit: usize },
