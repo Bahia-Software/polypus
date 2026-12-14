@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use super::extract::{optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
 
 /// Particle Swarm Optimization configuration.
 ///
@@ -13,9 +13,11 @@ use super::extract::{optional_setting, setting, UnsignedArg};
 #[pyclass(module = "polypus")]
 #[allow(clippy::upper_case_acronyms)]
 pub struct PSO {
-    /// Generations to run.
+    /// Generations to run, an integer from 0 to 2³² − 1.
+    #[pyo3(get)]
     pub generations: u32,
-    /// Particles in the swarm.
+    /// Particles in the swarm, an integer up to 2³² − 1.
+    #[pyo3(get)]
     pub population_size: u32,
     #[pyo3(get, set)]
     pub bounds: (f64, f64),
@@ -27,10 +29,12 @@ pub struct PSO {
     pub social_weight: f64,
     #[pyo3(get, set)]
     pub tolerance: f64,
-    /// Optional RNG seed pinned on the optimizer object. Consumed by
-    /// `train`/`qml.train` per the precedence rule (contract C-7): the explicit
-    /// `seed` kwarg passed to the call wins; this field is the fallback; a fresh
-    /// OS-entropy value is used when neither is set. `None` by default.
+    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
+    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
+    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
+    /// this field is the fallback; a fresh OS-entropy value is used when
+    /// neither is set. `None` by default.
+    #[pyo3(get)]
     pub seed: Option<u64>,
 }
 
@@ -66,43 +70,22 @@ impl PSO {
         })
     }
 
-    /// Generations to run, an integer from 0 to 2³² − 1.
-    #[getter]
-    fn generations(&self) -> u32 {
-        self.generations
-    }
-
     #[setter]
     fn set_generations(&mut self, generations: UnsignedArg<u32>) -> PyResult<()> {
-        self.generations = setting("generations", &generations, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Particles in the swarm, an integer up to 2³² − 1.
-    #[getter]
-    fn population_size(&self) -> u32 {
-        self.population_size
+        assign(&mut self.generations, "generations", &generations)
     }
 
     #[setter]
     fn set_population_size(&mut self, population_size: UnsignedArg<u32>) -> PyResult<()> {
-        self.population_size = setting("population_size", &population_size, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
-    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
-    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
-    /// this field is the fallback; a fresh OS-entropy value is used when
-    /// neither is set. `None` by default.
-    #[getter]
-    fn seed(&self) -> Option<u64> {
-        self.seed
+        assign(
+            &mut self.population_size,
+            "population_size",
+            &population_size,
+        )
     }
 
     #[setter]
     fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
-        self.seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
-        Ok(())
+        assign_optional(&mut self.seed, "seed", seed.as_ref())
     }
 }

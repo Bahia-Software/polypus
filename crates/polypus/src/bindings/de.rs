@@ -1,7 +1,7 @@
 use polypus_optimizers::{AlgorithmDifferentialEvolution, DeStrategy, OptimizerError};
 use pyo3::prelude::*;
 
-use super::extract::{optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
 
 /// Differential Evolution optimizer configuration.
 ///
@@ -13,9 +13,12 @@ use super::extract::{optional_setting, setting, UnsignedArg};
 /// minimum, where it has one, is checked when `train` starts (contract C-5).
 #[pyclass(module = "polypus")]
 pub struct DE {
-    /// Generations to run.
+    /// Generations to run, an integer from 0 to 2³² − 1.
+    #[pyo3(get)]
     pub generations: u32,
-    /// Individuals per generation; at least 4, checked when `train` starts.
+    /// Individuals per generation, an integer up to 2³² − 1; at least 4,
+    /// checked when `train` starts.
+    #[pyo3(get)]
     pub population_size: u32,
     /// Minimum cumulative improvement of the best fitness over the last
     /// `patience` generations below which the run stops early. DE maximises, so
@@ -23,14 +26,18 @@ pub struct DE {
     /// population-spread threshold (contract C-5).
     #[pyo3(get, set)]
     pub tolerance: f64,
-    /// Number of generations over which the best-fitness improvement is measured
-    /// for the stagnation early stop; no stop can fire before generation
-    /// `patience`. At least 1, checked when `train` starts. Defaults to 20.
+    /// Number of generations over which the best-fitness improvement is
+    /// measured for the stagnation early stop; no stop can fire before
+    /// generation `patience`. An integer up to 2³² − 1; at least 1, checked
+    /// when `train` starts. Defaults to 20.
+    #[pyo3(get)]
     pub patience: u32,
-    /// Optional RNG seed pinned on the optimizer object. Consumed by
-    /// `train`/`qml.train` per the precedence rule (contract C-7): the explicit
-    /// `seed` kwarg passed to the call wins; this field is the fallback; a fresh
-    /// OS-entropy value is used when neither is set. `None` by default.
+    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
+    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
+    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
+    /// this field is the fallback; a fresh OS-entropy value is used when
+    /// neither is set. `None` by default.
+    #[pyo3(get)]
     pub seed: Option<u64>,
     /// How trial vectors are built. Python reads and writes it by name
     /// (`"rand1bin"`, `"shade"`, `"lshade"`); an unknown name raises
@@ -101,60 +108,28 @@ impl DE {
         })
     }
 
-    /// Generations to run, an integer from 0 to 2³² − 1.
-    #[getter]
-    fn generations(&self) -> u32 {
-        self.generations
-    }
-
     #[setter]
     fn set_generations(&mut self, generations: UnsignedArg<u32>) -> PyResult<()> {
-        self.generations = setting("generations", &generations, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Individuals per generation, an integer up to 2³² − 1; at least 4,
-    /// checked when `train` starts.
-    #[getter]
-    fn population_size(&self) -> u32 {
-        self.population_size
+        assign(&mut self.generations, "generations", &generations)
     }
 
     #[setter]
     fn set_population_size(&mut self, population_size: UnsignedArg<u32>) -> PyResult<()> {
-        self.population_size = setting("population_size", &population_size, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Number of generations over which the best-fitness improvement is
-    /// measured for the stagnation early stop; no stop can fire before
-    /// generation `patience`. An integer up to 2³² − 1; at least 1, checked
-    /// when `train` starts. Defaults to 20.
-    #[getter]
-    fn patience(&self) -> u32 {
-        self.patience
+        assign(
+            &mut self.population_size,
+            "population_size",
+            &population_size,
+        )
     }
 
     #[setter]
     fn set_patience(&mut self, patience: UnsignedArg<u32>) -> PyResult<()> {
-        self.patience = setting("patience", &patience, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
-    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
-    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
-    /// this field is the fallback; a fresh OS-entropy value is used when
-    /// neither is set. `None` by default.
-    #[getter]
-    fn seed(&self) -> Option<u64> {
-        self.seed
+        assign(&mut self.patience, "patience", &patience)
     }
 
     #[setter]
     fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
-        self.seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
-        Ok(())
+        assign_optional(&mut self.seed, "seed", seed.as_ref())
     }
 
     /// How trial vectors are built: `"rand1bin"` (the default; DE/rand/1/bin

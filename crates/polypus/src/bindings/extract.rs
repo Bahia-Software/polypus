@@ -628,6 +628,42 @@ pub(super) fn optional_setting<T: Copy>(
         .map_err(crate::exceptions::configuration_error)
 }
 
+/// The unsigned type of an optimizer's integer setting, with its largest
+/// value: what [`assign`] and [`assign_optional`] refuse above.
+pub(super) trait SettingInteger: Copy + std::fmt::Display {
+    const LARGEST: Self;
+}
+
+impl SettingInteger for u32 {
+    const LARGEST: Self = u32::MAX;
+}
+
+impl SettingInteger for u64 {
+    const LARGEST: Self = u64::MAX;
+}
+
+/// An optimizer's setter: [`setting`] within the whole of `T`, then the
+/// assignment, so a refused value leaves `field` as it was.
+pub(super) fn assign<T: SettingInteger>(
+    field: &mut T,
+    name: &str,
+    value: &UnsignedArg<T>,
+) -> PyResult<()> {
+    *field = setting(name, value, T::LARGEST)?;
+    Ok(())
+}
+
+/// [`assign`] for a setting that also takes `None`, through
+/// [`optional_setting`].
+pub(super) fn assign_optional<T: SettingInteger>(
+    field: &mut Option<T>,
+    name: &str,
+    value: Option<&UnsignedArg<T>>,
+) -> PyResult<()> {
+    *field = optional_setting(name, value, T::LARGEST)?;
+    Ok(())
+}
+
 /// The integer argument `name` of a circuit or observable builder (a qubit, a
 /// classical bit, `num_vars`, an index of `Qubo`'s `linear`…) within its type,
 /// whose largest value is `max`: otherwise a plain `ValueError`, as the
@@ -1223,6 +1259,23 @@ mod tests {
                 builder_integer("qubit", &as_usize(&index_three), usize::MAX).unwrap(),
                 3
             );
+
+            // A setter assigns what fits and leaves the field as it was
+            // otherwise.
+            let mut generations = 7_u32;
+            assign(&mut generations, "generations", &as_u32("9")).unwrap();
+            assert_eq!(generations, 9);
+            let err = assign(&mut generations, "generations", &as_u32("-1")).unwrap_err();
+            assert!(is_configuration_error(&err), "{err}");
+            assert_eq!(generations, 9);
+            let mut seed = Some(7_u64);
+            assign_optional(&mut seed, "seed", None).unwrap();
+            assert_eq!(seed, None);
+            assign_optional(&mut seed, "seed", Some(&as_u64("5"))).unwrap();
+            assert_eq!(seed, Some(5));
+            let err = assign_optional(&mut seed, "seed", Some(&as_u64("2**64"))).unwrap_err();
+            assert!(is_configuration_error(&err), "{err}");
+            assert_eq!(seed, Some(5));
 
             // An optimizer's setting: `polypus.ConfigurationError`.
             let index_minus_one = index_only("-1");

@@ -1,7 +1,7 @@
 use polypus_optimizers::{AdamRule, OptimizerError};
 use pyo3::prelude::*;
 
-use super::extract::{optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
 
 /// Adam optimizer configuration: Kingma and Ba's Adam with bias correction,
 /// climbing the fitness along its gradient, or Polyak's heavy-ball momentum
@@ -24,8 +24,9 @@ use super::extract::{optional_setting, setting, UnsignedArg};
 /// minimum, where it has one, is checked when `train` starts (contract C-5).
 #[pyclass(module = "polypus")]
 pub struct Adam {
-    /// Iterations, each one batch of `2·dimensions + 1` circuits and one step;
-    /// the final parameters cost one circuit more. At least 1.
+    /// Iterations, each one batch of `2·dimensions + 1` circuits and one step:
+    /// an integer up to 2³² − 1; at least 1, checked when `train` starts.
+    #[pyo3(get)]
     pub max_iters: u32,
     /// Step size, finite and `> 0`. Defaults to `0.1`, not deep learning's
     /// `0.001`: the parameters are rotation angles in radians, not network
@@ -54,8 +55,10 @@ pub struct Adam {
     /// iterations below which the run ends (DE's rule, contract C-5).
     #[pyo3(get, set)]
     pub tolerance: f64,
-    /// Iterations over which the best-fitness improvement is measured, at
-    /// least 1. Defaults to 20.
+    /// Iterations over which the best-fitness improvement is measured, an
+    /// integer up to 2³² − 1; at least 1, checked when `train` starts.
+    /// Defaults to 20.
+    #[pyo3(get)]
     pub patience: u32,
     /// Step of the central finite difference that estimates the gradient,
     /// finite and `> 0`. Defaults to `0.2`. Shot noise in the two fitness
@@ -68,10 +71,12 @@ pub struct Adam {
     /// (`"adam"`, `"momentum"`); an unknown name raises `ValueError` as soon
     /// as it is passed or set, so a run never starts with one.
     pub rule: AdamRule,
-    /// Optional RNG seed pinned on the optimizer object. Consumed by
-    /// `train`/`qml.train` per the precedence rule (contract C-7): the explicit
-    /// `seed` kwarg passed to the call wins; this field is the fallback; a fresh
-    /// OS-entropy value is used when neither is set. `None` by default.
+    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
+    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
+    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
+    /// this field is the fallback; a fresh OS-entropy value is used when
+    /// neither is set. `None` by default.
+    #[pyo3(get)]
     pub seed: Option<u64>,
 }
 
@@ -122,47 +127,19 @@ impl Adam {
         })
     }
 
-    /// Iterations, each one batch of `2·dimensions + 1` circuits and one step:
-    /// an integer up to 2³² − 1; at least 1, checked when `train` starts.
-    #[getter]
-    fn max_iters(&self) -> u32 {
-        self.max_iters
-    }
-
     #[setter]
     fn set_max_iters(&mut self, max_iters: UnsignedArg<u32>) -> PyResult<()> {
-        self.max_iters = setting("max_iters", &max_iters, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Iterations over which the best-fitness improvement is measured, an
-    /// integer up to 2³² − 1; at least 1, checked when `train` starts.
-    /// Defaults to 20.
-    #[getter]
-    fn patience(&self) -> u32 {
-        self.patience
+        assign(&mut self.max_iters, "max_iters", &max_iters)
     }
 
     #[setter]
     fn set_patience(&mut self, patience: UnsignedArg<u32>) -> PyResult<()> {
-        self.patience = setting("patience", &patience, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
-    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
-    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
-    /// this field is the fallback; a fresh OS-entropy value is used when
-    /// neither is set. `None` by default.
-    #[getter]
-    fn seed(&self) -> Option<u64> {
-        self.seed
+        assign(&mut self.patience, "patience", &patience)
     }
 
     #[setter]
     fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
-        self.seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
-        Ok(())
+        assign_optional(&mut self.seed, "seed", seed.as_ref())
     }
 
     /// How the gradient becomes a step: `"adam"` (the default; Kingma and

@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use super::extract::{optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
 
 /// Quantum Natural Gradient optimizer configuration.
 ///
@@ -13,7 +13,9 @@ use super::extract::{optional_setting, setting, UnsignedArg};
 #[pyclass(module = "polypus")]
 #[allow(clippy::upper_case_acronyms)]
 pub struct QNG {
-    /// Iterations to run.
+    /// Iterations to run, an integer up to 2³² − 1; at least 1, checked when
+    /// `train` starts.
+    #[pyo3(get)]
     pub max_iters: u32,
     #[pyo3(get, set)]
     pub bounds: (f64, f64),
@@ -25,10 +27,12 @@ pub struct QNG {
     pub tikhonov_reg: f64,
     #[pyo3(get, set)]
     pub variance_function: Py<PyAny>,
-    /// Optional RNG seed pinned on the optimizer object. Consumed by
-    /// `train`/`qml.train` per the precedence rule (contract C-7): the explicit
-    /// `seed` kwarg passed to the call wins; this field is the fallback; a fresh
-    /// OS-entropy value is used when neither is set. `None` by default.
+    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
+    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
+    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
+    /// this field is the fallback; a fresh OS-entropy value is used when
+    /// neither is set. `None` by default.
+    #[pyo3(get)]
     pub seed: Option<u64>,
 }
 
@@ -61,32 +65,13 @@ impl QNG {
         })
     }
 
-    /// Iterations to run, an integer up to 2³² − 1; at least 1, checked when
-    /// `train` starts.
-    #[getter]
-    fn max_iters(&self) -> u32 {
-        self.max_iters
-    }
-
     #[setter]
     fn set_max_iters(&mut self, max_iters: UnsignedArg<u32>) -> PyResult<()> {
-        self.max_iters = setting("max_iters", &max_iters, u32::MAX)?;
-        Ok(())
-    }
-
-    /// Optional RNG seed pinned on the optimizer object, `None` or an integer
-    /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
-    /// rule (contract C-7): the explicit `seed` kwarg passed to the call wins;
-    /// this field is the fallback; a fresh OS-entropy value is used when
-    /// neither is set. `None` by default.
-    #[getter]
-    fn seed(&self) -> Option<u64> {
-        self.seed
+        assign(&mut self.max_iters, "max_iters", &max_iters)
     }
 
     #[setter]
     fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
-        self.seed = optional_setting("seed", seed.as_ref(), u64::MAX)?;
-        Ok(())
+        assign_optional(&mut self.seed, "seed", seed.as_ref())
     }
 }
