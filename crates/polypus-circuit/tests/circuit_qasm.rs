@@ -543,3 +543,26 @@ fn dynamic_export_matches_aer_fixture() {
         )
     );
 }
+
+/// One qubit whose only bit is read: the one register is `c0`, and the
+/// register-wide measure names it (not `c`).
+#[test]
+fn one_bit_register_read_by_a_condition_is_named_in_measure_all() {
+    let expected = format!(
+        "{HEADER}qreg q[1];\ncreg c0[1];\nh q[0];\nmeasure q -> c0;\nif (c0 == 1) x q[0];\n"
+    );
+    let measure = ParameterizedCircuit::new(1)
+        .h(0)
+        .measure(0, 0)
+        .if_bit(0, GateInstruction::X(0))
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert_eq!(measure, expected);
+    let all = ParameterizedCircuit::new(1)
+        .h(0)
+        .measure_all()
+        .if_bit(0, GateInstruction::X(0))
+        .to_qasm2_with_params(&[])
+        .unwrap();
+    assert_eq!(all, expected);
+}

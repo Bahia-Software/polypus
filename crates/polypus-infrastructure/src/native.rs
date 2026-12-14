@@ -2054,7 +2054,7 @@ mod parse_count {
 /// the qubit ceiling already bounds.
 fn check_counts_width(source: &NativeSource<'_>) -> Result<(), BackendError> {
     let circuit = source.circuit.as_ref();
-    if circuit.num_clbits() == 0 {
+    if !measures_anything(circuit) {
         return Ok(());
     }
     match counts_width(circuit, source.declared_clbits) {
@@ -2115,11 +2115,26 @@ fn format_counts(
 }
 
 /// The width [`format_counts`] keys a circuit's counts at.
+///
+/// A circuit with no `Measure` or `MeasureAll` is read out in full, at
+/// `num_qubits`, even when an `IfBit` reads a bit or a `Reset` is present
+/// (ruling R10: neither is a measurement; contract C-3).
 fn counts_width(concrete: &ConcreteCircuit, declared_clbits: Option<usize>) -> usize {
-    match concrete.num_clbits() {
-        0 => concrete.num_qubits(),
-        c => declared_clbits.map_or(c, |declared| declared.max(c)),
+    if !measures_anything(concrete) {
+        return concrete.num_qubits();
     }
+    let c = concrete.num_clbits();
+    declared_clbits.map_or(c, |declared| declared.max(c))
+}
+
+/// Whether `concrete` holds a `Measure` or `MeasureAll`.
+fn measures_anything(concrete: &ConcreteCircuit) -> bool {
+    concrete.gates().iter().any(|g| {
+        matches!(
+            g,
+            GateInstruction::Measure { .. } | GateInstruction::MeasureAll
+        )
+    })
 }
 
 /// `state` as a `width`-character bitstring, most significant bit first. Built
@@ -3382,6 +3397,26 @@ mod tests {
         assert_eq!(
             format_counts(&measured, None, raw),
             HashMap::from([("00001".to_string(), 4)])
+        );
+    }
+
+    /// Ruling R10: an `IfBit` or a `Reset` is not a measurement, so a circuit
+    /// with only those is read out in full, `num_qubits` wide.
+    #[test]
+    fn dynamic_circuit_without_a_measurement_is_num_qubits_wide() {
+        let conditioned = ParameterizedCircuit::new(2)
+            .x(0)
+            .if_bit(0, GateInstruction::X(1))
+            .assign_parameters(&[])
+            .unwrap();
+        let raw = HashMap::from([(1usize, 4u64)]);
+        assert_eq!(
+            format_counts(&conditioned, None, raw.clone()),
+            HashMap::from([("01".to_string(), 4)])
+        );
+        assert_eq!(
+            format_counts(&conditioned, Some(5), raw),
+            HashMap::from([("01".to_string(), 4)])
         );
     }
 

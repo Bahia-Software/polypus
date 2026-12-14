@@ -48,6 +48,28 @@ def test_reset_without_a_condition_uses_one_register():
     assert counts == {"0": 25}
 
 
+def test_one_qubit_active_reset_names_its_only_register():
+    from polypus_python.local import Local
+
+    source = (
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[1];\ncreg c0[1];\n'
+        "x q[0];\nmeasure q -> c0;\nif (c0 == 1) x q[0];\n"
+    )
+    [counts] = Local().run_qcs(qcs=[source], shots=25, seed=1)
+    assert counts == {"1": 25}
+
+
+def test_condition_without_a_measurement_reads_out_every_qubit():
+    from polypus_python.local import Local
+
+    source = (
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\ncreg c0[1];\n'
+        "x q[0];\nif (c0 == 1) x q[1];\n"
+    )
+    [counts] = Local().run_qcs(qcs=[source], shots=25, seed=1)
+    assert counts == {"01": 25}
+
+
 @pytest.mark.integration
 def test_aer_and_native_agree_on_a_gate_after_a_measurement():
     """A dynamic ``polypus.Circuit`` runs on both backends."""

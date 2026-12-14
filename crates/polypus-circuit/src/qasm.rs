@@ -366,9 +366,12 @@ impl ClassicalLayout {
         }
     }
 
-    /// Whether all the bits share the one register `c`.
-    fn is_single(&self) -> bool {
-        self.registers.len() <= 1
+    /// The name of the register all the bits share, if there is just one.
+    fn single(&self) -> Option<&str> {
+        match self.registers.as_slice() {
+            [only] => Some(&only.name),
+            _ => None,
+        }
     }
 
     /// The register and the index in it of classical bit `bit`.
@@ -431,8 +434,8 @@ impl Writer<'_> {
     /// differ in size (or the bits are split) and the register-wide form
     /// would be invalid.
     fn measure_all(&mut self) {
-        if self.layout.is_single() && self.num_clbits == self.num_qubits {
-            self.out.push_str("measure q -> c;\n");
+        if let (Some(register), true) = (self.layout.single(), self.num_clbits == self.num_qubits) {
+            let _ = writeln!(self.out, "measure q -> {register};");
         } else {
             for q in 0..self.num_qubits {
                 let (register, index) = self.layout.locate(q);
