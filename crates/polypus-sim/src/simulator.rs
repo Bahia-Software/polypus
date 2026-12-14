@@ -346,17 +346,43 @@ impl StatevectorSimulator {
         seed: u64,
         should_cancel: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<HashMap<usize, u64>, SimError> {
+        // No cap on live statevectors here: at most
+        // `live_statevectors(shots, splits)` are ever alive.
+        self.run_and_sample_within(circuit, shots, seed, should_cancel, usize::MAX)
+    }
+
+    /// [`run_and_sample_cancellable`](Self::run_and_sample_cancellable)
+    /// keeping at most `max_live` statevectors alive (at least one) while a
+    /// dynamic circuit runs; a pending branch beyond them is recomputed from
+    /// the initial state instead of stored. The counts are the same for every
+    /// `max_live`: only memory and time change. A terminal circuit holds one
+    /// statevector and ignores `max_live`.
+    ///
+    /// `max_live` counts a stored branch (half a statevector) as one, and
+    /// does not include the transient half of storing or restoring one (see
+    /// [`live_statevectors`](crate::live_statevectors)): a caller with room
+    /// for `k` statevectors passes `k - 1`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `run_and_sample_cancellable`.
+    pub fn run_and_sample_within(
+        &self,
+        circuit: &ConcreteCircuit,
+        shots: usize,
+        seed: u64,
+        should_cancel: Option<&mut dyn FnMut() -> bool>,
+        max_live: usize,
+    ) -> Result<HashMap<usize, u64>, SimError> {
         check_clbits(circuit)?;
         if circuit.is_dynamic() {
-            // No cap on live statevectors here: at most
-            // `live_statevectors(shots, splits)` are ever alive.
             return crate::dynamic::engine::run_dynamic(
                 self,
                 circuit,
                 shots,
                 seed,
                 should_cancel,
-                usize::MAX,
+                max_live,
             );
         }
         let sv = self.run_cancellable(circuit, should_cancel)?;

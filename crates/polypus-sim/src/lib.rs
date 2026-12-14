@@ -92,7 +92,7 @@ pub use calibration::{
     calibrate_and_cache, calibrate_parallel_threshold, resolved_fallback_reason,
     CalibrationOutcome, CalibrationResult, FallbackReason,
 };
-pub use dynamic::engine::live_statevectors;
+pub use dynamic::engine::{live_statevectors, statevectors_per_circuit};
 pub use error::SimError;
 /// Re-exported from `polypus-circuit`, where the workspace's generator is
 /// defined: the shot sampler's stream ([`Statevector::sample`]).

@@ -34,11 +34,36 @@ const CUTOFF: f64 = 1.0 / (1u64 << 40) as f64;
 /// splitting instructions keeps alive at most: `min(splits, floor(log2
 /// shots)) + 1`, and 1 when `shots <= 1`. Each pending sibling at least halves
 /// the current branch's shots.
+///
+/// A pending sibling counts as one here though it is stored as half a
+/// statevector. The count leaves out a transient of half a statevector:
+/// storing a sibling (`extract`) holds the live state and the new half, and
+/// restoring one (`expand`) holds the half and the full state it fills. The
+/// real peak is therefore about `live_statevectors + 0.5` statevectors, which
+/// is why memory is planned with [`statevectors_per_circuit`], one more, and
+/// why a caller that caps the engine at `max_live` leaves one statevector of
+/// its allowance for that transient.
 pub fn live_statevectors(shots: usize, splits: usize) -> usize {
     if shots <= 1 {
         return 1;
     }
     splits.min(shots.ilog2() as usize) + 1
+}
+
+/// Statevectors to plan memory for when `circuit` is sampled `shots` times:
+/// 1 for a terminal circuit, which is evolved once, and
+/// [`live_statevectors`]` + 1` for a dynamic one, the extra one covering the
+/// transient half statevector of storing or restoring a pending sibling.
+///
+/// The factor a memory budget is divided by to size concurrency
+/// (`statevectors_per_circuit` in `polypus-backend`'s `mem_budget`). It costs
+/// one backward scan of the circuit's instructions.
+pub fn statevectors_per_circuit(circuit: &ConcreteCircuit, shots: usize) -> usize {
+    if !circuit.is_dynamic() {
+        return 1;
+    }
+    let splits = plan(circuit.gates(), circuit.num_qubits()).splits;
+    live_statevectors(shots, splits) + 1
 }
 
 fn root_key(seed: u64) -> u64 {
@@ -218,10 +243,8 @@ impl Engine<'_, '_> {
                     let p1 = snap(sv.probability_one(qubit));
                     if p1 == 0.0 || p1 == 1.0 {
                         let outcome = p1 == 1.0;
+                        settle(&mut sv, qubit, outcome, cbit.is_none())?;
                         b.bits = set_bit(b.bits, cbit, outcome);
-                        if cbit.is_none() && outcome {
-                            sv.apply(&GateInstruction::X(qubit))?;
-                        }
                     } else {
                         #[cfg(test)]
                         {
@@ -325,10 +348,8 @@ impl Engine<'_, '_> {
                     let p1 = snap(sv.probability_one(qubit));
                     if p1 == 0.0 || p1 == 1.0 {
                         let outcome = p1 == 1.0;
+                        settle(&mut sv, qubit, outcome, cbit.is_none())?;
                         bits = set_bit(bits, cbit, outcome);
-                        if cbit.is_none() && outcome {
-                            sv.apply(&GateInstruction::X(qubit))?;
-                        }
                     } else {
                         let outcome = path[taken];
                         taken += 1;
@@ -379,6 +400,19 @@ fn outcome_probability(p1: f64, outcome: bool) -> f64 {
     } else {
         1.0 - p1
     }
+}
+
+/// Settle a snapped measurement or reset of `qubit` (`p1` exactly 0 or 1)
+/// on `outcome`: the excluded half, at most `2^-20` in amplitude, is set to
+/// zero and the kept half is left as it is (scale 1), so the residual cannot
+/// interfere later or produce an impossible record. Elementwise, hence the
+/// same on every kernel path. A reset then flips a 1 back to 0.
+fn settle(sv: &mut Statevector, qubit: usize, outcome: bool, reset: bool) -> Result<(), SimError> {
+    sv.collapse(qubit, outcome, 1.0);
+    if reset && outcome {
+        sv.apply(&GateInstruction::X(qubit))?;
+    }
+    Ok(())
 }
 
 /// Collapse `sv` in place onto `outcome` of `qubit`; a reset then flips a 1
@@ -483,6 +517,22 @@ mod tests {
     }
 
     #[test]
+    fn statevectors_per_circuit_is_live_plus_one_for_dynamic_circuits() {
+        let terminal =
+            ConcreteCircuit::try_new(2, vec![G::H(0), G::Cx(0, 1), G::MeasureAll]).unwrap();
+        assert_eq!(statevectors_per_circuit(&terminal, 1024), 1);
+        // busy(3, 2): 8 splits.
+        let c = busy(3, 2);
+        assert_eq!(plan(c.gates(), 3).splits, 8);
+        assert_eq!(
+            statevectors_per_circuit(&c, 1024),
+            live_statevectors(1024, 8) + 1
+        );
+        assert_eq!(statevectors_per_circuit(&c, 1024), 9 + 1);
+        assert_eq!(statevectors_per_circuit(&c, 1), 2);
+    }
+
+    #[test]
     fn tags_are_distinct_odd_literals() {
         let tags = [DOMAIN_DYNAMIC, SPLIT_TAG, DRAW_TAG, LEAF_TAG];
         for (i, a) in tags.iter().enumerate() {
@@ -558,6 +608,81 @@ mod tests {
         assert_eq!(splits_at(1.0 - tiny), (0, HashMap::from([(0b01, 1000)])));
         assert_eq!(splits_at(2f64.powi(-38)).0, 1);
         assert_eq!(splits_at(1.0 - 2f64.powi(-38)).0, 1);
+    }
+
+    #[test]
+    fn snap_boundary_is_inclusive() {
+        let above = |x: f64| f64::from_bits(x.to_bits() + 1);
+        let below = |x: f64| f64::from_bits(x.to_bits() - 1);
+        let cutoff = 2f64.powi(-40);
+        assert_eq!(CUTOFF, cutoff);
+        // Exactly 2^-40 is 0; the next f64 up splits.
+        assert_eq!(snap(cutoff).to_bits(), 0f64.to_bits());
+        assert_eq!(snap(above(cutoff)), above(cutoff));
+        // Exactly 1 - 2^-40 is 1; the next f64 down splits.
+        let top = 1.0 - cutoff;
+        assert_eq!(snap(top), 1.0);
+        assert_eq!(snap(below(top)), below(top));
+        assert_eq!(snap(0.0), 0.0);
+        assert_eq!(snap(1.0), 1.0);
+    }
+
+    #[test]
+    fn settle_zeroes_the_excluded_half_without_renormalising() {
+        // A residual of about 5e-7 on |1>, below the cutoff in probability.
+        let mut sv = Statevector::new(2).unwrap();
+        sv.apply(&ry(0, 1e-6)).unwrap();
+        sv.apply(&G::H(1)).unwrap();
+        let before = sv.data.clone();
+        assert!(snap(sv.probability_one(0)) == 0.0);
+        settle(&mut sv, 0, false, false).unwrap();
+        for (i, (now, was)) in sv.data.iter().zip(&before).enumerate() {
+            if i & 1 == 1 {
+                assert_eq!((now.re.to_bits(), now.im.to_bits()), (0, 0), "{i}");
+            } else {
+                assert_eq!(now.re.to_bits(), was.re.to_bits(), "{i}");
+                assert_eq!(now.im.to_bits(), was.im.to_bits(), "{i}");
+            }
+        }
+        // A snapped reset of a qubit at 1 keeps the |1> half and moves it to 0.
+        let mut sv = Statevector::new(1).unwrap();
+        sv.apply(&ry(0, std::f64::consts::PI - 1e-6)).unwrap();
+        let kept = sv.data[1];
+        settle(&mut sv, 0, true, true).unwrap();
+        assert_eq!(sv.data[0], kept);
+        assert_eq!(sv.data[1], C64::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn a_snapped_measurement_leaves_no_residual() {
+        // c0 snaps to 0 (p1 = sin²(5e-7) < 2^-40): its residual |1> half is
+        // dropped, so c1 can never read 1 where c0 read 0. Splits on q2 before
+        // and after it make recomputation replay the snapped step.
+        let sim = StatevectorSimulator::new();
+        let c = ConcreteCircuit::try_new(
+            4,
+            vec![
+                G::H(2),
+                m(2, 2),
+                if_bit(2, G::X(3)),
+                ry(0, 1e-6),
+                m(0, 0),
+                if_bit(0, G::X(1)),
+                m(0, 1),
+                G::H(2),
+                m(2, 4),
+                if_bit(4, G::X(3)),
+                m(3, 3),
+            ],
+        )
+        .unwrap();
+        let shots = 4000;
+        let (stored, _) = run_dynamic_with_stats(&sim, &c, shots, 21, usize::MAX).unwrap();
+        let (recomputed, stats) = run_dynamic_with_stats(&sim, &c, shots, 21, 1).unwrap();
+        assert!(stats.recomputed > 0, "{stats:?}");
+        assert_eq!(stored, recomputed);
+        assert_eq!(stored.values().sum::<u64>(), shots as u64);
+        assert!(stored.keys().all(|&k| k & 0b11 == 0), "{stored:?}");
     }
 
     #[test]

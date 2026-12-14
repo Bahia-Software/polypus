@@ -241,6 +241,32 @@ mod tests {
     use super::*;
     use crate::C64;
 
+    /// `p1` is summed in fixed 4096-amplitude blocks in index order, never a
+    /// rayon reduction: the same `f64` on every pool size.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn probability_one_is_bit_identical_across_pool_sizes() {
+        let n = 16; // 16 blocks of 4096 amplitudes
+        let mut sv = Statevector::new(n).unwrap();
+        for (i, amp) in sv.data.iter_mut().enumerate() {
+            let x = i as f64;
+            *amp = C64::new((0.37 * x).sin() / 181.0, (0.11 * x + 0.5).cos() / 181.0);
+        }
+        sv.set_parallel_threshold(usize::MAX);
+        let sequential: Vec<u64> = (0..n).map(|q| sv.probability_one(q).to_bits()).collect();
+        sv.set_parallel_threshold(0);
+        assert!(sv.use_parallel());
+        for threads in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("a small thread pool");
+            let parallel: Vec<u64> =
+                pool.install(|| (0..n).map(|q| sv.probability_one(q).to_bits()).collect());
+            assert_eq!(parallel, sequential, "{threads} threads");
+        }
+    }
+
     /// The pre-#215 implementation, kept verbatim as the oracle: a `2^n`-element
     /// CDF and a binary search per shot.
     fn reference_sample(

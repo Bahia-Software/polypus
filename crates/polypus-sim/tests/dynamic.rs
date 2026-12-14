@@ -483,3 +483,35 @@ fn a_cancelled_dynamic_run_returns_cancelled() {
     );
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn run_and_sample_within_counts_do_not_depend_on_max_live() {
+    let gates = vec![
+        ry(0, 1.2),
+        G::H(1),
+        G::Cx(1, 2),
+        G::Cx(0, 1),
+        G::H(0),
+        m(0, 0),
+        m(1, 1),
+        if_bit(1, G::X(2)),
+        if_bit(0, G::Z(2)),
+        m(2, 2),
+    ];
+    let c = circuit(3, gates);
+    let reference = counts(&c, SHOTS, 17);
+    for max_live in [0, 1, 2, usize::MAX] {
+        let within = sim()
+            .run_and_sample_within(&c, SHOTS, 17, None, max_live)
+            .unwrap();
+        assert_eq!(within, reference, "max_live {max_live}");
+    }
+    // A terminal circuit ignores it.
+    let bell = circuit(2, vec![G::H(0), G::Cx(0, 1), G::MeasureAll]);
+    assert_eq!(
+        sim()
+            .run_and_sample_within(&bell, SHOTS, 4, None, 1)
+            .unwrap(),
+        counts(&bell, SHOTS, 4)
+    );
+}
