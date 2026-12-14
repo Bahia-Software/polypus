@@ -10,7 +10,8 @@ backend, not noise: the seeds are fixed, so the outcome is reproducible.
 
 The random set is 20 circuits on 3 qubits with 10 instructions each, from a
 fixed seed. ``POLYPUS_DYNAMIC_HARNESS_EXTENDED=1`` adds 200 more, up to 5
-qubits and 16 instructions (``just dynamic-aer-extended``).
+qubits and 16 instructions, and the semiclassical Shor check for N = 21
+(``just dynamic-aer`` sets it).
 """
 
 import math
@@ -240,6 +241,52 @@ def test_if_bit_after_measure_all_reads_the_measured_bit():
     assert aer == native == {"101": SHOTS}
 
 
+# ── semiclassical Shor ───────────────────────────────────────────────────────
+
+# The semiclassical template on Aer against the textbook template on native,
+# both read with clbit j as bit 2**j of the phase estimate y. Aer simulates a
+# dynamic circuit shot by shot, so it runs fewer shots: at 1024 shots N = 15
+# (11 qubits) takes about 20 s, N = 21 (13 qubits) about 130 s on 8 cores, so
+# N = 21 runs with the extended set. Four rounds: a = 7 has order 4 modulo 15,
+# peaks at 0, 4, 8 and 12 of 16; a = 2 has order 6 modulo 21, spread over all 16.
+SHOR_ROUNDS = 4
+SHOR_AER_SHOTS = 1024
+
+
+def check_semiclassical_shor(a, modulus):
+    from polypus.circuits.templates import (
+        shor_order_finding,
+        shor_order_finding_semiclassical,
+    )
+
+    semiclassical = shor_order_finding_semiclassical(a, modulus, SHOR_ROUNDS)
+    aer = polypus.run_quantum_circuit(
+        semiclassical,
+        shots=SHOR_AER_SHOTS,
+        infrastructure="local",
+        backend="aer",
+        seed=29,
+    ).counts[0]
+    textbook = shor_order_finding(a, modulus, SHOR_ROUNDS)
+    for k in range(SHOR_ROUNDS):
+        textbook.measure(k, k)
+    native = _counts(textbook, "polypus", 31)
+    assert sum(aer.values()) == SHOR_AER_SHOTS
+    assert {len(k) for k in aer} == {len(k) for k in native} == {SHOR_ROUNDS}
+    p = two_sample_p(aer, native)
+    print(f"\nN = {modulus}: p = {p:.3g}")
+    assert p > P_MIN, f"N = {modulus}: p = {p}\naer {aer}\nnative {native}"
+    # The test bites: the same Aer counts read MSB-first are rejected.
+    reversed_aer = {k[::-1]: n for k, n in aer.items()}
+    p_reversed = two_sample_p(reversed_aer, native)
+    print(f"N = {modulus}, bit-reversed: p = {p_reversed:.3g}")
+    assert p_reversed < P_MIN, f"N = {modulus}: p = {p_reversed}"
+
+
+def test_semiclassical_shor_n15_on_aer_matches_textbook_on_native():
+    check_semiclassical_shor(7, 15)
+
+
 # ── random circuits ──────────────────────────────────────────────────────────
 
 ONE_QUBIT = ("h", "x", "s", "sx", "t")
@@ -350,3 +397,6 @@ if os.environ.get("POLYPUS_DYNAMIC_HARNESS_EXTENDED") == "1":
 
     def test_random_dynamic_circuits_extended():
         _check_random_set(_random_set(20261215, 200, 5, 16), 5000)
+
+    def test_semiclassical_shor_n21_on_aer_matches_textbook_on_native():
+        check_semiclassical_shor(2, 21)
