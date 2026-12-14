@@ -297,6 +297,19 @@ impl<'py> RealReader<'py> {
     }
 }
 
+/// The message for a feature `value` that is `NaN` or infinite, at `position`
+/// (`x[1][0]`, `x_train[1][0]`, `x[1]` for one sample): every reader of rows
+/// names one so, the Qiskit path (C-8) and the native one (C-11, #695).
+pub(super) fn non_finite_feature(position: impl std::fmt::Display, value: f64) -> String {
+    format!("{position} is {value}; every feature must be a finite number")
+}
+
+/// The message for a label `value` that is `NaN` or infinite, at `position`
+/// (`y[1]`): [`extract_labels`] and `qml.Dataset(x, y)` name one so (#695).
+pub(super) fn non_finite_label(position: impl std::fmt::Display, value: f64) -> String {
+    format!("{position} is {value}; labels must be finite numbers")
+}
+
 /// The `dtype.kind` of a NumPy scalar or array (`"f"`, `"c"`, `"b"`, ...), or
 /// `None` for anything without one, read by attribute so NumPy is never
 /// imported.
@@ -377,8 +390,9 @@ pub(super) fn extract_labels(labels: &Bound<'_, PyAny>, name: &str) -> PyResult<
         match item.extract::<f64>() {
             Ok(value) if value.is_finite() => raw.push(Raw::Float(value)),
             Ok(value) => {
-                return Err(crate::exceptions::configuration_error(format!(
-                    "{name}[{idx}] is {value}; labels must be finite numbers"
+                return Err(crate::exceptions::configuration_error(non_finite_label(
+                    format_args!("{name}[{idx}]"),
+                    value,
                 )));
             }
             Err(_) => {
