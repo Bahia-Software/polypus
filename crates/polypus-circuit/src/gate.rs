@@ -1199,6 +1199,14 @@ impl GateInstruction {
         })
     }
 
+    /// The qubits this instruction acts on as a unitary, in operand order
+    /// (an `IfBit` reports its inner gate's); empty for `Barrier`, `Measure`,
+    /// `MeasureAll` and `Reset`. The public face of the crate-internal
+    /// `acts_on`, for simulators that plan around a dynamic circuit.
+    pub fn unitary_qubits(&self) -> Vec<usize> {
+        self.acts_on().qubits().to_vec()
+    }
+
     /// Which qubits this instruction acts on *as a unitary* (see [`ActsOn`]).
     pub(crate) fn acts_on(&self) -> ActsOn<'_> {
         match self {

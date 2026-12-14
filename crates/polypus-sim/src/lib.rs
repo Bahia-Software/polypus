@@ -78,6 +78,7 @@ mod adjoint;
 // and only compiled — when the `parallel` feature provides a path to calibrate.
 #[cfg(feature = "parallel")]
 mod calibration;
+mod dynamic;
 mod error;
 mod gates;
 mod kernels;
