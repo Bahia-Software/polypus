@@ -232,4 +232,39 @@ mod tests {
         );
         assert_eq!(p.deferred, vec![(1, 1), (1, 2)]);
     }
+
+    #[test]
+    fn later_splitting_write_to_same_bit_forces_split() {
+        // Clause 3 alone: nothing reads c0 and q0 is untouched after its
+        // measurement; only the later splitting write to c0 forces the split.
+        let p = plan(&[G::H(0), m(0, 0), G::H(1), m(1, 0), G::X(1)], 2);
+        assert_eq!(
+            p.steps,
+            vec![
+                Step::Segment(vec![G::H(0)]),
+                split(0, Some(0)),
+                Step::Segment(vec![G::H(1)]),
+                split(1, Some(0)),
+                Step::Segment(vec![G::X(1)]),
+            ]
+        );
+        assert!(p.deferred.is_empty());
+        assert_eq!(p.splits, 2);
+    }
+
+    #[test]
+    fn later_plain_unitary_on_measured_qubit_forces_split() {
+        // Clause 1, plain unitary: c0 is never read.
+        let p = plan(&[G::H(0), m(0, 0), G::X(0), m(0, 1)], 1);
+        assert_eq!(
+            p.steps,
+            vec![
+                Step::Segment(vec![G::H(0)]),
+                split(0, Some(0)),
+                Step::Segment(vec![G::X(0)]),
+            ]
+        );
+        assert_eq!(p.deferred, vec![(0, 1)]);
+        assert_eq!(p.splits, 1);
+    }
 }
