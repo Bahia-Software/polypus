@@ -2490,7 +2490,7 @@ calls only); `barrier`; measurements `c[i] = measure q[j];`, `c = measure q;`,
 than unary minus), and `sin cos tan arcsin arccos arctan exp log sqrt`;
 Unicode identifiers; `//` and `/* */` comments.
 
-**Dynamic circuits (ADR 0011, planned).** The profile is unchanged: it keeps
+**Dynamic circuits (ADR 0011).** The profile is unchanged: it keeps
 rejecting `if` and `reset`, and `to_qasm3` rejects a dynamic circuit with
 `CircuitError::DynamicCircuit`, whose message names the OpenQASM 2.0 path, so
 import and export stay symmetric.
