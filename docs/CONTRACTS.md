@@ -940,7 +940,7 @@ which supersedes `docs/adr/0001-terminal-measurements.md`.
 `crates/polypus-circuit/tests/dynamic.rs` and `tests/contracts.rs`; one test
 per rejection row in `crates/polypus-sim/tests/dynamic_rejections.rs`,
 `crates/polypus-infrastructure/tests/dynamic_rejections.rs` (exact, fidelity,
-adjoint, `check_circuit`, transpiler, QMIO with `--features qmio`), `cunqa.rs`
+adjoint, transpiler, QMIO with `--features qmio`), `cunqa.rs`
 and `native.rs` in the same crate, `pauli_sum_oracle.rs` in
 `polypus-evaluation`, `entry_tests.rs` in `polypus` (CUNQA before `qraise`),
 and `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py` and
@@ -1953,14 +1953,17 @@ over them (C-11):
 their `seed` kwarg and their return shape. (It is distinct from C-1, which
 freezes the *internal* `run_qcs` seam to the `polypus_python` package.)
 
-### Dynamic circuits (ADR 0011, planned)
+### Dynamic circuits (ADR 0011)
 
 The native counts of a dynamic circuit depend only on the seed and the
 circuit: not on the thread count, the memory budget or the order in which the
 branch tree is traversed. A run with one seed is byte-identical at 1, 2 and 8
 threads and under a budget that forces recomputation of pending branches and
 one that does not. This is the same guarantee as for a terminal circuit.
-Terminal circuits keep their counts for a given seed.
+Terminal circuits keep their counts for a given seed. Enforced by
+`polypus-sim` `tests/dynamic.rs`, `polypus-infrastructure`
+`tests/dynamic_native.rs` (thread count) and `src/native.rs`
+`dynamic_counts_do_not_depend_on_max_live` (memory budget).
 
 ### The `seed` kwarg
 

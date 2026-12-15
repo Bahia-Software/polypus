@@ -2161,7 +2161,11 @@ impl QuantumBackend for NativeStatevectorBackend {
     /// the same statevector memory budget [`run_circuits`](Self::run_circuits)
     /// enforces internally — the batch's widest circuit fed to
     /// [`max_statevector_concurrency`] against `rayon::current_num_threads()`,
-    /// read off the task slice without cloning any circuit. GIL-free:
+    /// read off the task slice without cloning any circuit. Every circuit
+    /// counts as the largest factor of the batch: 1 for a terminal circuit,
+    /// [`polypus_sim::statevectors_per_circuit`] at the task's shots for a
+    /// dynamic one (ADR 0011), so a batch of dynamic circuits is split into
+    /// waves sooner. GIL-free:
     /// `Native`/`Qasm2` widths need no interpreter, and a `Qiskit` circuit
     /// (rejected at execution) is ignored.
     ///

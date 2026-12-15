@@ -96,13 +96,15 @@ pub fn shot_groups(shot_batches: &[u32]) -> Vec<(usize, u32, usize)> {
 /// Aer efficient.
 ///
 /// The "does it fit" test uses the **pure memory limit**
-/// `max_statevector_concurrency(widest, usize::MAX)` — how many statevectors the
-/// budget holds, with the thread count removed — **not** the thread-capped cap.
+/// `max_statevector_concurrency(widest, usize::MAX, statevectors_per_circuit)` —
+/// how many circuits the budget holds, with the thread count removed — **not**
+/// the thread-capped cap.
 /// That is what makes the decision independent of `cores`: a thread-based gate
 /// (`cap >= cores`) degenerates when `cores == 1`, where the cap always equals
 /// `cores` regardless of qubit count and would wrongly report a single wave for a
 /// memory-heavy batch. When a split *is* needed, the reported cap is the ordinary
-/// thread-and-budget bound `max_statevector_concurrency(widest, cores)`.
+/// thread-and-budget bound
+/// `max_statevector_concurrency(widest, cores, statevectors_per_circuit)`.
 ///
 /// Every circuit of the batch is counted as `statevectors_per_circuit`
 /// statevectors of the widest width: 1 for terminal circuits, more for dynamic
