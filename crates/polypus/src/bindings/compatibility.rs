@@ -63,11 +63,12 @@ const CONTROL_FLOW: [&str; 4] = ["if_else", "while_loop", "for_loop", "switch_ca
 /// a QPU's size).
 ///
 /// - `"polypus"` rejects what the native backend rejects, with the message the
-///   run would raise: an OpenQASM program with `reset`, `if` or a gate after
-///   a measurement, one that does not parse, and any Qiskit `QuantumCircuit`,
-///   for which the dynamic features found in it are listed as well. A dynamic
-///   `polypus.Circuit` is accepted: the run samples it by branch splitting
-///   (C-4). With `resources=True`, a circuit it accepts structurally is also
+///   run would raise: an OpenQASM program that does not parse (an `if` other
+///   than `== 1` on a one-bit register included), and any Qiskit
+///   `QuantumCircuit`, for which the dynamic features found in it are listed
+///   as well. A dynamic `polypus.Circuit` or OpenQASM program is accepted: the
+///   run samples it by branch splitting (C-4). With `resources=True`, a
+///   circuit it accepts structurally is also
 ///   checked against the native qubit ceiling and the statevector memory
 ///   budget (`POLYPUS_MEM_BUDGET`, issue #215), and a failure is reported with
 ///   the message of the error the run raises (`polypus.NativeCircuitError`,
