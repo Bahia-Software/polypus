@@ -207,7 +207,7 @@ class TestQiskitQml:
                 ansatz,
                 np.zeros((2, 2)),
                 [0.0] * len(ansatz.parameters),
-                16,
+                shots=16,
                 infrastructure="local",
                 seed=LIMIT,
             )

@@ -83,7 +83,8 @@ def factor(
     circuit. Otherwise each attempt builds
     ``shor_order_finding(a, n, counting_qubits)``, measures its counting
     register, runs it ``shots`` times (1 to ``2**32 - 1``) with
-    ``polypus.run_quantum_circuit(qc, shots, infrastructure, **run_kwargs)``
+    ``polypus.run_quantum_circuit(qc, shots=shots,
+    infrastructure=infrastructure, **run_kwargs)``
     (``backend``, ``options``...) and reads the order of ``a`` from the
     outcomes, most frequent first. Errors of the run propagate.
 
@@ -197,7 +198,11 @@ def factor(
         # Not a security use either: a seed must reproduce its run (C-7).
         run_seed = None if seed is None else rng.getrandbits(63)  # NOSONAR
         run = polypus.run_quantum_circuit(
-            qc, shots, infrastructure, seed=run_seed, **run_kwargs
+            qc,
+            shots=shots,
+            infrastructure=infrastructure,
+            seed=run_seed,
+            **run_kwargs,
         )
         counts = run.merged_counts or {}
         order = _order_from_counts(counts, t, base, n)

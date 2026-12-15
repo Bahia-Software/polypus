@@ -6,9 +6,11 @@
 import polypus
 
 bell = polypus.Circuit(2).h(0).cx(0, 1).measure_all()
-result = polypus.run_quantum_circuit(bell, shots=1000, infrastructure="local", seed=7)
+result = polypus.run_quantum_circuit(bell, shots=1000, seed=7)
 result.merged_counts  # e.g. {'00': 507, '11': 493}
 ```
+
+Every argument after the circuit is keyword-only, and only `shots` is required: without the others the run is local, on one QPU, with Aer.
 
 ## The result
 
@@ -19,7 +21,8 @@ result.merged_counts  # e.g. {'00': 507, '11': 493}
 | `counts` | `list[dict[str, int]]`, one dict per QPU in the order the shots were split. A QPU left with no shots (when `shots < n_qpus`) has `{}`. |
 | `merged_counts` | `dict[str, int]` summing all of them: the circuit's counts over every shot. |
 | `seed` | The effective seed. `None` only for `"qmio"`, which is real hardware. |
-| `id`, `backend`, `infrastructure` | The run manifest, for logging and replay. |
+| `id`, `backend`, `infrastructure` | The run manifest, for logging and replay. `backend` is the device: on QMIO it is `"qmio"`, whatever `backend` string chose the program format. |
+| `program_format` | On QMIO, the format the circuit was sent in: `"openqasm"`, `"qir"` or `"qir_bitcode"`; pass it as `backend` to send the same format again. `None` elsewhere. |
 
 Pass `seed=...` for reproducible shot noise on every simulated backend (native, Aer and CUNQA's simulated QPUs). Aer and CUNQA take a seed below `2**63`; a larger one is a `polypus.ConfigurationError`. `"qmio"` rejects an explicit seed, and also a `noise_model` or a `sim_method` other than `"automatic"`: both apply only to Aer.
 
@@ -82,6 +85,8 @@ result = polypus.run_quantum_circuit(
 
 A circuit without measurements is read out on all its qubits by both backends.
 
+`backend="auto"` lets Polypus choose: on `"local"` it runs a `polypus.Circuit` on the native simulator, unless the call passes a `noise_model` or a `sim_method` other than `"automatic"`, and anything else (a Qiskit `QuantumCircuit`, an OpenQASM string) on Aer. On every other infrastructure it is the default, `"aer"`. `RunResult.backend` reports the choice. It does not check what `backend_compatibility` checks: a `polypus.Circuit` with a gate the native simulator rejects is still sent there. `"auto"` is a string option only, so with `target=` it is a conflict like any other `backend`.
+
 ## Typed targets
 
 Instead of the `infrastructure`/`backend` strings and their provider arguments, `target=` takes one object that says where the run goes. Each class checks its own fields when it is built, except `sim_method`, which Aer checks when the run starts.
@@ -98,7 +103,7 @@ Instead of the `infrastructure`/`backend` strings and their provider arguments, 
 result = polypus.run_quantum_circuit(bell, shots=1000, target=polypus.Native(), seed=7)
 ```
 
-`run_quantum_circuit`, `train`, `qml.train` and `qml.predict` accept `target=`. With it, passing `infrastructure`, `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` at all, or `backend` or `sim_method` with a value other than its default, raises `ConfigurationError`; `backend="aer"` and `sim_method="automatic"` are ignored. `options=` still applies: it configures `Qmio` (for example its `endpoint`) and `Registered`, but not both `Registered(..., options=...)` and `options=` at once. The strings remain as shorthand, and a seeded run with `target=` gives the same counts as the equivalent string call; `RunResult.backend` and `infrastructure` are those of the "Same as" column.
+`run_quantum_circuit`, `train`, `qml.train` and `qml.predict` accept `target=`. With it, passing `infrastructure`, `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` at all, or `backend` or `sim_method` with a value other than its default, raises `ConfigurationError`; `backend="aer"` and `sim_method="automatic"` are ignored. `options=` still applies: it configures `Qmio` (for example its `endpoint`) and `Registered`, but not both `Registered(..., options=...)` and `options=` at once. The strings remain as shorthand, and a seeded run with `target=` gives the same counts as the equivalent string call; `RunResult.backend` and `infrastructure` are those of the "Same as" column, except that on QMIO `backend` is `"qmio"` and the format is `RunResult.program_format`.
 
 ## Tracing a circuit run
 

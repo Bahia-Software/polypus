@@ -2119,8 +2119,12 @@ reference worker receives) and the `CallSeeds` tests in
   `counts` (the C-3 payload — always a `list[dict]`, one dict per QPU
   replica, length `n_qpus`), `merged_counts` (`dict`, the key-by-key sum of
   `counts` over all `shots`; see C-3), `id` (str), `seed` (`int | None`; the effective seed used, or
-  `None` only for the `qmio` infrastructure), `backend` (str), `infrastructure`
-  (str).
+  `None` only for the `qmio` infrastructure), `backend` (str, the device the
+  run went to: with `backend="auto"` the one it chose, and `"qmio"` on QMIO,
+  whatever `backend` string or `Qmio` target chose the program format),
+  `program_format` (`str | None`: on QMIO the format the circuit was sent in, `"openqasm"`, `"qir"` or `"qir_bitcode"`;
+  `None` elsewhere), `infrastructure` (str). The call trace's header (C-12)
+  and the start log record carry the same `backend`.
 - `qml.predict` returns the same **`RunResult`**, but `counts` is always a
   `list[dict]`, one C-3 dict per row of `x` in row order: `n_qpus` spreads the
   rows, never one row's shots. `merged_counts` is `None`: the rows are
@@ -2176,7 +2180,11 @@ trajectories on the fixture's build only, opt-in with
 `POLYPUS_DETERMINISM_STRICT=1`, and the same trajectories replayed in a fresh
 process on every CI leg, #407), plus the Rust tests in
 `crates/polypus/src/bindings/run.rs` (native seed round-trip through
-`run_quantum_circuit`, the `qmio` rejection path) and
+`run_quantum_circuit`, the `qmio` rejection path, and with `--features qmio`
+`a_qmio_run_reports_qmio_and_its_program_format`, which also has unit
+counterparts in `targets.rs` and `prepare.rs`;
+`a_native_model_run_reports_its_device_and_program_format` in `qml.rs` covers
+`TrainedModel.run`) and
 `crates/polypus/src/bindings/seeds.rs` (the seed-resolution precedence /
 optimizer determinism, the default-seed entropy-failure path
 (`seed_or_entropy`, `resolve_optimizer_seed`), and the run-id entropy-failure
@@ -2240,13 +2248,16 @@ upfront too.
   exception a value's `__float__` raises (a `LookupError`, a
   `KeyboardInterrupt`) propagates unchanged, as an `__index__`'s does for the
   integer arguments.
-- **Dimensions.** `dimensions` must be **exactly `len(ansatz.parameters)`**. This
-  mirrors `train`, which validates `dimensions` against the circuit's free
-  parameter count (`circuit_source.num_params()`); that symmetry was documented
-  only implicitly (in `train`'s docstring) and was missing entirely from
-  `qml.train`, which is precisely why it now earns an explicit contract. A
-  mismatch is a `ValueError` naming both `dimensions` and the ansatz's free
-  parameter count.
+- **Dimensions.** `dimensions` is optional: omitted, it is
+  **`len(ansatz.parameters)`**; given, it must be **exactly that**. This
+  mirrors `train`, where an omitted `dimensions` is the circuit's free
+  parameter count (`num_params()` of a `polypus.Circuit`, `len(qc.parameters)`
+  of a Qiskit circuit) and a given one is checked against it, for both kinds
+  (before #434 a Qiskit circuit was not checked and a mismatch failed inside
+  the run). A mismatch is a `polypus.ConfigurationError` (a `ValueError`)
+  naming both `dimensions` and the free parameter count, raised before any
+  backend exists; a `qc` without `parameters` is a `TypeError` naming its
+  type.
 
 - **Labels.** `y_train` (keyword-only, optional) holds **exactly one label per
   `x_train` row**, in row order, because the oracle pairs circuits with labels by
@@ -2292,15 +2303,18 @@ non-finite values of `x` and a row whose `__len__` disagrees with its values,
 an endless one included), `tests/python/test_qml_error_propagation.py`
 (no row bound before every row is checked, a value that does not read as a
 float left to Qiskit, and any other exception from a `__float__` propagated
-unchanged, for both entry points) and
-`tests/python/test_qml_native.py` (native pieces rejected by both).
+unchanged, for both entry points),
+`tests/python/test_qml_native.py` (native pieces rejected by both) and
+`tests/python/test_inferred_dimensions.py` (an omitted `dimensions` counted
+from the circuit or ansatz, a seeded run equal to one that gives it, and a
+wrong one refused before any backend for both circuit kinds in `train`).
 
 ---
 
 ## C-9 · `id` charset validation (`train` / `qml.train` Python entry points)
 
-The `id` kwarg of `polypus.train` and `polypus.qml.train` is a caller-supplied
-*prefix*: the entry point appends a UUID v4 to it and the result becomes
+The `id` kwarg of `polypus.train` and `polypus.qml.train` (keyword-only and
+required) is a caller-supplied *prefix*: the entry point appends a UUID v4 to it and the result becomes
 `ExecutionConfig::id` (and the `RunParams::id` derived from it), which names the
 run's temp files and log streams and —
 on `infrastructure="cunqa"` — travels to SLURM as the C-1 kwargs `family_name`
@@ -2997,10 +3011,9 @@ the counts, at the entry point:
   arguments are read, before any check of the call; an object with
   `__index__` (a NumPy integer) is the integer it returns, which an
   out-of-range message shows. `None` is a valid `seed` everywhere, and a
-  valid `nodes` or `cores_per_qpu` of `run_quantum_circuit` and `qml.predict`
-  (not given: 1 and 2); in `train` and `qml.train`, without `target=`, a
-  `nodes` or `cores_per_qpu` of `None` is still the missing argument's
-  `TypeError`;
+  valid `nodes` or `cores_per_qpu` of the four entry points (not given: 1
+  and 2), as is `dimensions` in `train` and `qml.train` (not given: counted
+  from the circuit or the ansatz, C-8);
 - each range is checked at its place in the order of the checks, one
   argument after the other: `shots`'s range then its `>= 1`, then `n_qpus`'s
   range then its `>= 1`; `nodes`'s range then, on `cunqa`, its `>= 1`, then
@@ -3011,20 +3024,21 @@ the counts, at the entry point:
   (below `2**63`, C-7 **Seed range**) is checked later, once the backend's
   configuration is built;
 - on the Qiskit entry points each range takes the place of the same check:
-  - `run_quantum_circuit`: `target=`'s conflicts and the required
-    `infrastructure`, then `shots`, `n_qpus`, `nodes`, `cores_per_qpu` and
-    `walltime` as above, then the circuit (and the rule that keeps a Qiskit
-    one off the native backend and QMIO), then `seed`'s range, then a `seed`
-    on `qmio` refused;
-  - `train`: `target=`'s conflicts and the required `infrastructure`,
-    `nodes` and `cores_per_qpu`, then `id` given, then `shots` to
-    `walltime` as above, then `id`'s charset (C-9), then `seed`'s range
-    before the optimizer seed is resolved, then `dimensions`'s range right
-    before it is compared with the native circuit's parameters, then the
-    optimizer (C-5), `final_shots` and `callback`;
+  - `run_quantum_circuit`: `target=`'s conflicts, then `shots`, `n_qpus`,
+    `nodes`, `cores_per_qpu` and `walltime` as above, then the circuit
+    (`backend="auto"` chosen by it, then the rule that keeps a Qiskit one
+    off the native backend and QMIO), then `seed`'s range, then a `seed` on
+    `qmio` refused;
+  - `train`: `target=`'s conflicts, then `shots` to `walltime` as above,
+    then `id`'s charset (C-9), then `seed`'s range before the optimizer seed
+    is resolved, then a given `dimensions`'s range right before it is
+    compared with the circuit's free parameters (a `polypus.Circuit`'s or a
+    Qiskit circuit's), then the optimizer (C-5), `final_shots` and
+    `callback`, then `backend="auto"` and the rule on the native backend
+    and QMIO;
   - `qml.train`: the same selection and `shots` to `id`'s charset, then the
     native QML pieces refused, then `seed`'s range before the optimizer seed
-    is resolved, then the rule on the native backend and QMIO, then
+    is resolved, then the rule on the native backend and QMIO, then a given
     `dimensions`'s range right before it is compared with the ansatz's
     parameters, then the optimizer, `final_shots` and `callback`;
   - `qml.predict`: the selection, `shots` to `walltime`, the native QML

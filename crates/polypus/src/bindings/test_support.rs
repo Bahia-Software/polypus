@@ -51,8 +51,9 @@ pub(super) fn de<'py>(py: Python<'py>, population_size: u32) -> Bound<'py, PyAny
         .expect("the pyclass instantiates")
 }
 
-/// `train` with every argument but these fixed: one dimension, a Qiskit-like
-/// placeholder circuit (nothing reads it before the backend exists).
+/// `train` with every argument but these fixed: one dimension, and a
+/// stand-in for a Qiskit circuit with one free parameter (all `train` reads
+/// of it before the backend exists).
 pub(super) fn train_on<'py>(
     py: Python<'py>,
     infrastructure: &str,
@@ -71,17 +72,20 @@ pub(super) fn train_with<'py>(
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let qc = py
+        .eval(c"type('QC', (), {'parameters': ['theta']})()", None, None)
+        .expect("the stand-in builds");
     train(
-        py.None().into_bound(py),
+        qc,
         method,
         UnsignedArg::of(16),
         UnsignedArg::of(1),
-        UnsignedArg::of(1),
+        Some(UnsignedArg::of(1)),
         expectation_function,
         Some(infrastructure.to_string()),
         Some(UnsignedArg::of(1)),
         Some(UnsignedArg::of(1)),
-        Some("edge".to_string()),
+        "edge".to_string(),
         "automatic",
         None,
         "aer",
@@ -152,12 +156,12 @@ pub(super) fn qml_train_with<'py>(
         method,
         UnsignedArg::of(16),
         UnsignedArg::of(1),
-        UnsignedArg::of(1),
+        Some(UnsignedArg::of(1)),
         expectation_function,
         Some(infrastructure.to_string()),
         Some(UnsignedArg::of(1)),
         Some(UnsignedArg::of(1)),
-        Some("edge".to_string()),
+        "edge".to_string(),
         "automatic",
         None,
         "aer",
