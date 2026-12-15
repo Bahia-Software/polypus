@@ -111,8 +111,11 @@ rewrite of the IR the converter produces. CUNQA 3.0.0's converter and executor
 disagree on the `cif` shape, a malformed instruction is dropped silently, and a
 seeded run repeats one outcome per shot. The rewrite, key padding and the
 seeded-run policy are a follow-up in the same epic; they need upstream answers
-for two points and are not part of the first stage. No local CUNQA patch is
-carried: only fixes merged upstream are used.
+for two points and are not part of the first stage. Once the gate opens, a
+seeded dynamic run is sent as `shots` single-shot jobs, each with its own
+derived seed, and is rejected with a typed error above a shot cap if the real
+test shows the round trips are too slow. No local CUNQA patch is carried: only
+fixes merged upstream are used.
 
 **Scope of the first stage.** Native backend, Aer and a semiclassical Shor.
 QMIO and QIR stay on the Base Profile and reject dynamic circuits.
