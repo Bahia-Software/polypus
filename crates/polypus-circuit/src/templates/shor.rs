@@ -120,9 +120,9 @@ pub fn shor_order_finding(
 /// rounds on, and has no free parameters. It has `t` multiplications, `t`
 /// measurements and `t(t - 1)/2 + t - 1` conditionals:
 /// `1 + t · c + 3t + t(t - 1)/2 + t - 1` instructions, with `c` the gates of
-/// one multiplication as in [`shor_order_finding`]. At the largest modulus, [`MAX_SHOR_MODULUS_BITS`]
-/// bits, that is 3,716,712 instructions, 1,175 of them conditionals, on 51
-/// qubits.
+/// one multiplication as in [`shor_order_finding`]. At the largest modulus,
+/// [`MAX_SHOR_MODULUS_BITS`] bits, that is 3,716,712 instructions, 1,175 of
+/// them conditionals, on 51 qubits.
 ///
 /// ```
 /// use polypus_circuit::templates::shor_order_finding_semiclassical;

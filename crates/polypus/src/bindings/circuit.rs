@@ -1551,9 +1551,10 @@ pub fn shor_order_finding(
 /// applies `h(0)`, the multiplication of `x` by `a**(2**(t-1-j)) % modulus`
 /// controlled by qubit 0, a phase correction on qubit 0 conditioned on each
 /// earlier bit, `h(0)` and `measure(0, j)`; but for the last round, an `x`
-/// conditioned on bit `j` then returns qubit 0 to `|0>`. Classical bit `j` holds bit `j` of the phase estimate `y`,
-/// least-significant first, so a counts key read as an integer is `y`, as
-/// with the textbook circuit measured qubit `k` into bit `k`.
+/// conditioned on bit `j` then returns qubit 0 to `|0>`. Classical bit `j`
+/// holds bit `j` of the phase estimate `y`, least-significant first, so a
+/// counts key read as an integer is `y`, as with the textbook circuit
+/// measured qubit `k` into bit `k`.
 ///
 /// The circuit measures its own counting qubit and, from two rounds on, is
 /// dynamic: it runs on the native and Aer backends. It is built without the
