@@ -2,18 +2,23 @@
 //! qubit outside the circuit's register must be rejected with a typed
 //! [`SimError`] *before any kernel runs* — in release as well as debug.
 //!
-//! The kernels' only bounds guard is a `debug_assert!(q < n)` that vanishes in a
-//! release build. There, the *parallel* kernel writes through a raw pointer at an
-//! index derived from the out-of-range qubit (`1 << q`) with no bounds check —
-//! an out-of-bounds write, i.e. undefined behaviour. (The sequential kernel
-//! indexes a `Vec`, which still bounds-check-panics in release — a crash, not
-//! UB, but still not a clean failure.) The way in was a hand-assembled
+//! When this file was written, the kernels' only bounds guard was a
+//! `debug_assert!(q < n)` that vanishes in a release build. There, the
+//! *parallel* kernel wrote through a raw pointer at an index derived from the
+//! out-of-range qubit (`1 << q`) with no bounds check — an out-of-bounds write,
+//! i.e. undefined behaviour. (The sequential kernel indexed a `Vec`, which still
+//! bounds-check-panics in release — a crash, not UB, but still not a clean
+//! failure.) Since then the dense kernels assert their operands with real
+//! `assert!`s (#342) and walk the buffer through slices with no `unsafe`
+//! (#427), so a bad operand that got past these checks can no longer write out
+//! of bounds — but it would still not fail cleanly: the typed error asserted
+//! here is the only clean failure. The way in was a hand-assembled
 //! [`ConcreteCircuit`]; its fields are now private and its constructors
 //! validate (#349), so these tests use the hidden `new_unchecked` to keep the
 //! simulator's own checks covered.
 //!
 //! The same holds for a unitary that names one qubit twice (`Cx(0, 0)`, #342):
-//! the two-qubit kernels compute `1 << (n - 2)` and assume distinct operands.
+//! the two-qubit kernels computed `1 << (n - 2)` and assumed distinct operands.
 //!
 //! These assertions hold identically under `cargo test` and `cargo test
 //! --release`, including a release build without overflow-checks (the default
@@ -78,9 +83,10 @@ fn fusion_does_not_bypass_the_out_of_range_guard() {
     // or a dense connected component composed into one matrix. Fusion is on by
     // default (`StatevectorSimulator::new`); were the guard ever moved after the
     // fusion loop, the out-of-range `1 << q` would reach the kernels: a silently
-    // wrong result on the (safe) diagonal path, and an out-of-bounds raw-pointer
-    // write on the dense path's parallel kernel in release — the very UB this
-    // whole file guards against.
+    // wrong result on the diagonal path, and a panic in the dense kernels'
+    // operand `assert!`s (before #427 removed their `unsafe`, an out-of-bounds
+    // raw-pointer write in release — the UB this whole file was written
+    // against).
 
     // A run of consecutive diagonal gates (the #131 fusion path) with an
     // out-of-range member in the middle of the run.

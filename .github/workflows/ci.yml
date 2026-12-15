@@ -438,7 +438,7 @@ jobs:
         run: just test-features
       # The memory-safety guards (#342) must hold in the build downstream crates
       # actually get: release *without* overflow-checks (the workspace profile
-      # turns them on), with the raw-pointer `parallel` kernels compiled in.
+      # turns them on), with the `parallel` kernels compiled in.
       - name: Test polypus-sim memory safety (release, no overflow-checks)
         run: just test-memory-safety
       # `polypus-logger`'s features are mutually-exclusive log-level selectors
@@ -793,12 +793,13 @@ jobs:
       - name: Run libFuzzer on from_qasm2 and from_qasm3 (60s budget each)
         run: just fuzz 60
 
-  # Miri over the `unsafe` in polypus-sim: the raw-pointer rayon kernels
-  # (`parallel` feature) and their #342 guards. Reduced test set, since Miri is
-  # orders of magnitude slower than native: the kernel unit tests (parallel vs
-  # sequential on small registers) and the memory-safety suite, which runs
-  # valid and invalid circuits with `parallel_threshold: 0` so every gate takes
-  # the parallel path.
+  # Miri over polypus-sim's rayon kernels (`parallel` feature) and their #342
+  # guards. They hold no `unsafe` of their own since #427; Miri still runs
+  # them, rayon's `unsafe` underneath included, under its undefined-behaviour
+  # and data-race checks. Reduced test set, since Miri is orders of magnitude
+  # slower than native: the kernel unit tests (parallel vs sequential on small
+  # registers) and the memory-safety suite, which runs valid and invalid
+  # circuits with `parallel_threshold: 0` so every gate takes the parallel path.
   # The recipe's MIRIFLAGS: Tree Borrows, because crossbeam-epoch (under rayon)
   # trips the stricter Stacked Borrows model; isolation off, because the
   # simulator reads the calibration cache and CPU info at construction; leaks

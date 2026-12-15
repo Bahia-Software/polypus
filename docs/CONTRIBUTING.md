@@ -163,7 +163,7 @@ Four jobs use another toolchain, the one the justfile names: `msrv` checks
 the workspace with the MSRV (`rust-version` in `Cargo.toml`);
 `rust-minimal-versions` resolves the dependency floors with a dated nightly
 (and builds with the pinned Rust); `fuzz` and `miri` fuzz the OpenQASM
-importers and run Miri over `polypus-sim`'s `unsafe` kernels on that nightly.
+importers and run Miri over `polypus-sim`'s parallel kernels on that nightly.
 
 A green run is a **precondition** for opening a PR, not something to fix
 afterwards.

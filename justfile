@@ -277,7 +277,7 @@ fuzz seconds="60":
 # MIRIFLAGS: Tree Borrows (crossbeam-epoch trips Stacked Borrows), isolation
 # off (the simulator reads the calibration cache and CPU info) and leaks
 # ignored (rayon's pool outlives the test thread).
-# Miri over polypus-sim's unsafe kernels.
+# Miri over polypus-sim's parallel kernels.
 miri:
     rustup toolchain install {{ nightly }} --profile minimal --component miri,rust-src --no-self-update
     cargo +{{ nightly }} miri setup
