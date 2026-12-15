@@ -90,8 +90,11 @@ at backend construction), whose charset is constrained by C-9.
 known limit** (a valid `POLYPUS_MEM_BUDGET`, or the detected RAM/cgroup limit minus
 the reserve) and is omitted for the blind fallback; it is the budget in whole MiB,
 never `0` (which Aer reads as "no limit"). `python/polypus_python/local.py` consumes it by
-passing it to `AerSimulator(max_memory_mb=...)`, and passes nothing when it is
-absent, so a direct caller keeps Aer's default. An experiment Aer then refuses for
+passing it to `AerSimulator.run(..., max_memory_mb=...)`, as it does
+`max_parallel_experiments`, on a simulator it may reuse across calls with the same
+`sim_method` and `noise_model` (`_SimulatorCache`: the last four pairs, rebuilt
+when the model's `basis_gates` change); it passes nothing when it is absent, so a
+direct caller keeps Aer's default. An experiment Aer then refuses for
 lack of memory is raised as `polypus.InsufficientMemoryError` (see Failure modes).
 
 `qpu_offset` is where the call's circuits start among the CUNQA family's QPUs:

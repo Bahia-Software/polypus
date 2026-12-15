@@ -14,6 +14,7 @@ use crate::qir;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 /// A quantum circuit that may contain free parameters ([`GateParam::Param`])
 /// and angle expressions of them ([`GateParam::Expr`], see
@@ -1076,7 +1077,7 @@ impl ParameterizedCircuit {
 
         Ok(ConcreteCircuit {
             num_qubits: self.num_qubits,
-            gates,
+            gates: Arc::new(gates),
             declared_clbits: self.declared_clbits,
         })
     }
@@ -1196,14 +1197,20 @@ impl ParameterizedCircuit {
 /// [`ParameterizedCircuit::assign_parameters`], which keeps the classical width
 /// the source program declares, or built with [`new`](Self::new); ready for
 /// OpenQASM 2.0 export.
+///
+/// Cloning one is O(1): its clones share one instruction list, which no
+/// method changes once the circuit is built. The planner and the transpiler
+/// pass-through clone a bound circuit for every wave, so the copy no longer
+/// grows with the circuit.
 #[derive(Debug, Clone)]
 pub struct ConcreteCircuit {
     // Private, like `ParameterizedCircuit`'s: every constructor but
     // `new_unchecked` validates the gates against `num_qubits`.
     /// Number of qubits in the (single) quantum register.
     pub(crate) num_qubits: usize,
-    /// The instruction sequence; every [`GateParam`] is `Fixed`.
-    pub(crate) gates: Vec<GateInstruction>,
+    /// The instruction sequence; every [`GateParam`] is `Fixed`. Shared by
+    /// the circuit's clones and never mutated in place.
+    pub(crate) gates: Arc<Vec<GateInstruction>>,
     /// See [`ParameterizedCircuit::clbits_width`].
     declared_clbits: Option<usize>,
 }
@@ -1262,7 +1269,7 @@ impl ConcreteCircuit {
         }
         Ok(ConcreteCircuit {
             num_qubits,
-            gates: checked.gates,
+            gates: Arc::new(checked.gates),
             declared_clbits: None,
         })
     }
@@ -1289,7 +1296,7 @@ impl ConcreteCircuit {
     pub fn new_unchecked(num_qubits: usize, gates: Vec<GateInstruction>) -> Self {
         ConcreteCircuit {
             num_qubits,
-            gates,
+            gates: Arc::new(gates),
             declared_clbits: None,
         }
     }
@@ -1304,9 +1311,10 @@ impl ConcreteCircuit {
         &self.gates
     }
 
-    /// The instruction sequence, by value.
+    /// The instruction sequence, by value. Moved out without a copy when no
+    /// clone of this circuit shares it, copied when one does.
     pub fn into_gates(self) -> Vec<GateInstruction> {
-        self.gates
+        Arc::try_unwrap(self.gates).unwrap_or_else(|shared| shared.as_ref().clone())
     }
 
     /// Size of the implicit classical register (see
@@ -1591,5 +1599,42 @@ mod tests {
         );
         let qc = named(&["gamma"]);
         assert_eq!(qc.clone().param_names(), ["gamma"]);
+    }
+
+    fn bound_circuit() -> ConcreteCircuit {
+        ParameterizedCircuit::new(2)
+            .h(0)
+            .cx(0, 1)
+            .rx(1, Param(0))
+            .measure_all()
+            .assign_parameters(&[0.25])
+            .unwrap()
+    }
+
+    /// A clone shares the original's instruction list instead of copying it:
+    /// the planner clones every bound circuit for every wave (#430).
+    #[test]
+    fn a_clone_shares_the_gate_list() {
+        let a = bound_circuit();
+        let b = a.clone();
+        assert!(std::ptr::eq(a.gates().as_ptr(), b.gates().as_ptr()));
+        assert_eq!(a, b);
+    }
+
+    /// `into_gates` moves the list out of a circuit no clone shares, and
+    /// copies it out of a shared one, leaving the other clone as it was.
+    #[test]
+    fn into_gates_copies_only_a_shared_list() {
+        let a = bound_circuit();
+        let before = a.gates().to_vec();
+        let shared = a.clone();
+        assert_eq!(shared.into_gates(), before);
+        assert_eq!(a.gates(), before.as_slice());
+
+        let alone = bound_circuit();
+        let address = alone.gates().as_ptr();
+        let gates = alone.into_gates();
+        assert!(std::ptr::eq(gates.as_ptr(), address), "moved, not copied");
+        assert_eq!(gates, before);
     }
 }

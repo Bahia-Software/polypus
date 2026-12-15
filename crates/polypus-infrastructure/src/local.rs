@@ -7,7 +7,7 @@ use crate::{
 };
 use polypus_backend::mem_budget::{active_budget, check_fits};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::PyDict;
 use std::collections::HashMap;
 
 /// LocalBackend: runs quantum circuits on the local machine using Qiskit AerSimulator.
@@ -48,6 +48,17 @@ impl QuantumBackend for LocalBackend {
         if qcs.is_empty() {
             return Ok(Vec::new());
         }
+        // Native circuits are transpiled in pure Rust and written as OpenQASM
+        // 2.0 before attaching, so the export does not hold the GIL (#430);
+        // Qiskit circuits pass through untouched (Aer transpiles them). An error
+        // here is reported below, after the memory check, as it always was.
+        let prepared = crate::circuit::prepare_for_seal(
+            qcs,
+            self.transpiler.as_ref(),
+            &TranspileOptions {
+                level: config.opt_level,
+            },
+        );
         // Called while the run is detached, so this attach is a fresh one: an
         // unreachable interpreter (finalizing, say) is a typed error, never a
         // panic or a hang (docs/ENGINEERING.md §9).
@@ -67,19 +78,7 @@ impl QuantumBackend for LocalBackend {
                     })?;
                 }
 
-                // Native circuits are transpiled in pure Rust before submission;
-                // Qiskit circuits pass through untouched (Aer transpiles them) and
-                // every native circuit travels to Python as OpenQASM 2.0.
-                let opts = TranspileOptions {
-                    level: config.opt_level,
-                };
-                let qcs_pylist = PyList::empty(py);
-                for qc in qcs {
-                    let qc = qc.transpiled(self.transpiler.as_ref(), &opts);
-                    qcs_pylist
-                        .append(crate::to_py_object(&qc, py)?)
-                        .map_err(|e| BackendError::Conversion(e.to_string()))?;
-                }
+                let qcs_pylist = crate::circuit::seal_list(py, prepared?)?;
 
                 let module = PyModule::import(py, "polypus_python").map_err(crate::seam_error)?;
                 let connection = module
@@ -322,6 +321,7 @@ fn circuit_qubits(qc: &BoundCircuit, py: Python<'_>) -> Option<usize> {
 mod tests {
     use super::*;
     use polypus_circuit::ParameterizedCircuit;
+    use pyo3::types::PyList;
 
     /// `widest_qubits` budgets for the largest statevector in a mixed batch: a
     /// too-small `n` would under-bound Aer and reintroduce the OOM. The `Native`
@@ -557,6 +557,139 @@ mod tests {
             Python::try_attach(|_py| ()).is_none(),
             "a seam must never initialize the interpreter"
         );
+    }
+
+    fn run_params() -> RunParams {
+        RunParams {
+            id: "local-test".to_string(),
+            shots: 8,
+            seed: Some(1),
+            opt_level: crate::OptLevel::default(),
+        }
+    }
+
+    /// The local backend transpiles and writes its circuits as OpenQASM
+    /// without holding the GIL (#430): another thread attaches while it does.
+    #[test]
+    fn openqasm_is_written_without_the_gil() {
+        use crate::circuit::gil_probe::{one_qubit, GilProbe, Seen};
+        pyo3::Python::initialize();
+        let seen = std::sync::Arc::new(Seen::default());
+        let backend = LocalBackend {
+            transpiler: Box::new(GilProbe(std::sync::Arc::clone(&seen))),
+            ..LocalBackend::new("statevector".to_string(), None)
+        };
+
+        let result = backend.run_circuits(&[one_qubit()], &run_params());
+
+        assert_eq!(
+            seen.attached(),
+            Some(true),
+            "another thread must attach while the backend writes OpenQASM"
+        );
+        assert!(
+            matches!(result, Err(BackendError::UnsupportedCircuit(_))),
+            "{result:?}"
+        );
+    }
+
+    /// Writing the OpenQASM before attaching keeps the order of the errors: a
+    /// batch that does not fit in memory is refused for that, even when one
+    /// of its circuits cannot be written in OpenQASM 2.0 (#430).
+    #[test]
+    fn a_batch_too_large_for_memory_is_refused_before_its_conversion_fails() {
+        use crate::circuit::gil_probe::inexpressible;
+        pyo3::Python::initialize();
+        // 40 qubits is a 16 TiB statevector, beyond any budget.
+        let wide = BoundCircuit::Native(
+            ParameterizedCircuit::new(40)
+                .assign_parameters(&[])
+                .unwrap(),
+        );
+        let batch = [BoundCircuit::Native(inexpressible()), wide];
+        let backend = LocalBackend::new("statevector".to_string(), None);
+
+        match backend.run_circuits(&batch, &run_params()) {
+            Err(BackendError::InsufficientMemory(_)) => {}
+            other => panic!("expected InsufficientMemory, got {other:?}"),
+        }
+    }
+
+    /// Timings for #430: how long the local and CUNQA backends hold the GIL
+    /// to hand a batch of native circuits to the seam, writing the OpenQASM
+    /// while attached (as before #430) against writing it first and only
+    /// building the Python list attached. Assertion-free; run with
+    /// ```text
+    /// LD_LIBRARY_PATH=~/miniconda3/lib cargo test --release -p polypus-infrastructure \
+    ///   local::tests::bench_gil_held_for_the_conversion -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "perf micro-benchmark: prints timings, run explicitly with --ignored --nocapture"]
+    fn bench_gil_held_for_the_conversion() {
+        use crate::circuit::{prepare_for_seal, seal_list};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        pyo3::Python::initialize();
+        let layered = |qubits: usize, layers: usize, angle: f64| {
+            let mut qc = ParameterizedCircuit::new(qubits);
+            for _ in 0..layers {
+                for q in 0..qubits {
+                    qc = qc.ry(q, angle);
+                }
+                for q in 0..qubits - 1 {
+                    qc = qc.cx(q, q + 1);
+                }
+                for q in 0..qubits {
+                    qc = qc.rz(q, angle * 2.0);
+                }
+            }
+            BoundCircuit::Native(qc.measure_all().assign_parameters(&[]).unwrap())
+        };
+        let opts = TranspileOptions::default();
+        for (name, qubits, layers, batch) in [
+            ("8q x 1 layer, 32 circuits", 8, 1, 32),
+            ("4q x 200 layers, 64 circuits", 4, 200, 64),
+        ] {
+            let qcs: Vec<BoundCircuit> = (0..batch)
+                .map(|i| layered(qubits, layers, 0.01 * i as f64))
+                .collect();
+            let rounds = 200;
+            // Before: transpile and write while attached.
+            let mut held_before = 0.0;
+            for _ in 0..rounds {
+                Python::attach(|py| {
+                    let start = Instant::now();
+                    let list = PyList::empty(py);
+                    for qc in &qcs {
+                        let qc = qc.transpiled(&IdentityTranspiler, &opts);
+                        list.append(crate::to_py_object(&qc, py).unwrap()).unwrap();
+                    }
+                    held_before += start.elapsed().as_secs_f64();
+                    black_box(list);
+                });
+            }
+            // Now: write first, then build the list attached.
+            let (mut written, mut held_now) = (0.0, 0.0);
+            for _ in 0..rounds {
+                let start = Instant::now();
+                let prepared = prepare_for_seal(&qcs, &IdentityTranspiler, &opts).unwrap();
+                written += start.elapsed().as_secs_f64();
+                Python::attach(|py| {
+                    let start = Instant::now();
+                    black_box(seal_list(py, prepared).unwrap());
+                    held_now += start.elapsed().as_secs_f64();
+                });
+            }
+            let us = |total: f64| total / rounds as f64 * 1e6;
+            println!(
+                "{name}: GIL held {:9.1} us before, {:7.1} us now \
+                 (+ {:9.1} us written without it)",
+                us(held_before),
+                us(held_now),
+                us(written)
+            );
+        }
     }
 
     /// Issue #147 follow-up: a `KeyboardInterrupt` CPython raises while reading a
