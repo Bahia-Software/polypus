@@ -123,13 +123,14 @@ def factor(
     run gets a seed, which ``qmio`` (real hardware) refuses.
 
     ``counting_qubits`` is between 1 and ``2 * n.bit_length()``, its default;
-    fewer make each run cheaper and its counts less precise. The circuit has
-    ``counting_qubits + 2 * n.bit_length() + 2`` qubits. The local simulators
-    hold 30 (``n < 128`` with the default register; the native one goes up to
-    40 where the memory budget allows it), but each qubit more
-    doubles the time and memory of a run: on four cores an attempt takes
-    seconds for ``n < 16``, about a minute for ``n < 32``, half an hour for
-    ``n < 64`` (26 qubits, 1 GiB) and, at 30 qubits, 16 GiB and many hours.
+    fewer make each run cheaper and its counts less precise. The textbook
+    circuit has ``counting_qubits + 2 * n.bit_length() + 2`` qubits. The local
+    simulators hold 30 (``n < 128`` with the default register; the native one
+    goes up to 40 where the memory budget allows it), but each qubit more
+    doubles the time and memory of a run: on four cores a textbook attempt
+    takes seconds for ``n < 16``, about a minute for ``n < 32``, half an hour
+    for ``n < 64`` (26 qubits, 1 GiB) and, at 30 qubits, 16 GiB and many
+    hours.
 
     With ``semiclassical=True`` an attempt builds
     ``shor_order_finding_semiclassical(a, n, counting_qubits)`` instead: one
