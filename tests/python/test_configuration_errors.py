@@ -125,6 +125,12 @@ class TestConfigurationErrorClass:
             pytest.param(lambda: _train(walltime="1-00:00:00"), id="walltime"),
             pytest.param(lambda: polypus.DE(strategy="best1bin"), id="de-strategy"),
             pytest.param(lambda: polypus.Adam(rule="sgd"), id="adam-rule"),
+            # An optimizer's integer out of its type, passed or set (#681).
+            pytest.param(lambda: polypus.DE(generations=-1), id="de-generations"),
+            pytest.param(
+                lambda: setattr(polypus.Adam(), "max_iters", 2**32),
+                id="adam-max_iters-set",
+            ),
             pytest.param(
                 lambda: polypus.run_quantum_circuit(
                     polypus.Circuit(1).h(0).measure_all(),

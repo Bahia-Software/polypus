@@ -440,11 +440,19 @@ class TestRejections:
         [
             ([], None, "x1: dataset is empty"),
             ([[0.1, 0.2, 0.3], [0.1]], None, "x1: ragged .*sample 1"),
-            ([[0.1, math.nan, 0.3]], None, "x1: non-finite feature"),
+            (
+                [[0.1, math.nan, 0.3]],
+                None,
+                r"^x1\[0\]\[1\] is NaN; every feature must be a finite number$",
+            ),
             ([[0.1, 0.2, 0.3, 0.4]], None, "x1: layer needs 4 active qubit"),
             (ROWS, [], "x2: dataset is empty"),
             (ROWS, [[0.1, 0.2, 0.3], [0.2]], "x2: ragged .*sample 1"),
-            (ROWS, [[0.1, math.inf, 0.3]], "x2: non-finite feature"),
+            (
+                ROWS,
+                [[0.1, math.inf, 0.3]],
+                r"^x2\[0\]\[1\] is inf; every feature must be a finite number$",
+            ),
             (ROWS, [[0.1, 0.2]], "x2 has 2 feature"),
         ],
     )

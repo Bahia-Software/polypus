@@ -10,7 +10,8 @@ use pyo3::types::{IntoPyDict, PyDict};
 use super::backend_config::{checked_dimensions, checked_seed};
 use super::callback::validate_callback;
 use super::extract::{
-    extract_cost_observable, extract_labels, extract_supervised_objective, RealReader, UnsignedArg,
+    extract_cost_observable, extract_labels, extract_supervised_objective, non_finite_feature,
+    RealReader, UnsignedArg,
 };
 use super::interrupt::interruptible_token;
 use super::observable::SampleCost;
@@ -120,9 +121,9 @@ fn bind_feature_rows<'py>(
                 Err(err) => return Err(err),
             };
             if !number.is_finite() {
-                return Err(crate::exceptions::configuration_error(format!(
-                    "{rows_name}[{row_idx}][{col}] is {number}; every feature must be a \
-                     finite number"
+                return Err(crate::exceptions::configuration_error(non_finite_feature(
+                    format_args!("{rows_name}[{row_idx}][{col}]"),
+                    number,
                 )));
             }
         }

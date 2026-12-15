@@ -110,10 +110,20 @@ const ROTOSOLVE_REFUSED: &str = "polypus.Rotosolve cannot train this circuit";
 
 /// A `polypus.Rotosolve` with its defaults but the seed.
 fn rotosolve_method(py: Python<'_>) -> Bound<'_, PyAny> {
-    Py::new(py, Rotosolve::new(7, 3, 0.25, 4, None))
-        .expect("the pyclass instantiates")
-        .into_bound(py)
-        .into_any()
+    Py::new(
+        py,
+        Rotosolve::new(
+            UnsignedArg::of(7),
+            UnsignedArg::of(3),
+            0.25,
+            UnsignedArg::of(4),
+            None,
+        )
+        .expect("valid settings"),
+    )
+    .expect("the pyclass instantiates")
+    .into_bound(py)
+    .into_any()
 }
 
 /// `run_quantum_circuit(qc, shots, infrastructure, backend=backend, seed=seed)`.
@@ -951,8 +961,8 @@ const AER_SEED_RANGE: &str = "seed 9223372036854775808 is out of range for Qiski
      (backend=\"aer\" or target=polypus.Aer()): Aer takes a seed from 0 to \
      9223372036854775807 (below 2**63); only the native backend and registered backends take \
      any 64-bit seed";
-/// What the rows `[[0.1], [nan]]` are refused with.
-const NON_FINITE: &str = "non-finite feature at sample 1, index 0";
+/// What the rows `x=[[0.1], [nan]]` are refused with.
+const NON_FINITE: &str = "x[1][0] is NaN; every feature must be a finite number";
 /// What two features are refused with by the one-qubit angle encoder of the
 /// native model.
 const TOO_WIDE: &str = "layer needs 2 active qubit(s) but only 1 are available";
@@ -1148,7 +1158,10 @@ fn qml_kernel_matrix_checks_in_a_fixed_order() {
         )];
         checks.extend(native_exec_checks());
         checks.extend([
-            refused(format!("x1: {NON_FINITE}"), "dict(x1=[[0.1, 0.2]])"),
+            refused(
+                "x1[1][0] is NaN; every feature must be a finite number",
+                "dict(x1=[[0.1, 0.2]])",
+            ),
             refused(
                 "the Encoder has no layers: add an encoder (angle_encoder, iqp_encoder, \
                  amplitude_encoder or basis_encoder) to load the rows",
