@@ -189,6 +189,7 @@ fn dynamic_at(width: usize) -> BoundCircuit {
 /// A native batch of dynamic circuits at 1024 shots plans with the live
 /// factor: the same width and batch that a terminal circuit runs as one wave
 /// is split one circuit at a time, as `wave_concurrency` with factor 12 says.
+/// A dynamic OpenQASM 2.0 program counts the same as the circuit it imports to.
 #[test]
 fn dynamic_batch_uses_live_factor() {
     // A width whose statevector the active budget holds two or three of:
@@ -216,7 +217,13 @@ fn dynamic_batch_uses_live_factor() {
         shots: 1024,
         ..params()
     };
-    for (circuit, factor, waves) in [(&terminal, 1, vec![2]), (&dynamic, 12, vec![1, 1])] {
+    // The same dynamic circuit as OpenQASM 2.0 text plans with the same factor.
+    let dynamic_qasm = BoundCircuit::Qasm2(cc.try_to_qasm2().unwrap());
+    for (circuit, factor, waves) in [
+        (&terminal, 1, vec![2]),
+        (&dynamic, 12, vec![1, 1]),
+        (&dynamic_qasm, 12, vec![1, 1]),
+    ] {
         let tasks: Vec<CircuitTask<'_>> = (0..2)
             .map(|_| CircuitTask {
                 circuit,

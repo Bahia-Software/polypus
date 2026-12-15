@@ -110,8 +110,26 @@ fn assert_exact_family_rejects(circuit: ConcreteCircuit) {
 }
 
 fn assert_exact_family_rejects_one(circuit: ConcreteCircuit) {
+    assert_exact_family_rejects_bound(BoundCircuit::Native(circuit));
+}
+
+/// The importer accepts `reset` and `if`, so OpenQASM 2.0 text can be dynamic
+/// too: the exact family refuses it as dynamic, also when it is too wide for
+/// the memory budget.
+#[test]
+fn run_circuits_exact_family_rejects_dynamic_openqasm() {
+    for circuit in dynamic_circuits() {
+        for width in [circuit.num_qubits(), MAX_QUBITS] {
+            let circuit = ConcreteCircuit::new(width, circuit.gates().to_vec());
+            let qasm = circuit.try_to_qasm2().expect("a dynamic circuit exports");
+            assert_exact_family_rejects_bound(BoundCircuit::Qasm2(qasm));
+        }
+    }
+}
+
+fn assert_exact_family_rejects_bound(circuit: BoundCircuit) {
     let backend = NativeStatevectorBackend::new(0);
-    let qcs = [BoundCircuit::Native(circuit)];
+    let qcs = [circuit];
     let read = AtomicUsize::new(0);
     assert_dynamic_message(&native_message(backend.run_circuits_exact(&qcs, &params())));
     assert_dynamic_message(&native_message(backend.run_circuits_exact_with(
