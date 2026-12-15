@@ -107,10 +107,20 @@ const ROTOSOLVE_REFUSED: &str = "polypus.Rotosolve cannot train this circuit";
 
 /// A `polypus.Rotosolve` with its defaults but the seed.
 fn rotosolve_method(py: Python<'_>) -> Bound<'_, PyAny> {
-    Py::new(py, Rotosolve::new(7, 3, 0.25, 4, None))
-        .expect("the pyclass instantiates")
-        .into_bound(py)
-        .into_any()
+    Py::new(
+        py,
+        Rotosolve::new(
+            UnsignedArg::of(7),
+            UnsignedArg::of(3),
+            0.25,
+            UnsignedArg::of(4),
+            None,
+        )
+        .expect("valid settings"),
+    )
+    .expect("the pyclass instantiates")
+    .into_bound(py)
+    .into_any()
 }
 
 /// `run_quantum_circuit(qc, shots, infrastructure, backend=backend, seed=seed)`.

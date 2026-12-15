@@ -15,6 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use super::expr::{self, Operand, ParamExpr};
+use super::extract::{builder_integer, UnsignedArg};
 use crate::infrastructure::{
     active_budget, attach_or, check_statevector_against, InterpreterUnavailable, StatevectorRefusal,
 };
@@ -24,11 +25,43 @@ fn to_py_err(e: CircuitError) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
+/// An integer argument of the builder (a qubit, a classical bit, `num_qubits`,
+/// `fold`, a parameter's `index`) as Python passes it: read the way the binding
+/// reads every integer (contract C-11, **Builder integers**), a `bool` or
+/// another type being a `TypeError` as the arguments are read.
+type Index = UnsignedArg<usize>;
+
+/// The integer argument `name` within a `usize`, or a plain `ValueError`
+/// naming it and the value (`qubit must be an integer >= 0, got -1`), as the
+/// circuit's other checks raise. Each method reads its integers before it
+/// changes the circuit, so a refused one leaves it as it was.
+fn index(name: &str, value: &Index) -> PyResult<usize> {
+    builder_integer(name, value, usize::MAX)
+}
+
+/// [`index`] for each integer of the list `name`, named by its position
+/// (`qubits[1]`); `None` stays `None`.
+fn indices(name: &str, values: Option<Vec<Index>>) -> PyResult<Option<Vec<usize>>> {
+    values
+        .map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(position, value)| index(&format!("{name}[{position}]"), value))
+                .collect()
+        })
+        .transpose()
+}
+
 /// Reference to the trainable parameter at a given index.
 ///
 /// ```python
 /// qc = polypus.Circuit(2).rx(0, polypus.Param(0)).rzz(0, 1, polypus.Param(1))
 /// ```
+///
+/// `index` is an integer from 0 to the largest `usize`: another one raises
+/// `ValueError`, and a `bool` `TypeError` (contract C-11, **Builder
+/// integers**).
 #[pyclass(module = "polypus", frozen, skip_from_py_object)]
 #[derive(Clone, Copy)]
 pub struct Param {
@@ -40,8 +73,10 @@ pub struct Param {
 #[pymethods]
 impl Param {
     #[new]
-    fn new(index: usize) -> Self {
-        Param { index }
+    fn new(index: Index) -> PyResult<Self> {
+        Ok(Param {
+            index: self::index("index", &index)?,
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -145,6 +180,13 @@ impl<'a, 'py> FromPyObject<'a, 'py> for AngleArg {
 ///       .measure_all())
 /// polypus.train(qc, polypus.DE(...), dimensions=2, ...)
 /// ```
+///
+/// Every integer of the builder (`num_qubits`, each qubit and classical bit,
+/// `barrier`'s and `compose`'s `qubits`, `draw`'s `fold`) is an integer from 0
+/// to the largest `usize`: another one raises `ValueError` naming the argument
+/// and the value, and a value that is not an integer (a `bool`, NumPy's
+/// `bool_` or a `float` too) `TypeError`, leaving the circuit unchanged
+/// (contract C-11, **Builder integers**).
 #[pyclass(module = "polypus")]
 pub struct Circuit {
     pub(crate) inner: ParameterizedCircuit,
@@ -394,10 +436,10 @@ impl Circuit {
     /// [`statevector`]) — so checking it here would reject circuits that are
     /// perfectly valid for the other backends.
     #[new]
-    fn new(num_qubits: usize) -> Self {
-        Circuit {
-            inner: ParameterizedCircuit::new(num_qubits),
-        }
+    fn new(num_qubits: Index) -> PyResult<Self> {
+        Ok(Circuit {
+            inner: ParameterizedCircuit::new(index("num_qubits", &num_qubits)?),
+        })
     }
 
     /// Import an OpenQASM 2.0 program (inverse of [`to_qasm2`](Circuit::to_qasm2)).
@@ -511,67 +553,79 @@ impl Circuit {
 
     // ── Single-qubit gates ───────────────────────────────────────────────
 
-    fn h(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn h(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::H(qubit))
     }
 
-    fn x(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn x(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::X(qubit))
     }
 
-    fn y(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn y(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::Y(qubit))
     }
 
-    fn z(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn z(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::Z(qubit))
     }
 
-    fn s(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn s(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::S(qubit))
     }
 
-    fn t(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn t(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::T(qubit))
     }
 
-    fn sdg(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn sdg(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::Sdg(qubit))
     }
 
-    fn tdg(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn tdg(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::Tdg(qubit))
     }
 
     /// Identity gate `id`: no effect on the state, but kept as an instruction
     /// (it counts towards gate count and depth, as in Qiskit).
-    fn id(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn id(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::Id(qubit))
     }
 
     fn rx(
         mut slf: PyRefMut<'_, Self>,
-        qubit: usize,
+        qubit: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let theta = slf.angle(theta)?;
         push(slf, GateInstruction::Rx { qubit, theta })
     }
 
     fn ry(
         mut slf: PyRefMut<'_, Self>,
-        qubit: usize,
+        qubit: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let theta = slf.angle(theta)?;
         push(slf, GateInstruction::Ry { qubit, theta })
     }
 
     fn rz(
         mut slf: PyRefMut<'_, Self>,
-        qubit: usize,
+        qubit: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let theta = slf.angle(theta)?;
         push(slf, GateInstruction::Rz { qubit, theta })
     }
@@ -579,11 +633,12 @@ impl Circuit {
     /// Generic single-qubit gate `u3(theta, phi, lam)`.
     fn u(
         mut slf: PyRefMut<'_, Self>,
-        qubit: usize,
+        qubit: Index,
         theta: AngleArg,
         phi: AngleArg,
         lam: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let theta = slf.angle(theta)?;
         let phi = slf.angle(phi)?;
         let lam = slf.angle(lam)?;
@@ -600,35 +655,45 @@ impl Circuit {
 
     // ── Two-qubit gates ──────────────────────────────────────────────────
 
-    fn cx(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn cx(slf: PyRefMut<'_, Self>, control: Index, target: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Cx(control, target))
     }
 
-    fn cz(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn cz(slf: PyRefMut<'_, Self>, control: Index, target: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Cz(control, target))
     }
 
     /// SWAP: exchange the states of qubits `q0` and `q1`.
-    fn swap(slf: PyRefMut<'_, Self>, q0: usize, q1: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn swap(slf: PyRefMut<'_, Self>, q0: Index, q1: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let q0 = index("q0", &q0)?;
+        let q1 = index("q1", &q1)?;
         push(slf, GateInstruction::Swap(q0, q1))
     }
 
     fn rzz(
         mut slf: PyRefMut<'_, Self>,
-        q0: usize,
-        q1: usize,
+        q0: Index,
+        q1: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let q0 = index("q0", &q0)?;
+        let q1 = index("q1", &q1)?;
         let theta = slf.angle(theta)?;
         push(slf, GateInstruction::Rzz { q0, q1, theta })
     }
 
     fn rxx(
         mut slf: PyRefMut<'_, Self>,
-        q0: usize,
-        q1: usize,
+        q0: Index,
+        q1: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let q0 = index("q0", &q0)?;
+        let q1 = index("q1", &q1)?;
         let theta = slf.angle(theta)?;
         push(slf, GateInstruction::Rxx { q0, q1, theta })
     }
@@ -636,10 +701,12 @@ impl Circuit {
     /// Controlled phase gate `cp(theta)` on `(q0, q1)`.
     fn cp(
         mut slf: PyRefMut<'_, Self>,
-        q0: usize,
-        q1: usize,
+        q0: Index,
+        q1: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let q0 = index("q0", &q0)?;
+        let q1 = index("q1", &q1)?;
         let theta = slf.angle(theta)?;
         push(slf, GateInstruction::Cp { q0, q1, theta })
     }
@@ -647,57 +714,73 @@ impl Circuit {
     // ── The rest of qelib1.inc ───────────────────────────────────────────
 
     /// √X gate `sx`.
-    fn sx(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn sx(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::Sx(qubit))
     }
 
     /// √X† gate `sxdg`.
-    fn sxdg(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn sxdg(slf: PyRefMut<'_, Self>, qubit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         push(slf, GateInstruction::Sxdg(qubit))
     }
 
     /// Controlled-Y `cy(control, target)`.
-    fn cy(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn cy(slf: PyRefMut<'_, Self>, control: Index, target: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Cy(control, target))
     }
 
     /// Controlled-Hadamard `ch(control, target)`.
-    fn ch(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn ch(slf: PyRefMut<'_, Self>, control: Index, target: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Ch(control, target))
     }
 
     /// Controlled-√X `csx(control, target)`.
-    fn csx(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn csx(slf: PyRefMut<'_, Self>, control: Index, target: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Csx(control, target))
     }
 
     /// Toffoli `ccx(control0, control1, target)`.
     fn ccx(
         slf: PyRefMut<'_, Self>,
-        control0: usize,
-        control1: usize,
-        target: usize,
+        control0: Index,
+        control1: Index,
+        target: Index,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control0 = index("control0", &control0)?;
+        let control1 = index("control1", &control1)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Ccx(control0, control1, target))
     }
 
     /// Fredkin `cswap(control, target0, target1)`.
     fn cswap(
         slf: PyRefMut<'_, Self>,
-        control: usize,
-        target0: usize,
-        target1: usize,
+        control: Index,
+        target0: Index,
+        target1: Index,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target0 = index("target0", &target0)?;
+        let target1 = index("target1", &target1)?;
         push(slf, GateInstruction::Cswap(control, target0, target1))
     }
 
     /// Controlled X-rotation `crx(control, target, theta)`.
     fn crx(
         mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
+        control: Index,
+        target: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         let theta = slf.angle(theta)?;
         push(
             slf,
@@ -712,10 +795,12 @@ impl Circuit {
     /// Controlled Y-rotation `cry(control, target, theta)`.
     fn cry(
         mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
+        control: Index,
+        target: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         let theta = slf.angle(theta)?;
         push(
             slf,
@@ -730,10 +815,12 @@ impl Circuit {
     /// Controlled Z-rotation `crz(control, target, theta)`.
     fn crz(
         mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
+        control: Index,
+        target: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         let theta = slf.angle(theta)?;
         push(
             slf,
@@ -749,10 +836,12 @@ impl Circuit {
     /// operator as `cp`, exported as `cu1`.
     fn cu1(
         mut slf: PyRefMut<'_, Self>,
-        q0: usize,
-        q1: usize,
+        q0: Index,
+        q1: Index,
         theta: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let q0 = index("q0", &q0)?;
+        let q1 = index("q1", &q1)?;
         let theta = slf.angle(theta)?;
         push(slf, GateInstruction::Cu1 { q0, q1, theta })
     }
@@ -760,12 +849,14 @@ impl Circuit {
     /// Controlled `u3`: `cu3(control, target, theta, phi, lam)`.
     fn cu3(
         mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
+        control: Index,
+        target: Index,
         theta: AngleArg,
         phi: AngleArg,
         lam: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         let theta = slf.angle(theta)?;
         let phi = slf.angle(phi)?;
         let lam = slf.angle(lam)?;
@@ -785,13 +876,15 @@ impl Circuit {
     /// `cu`): `cu(control, target, theta, phi, lam, gamma)`.
     fn cu(
         mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
+        control: Index,
+        target: Index,
         theta: AngleArg,
         phi: AngleArg,
         lam: AngleArg,
         gamma: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control = index("control", &control)?;
+        let target = index("target", &target)?;
         let theta = slf.angle(theta)?;
         let phi = slf.angle(phi)?;
         let lam = slf.angle(lam)?;
@@ -810,7 +903,8 @@ impl Circuit {
     }
 
     /// Phase gate `p(qubit, lam)`.
-    fn p(mut slf: PyRefMut<'_, Self>, qubit: usize, lam: AngleArg) -> PyResult<PyRefMut<'_, Self>> {
+    fn p(mut slf: PyRefMut<'_, Self>, qubit: Index, lam: AngleArg) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let lam = slf.angle(lam)?;
         push(slf, GateInstruction::P { qubit, lam })
     }
@@ -818,9 +912,10 @@ impl Circuit {
     /// `u1(qubit, lam)`: the phase gate in its `u1` spelling.
     fn u1(
         mut slf: PyRefMut<'_, Self>,
-        qubit: usize,
+        qubit: Index,
         lam: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let lam = slf.angle(lam)?;
         push(slf, GateInstruction::U1 { qubit, lam })
     }
@@ -828,10 +923,11 @@ impl Circuit {
     /// `u2(qubit, phi, lam)` (= `u3(π/2, phi, lam)`).
     fn u2(
         mut slf: PyRefMut<'_, Self>,
-        qubit: usize,
+        qubit: Index,
         phi: AngleArg,
         lam: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let phi = slf.angle(phi)?;
         let lam = slf.angle(lam)?;
         push(slf, GateInstruction::U2 { qubit, phi, lam })
@@ -841,9 +937,10 @@ impl Circuit {
     /// instruction like `id`.
     fn u0(
         mut slf: PyRefMut<'_, Self>,
-        qubit: usize,
+        qubit: Index,
         gamma: AngleArg,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
         let gamma = slf.angle(gamma)?;
         push(slf, GateInstruction::U0 { qubit, gamma })
     }
@@ -852,10 +949,13 @@ impl Circuit {
     /// phases.
     fn rccx(
         slf: PyRefMut<'_, Self>,
-        control0: usize,
-        control1: usize,
-        target: usize,
+        control0: Index,
+        control1: Index,
+        target: Index,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let control0 = index("control0", &control0)?;
+        let control1 = index("control1", &control1)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Rccx(control0, control1, target))
     }
 
@@ -863,45 +963,62 @@ impl Circuit {
     /// relative phases.
     fn rc3x(
         slf: PyRefMut<'_, Self>,
-        c0: usize,
-        c1: usize,
-        c2: usize,
-        target: usize,
+        c0: Index,
+        c1: Index,
+        c2: Index,
+        target: Index,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let c0 = index("c0", &c0)?;
+        let c1 = index("c1", &c1)?;
+        let c2 = index("c2", &c2)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::Rc3x(c0, c1, c2, target))
     }
 
     /// 3-controlled X `c3x(c0, c1, c2, target)`.
     fn c3x(
         slf: PyRefMut<'_, Self>,
-        c0: usize,
-        c1: usize,
-        c2: usize,
-        target: usize,
+        c0: Index,
+        c1: Index,
+        c2: Index,
+        target: Index,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let c0 = index("c0", &c0)?;
+        let c1 = index("c1", &c1)?;
+        let c2 = index("c2", &c2)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::C3x(c0, c1, c2, target))
     }
 
     /// 3-controlled √X `c3sqrtx(c0, c1, c2, target)`.
     fn c3sqrtx(
         slf: PyRefMut<'_, Self>,
-        c0: usize,
-        c1: usize,
-        c2: usize,
-        target: usize,
+        c0: Index,
+        c1: Index,
+        c2: Index,
+        target: Index,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let c0 = index("c0", &c0)?;
+        let c1 = index("c1", &c1)?;
+        let c2 = index("c2", &c2)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::C3sqrtx(c0, c1, c2, target))
     }
 
     /// 4-controlled X `c4x(c0, c1, c2, c3, target)`.
     fn c4x(
         slf: PyRefMut<'_, Self>,
-        c0: usize,
-        c1: usize,
-        c2: usize,
-        c3: usize,
-        target: usize,
+        c0: Index,
+        c1: Index,
+        c2: Index,
+        c3: Index,
+        target: Index,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let c0 = index("c0", &c0)?;
+        let c1 = index("c1", &c1)?;
+        let c2 = index("c2", &c2)?;
+        let c3 = index("c3", &c3)?;
+        let target = index("target", &target)?;
         push(slf, GateInstruction::C4x(c0, c1, c2, c3, target))
     }
 
@@ -911,13 +1028,16 @@ impl Circuit {
     #[pyo3(signature = (qubits=None))]
     fn barrier(
         slf: PyRefMut<'_, Self>,
-        qubits: Option<Vec<usize>>,
+        qubits: Option<Vec<Index>>,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        let qubits = indices("qubits", qubits)?;
         push(slf, GateInstruction::Barrier(qubits.unwrap_or_default()))
     }
 
     /// Measure `qubit` into classical bit `cbit`.
-    fn measure(slf: PyRefMut<'_, Self>, qubit: usize, cbit: usize) -> PyResult<PyRefMut<'_, Self>> {
+    fn measure(slf: PyRefMut<'_, Self>, qubit: Index, cbit: Index) -> PyResult<PyRefMut<'_, Self>> {
+        let qubit = index("qubit", &qubit)?;
+        let cbit = index("cbit", &cbit)?;
         push(slf, GateInstruction::Measure { qubit, cbit })
     }
 
@@ -947,17 +1067,19 @@ impl Circuit {
     /// assert repr(qc) == "Circuit(num_qubits=3, num_params=0, gates=5)"
     /// ```
     ///
-    /// Raises `ValueError`, leaving the circuit unchanged, when `qubits` does
-    /// not give one distinct qubit of this circuit per qubit of `other`, when
-    /// an instruction acts on a qubit this circuit has measured, or when
-    /// `other` names a parameter differently; `TypeError` when `other` is not
-    /// a `Circuit`.
+    /// Raises `ValueError`, leaving the circuit unchanged, when an integer of
+    /// `qubits` is negative or larger than a `usize` holds (named by its
+    /// position, `qubits[1]`), when `qubits` does not give one distinct qubit
+    /// of this circuit per qubit of `other`, when an instruction acts on a
+    /// qubit this circuit has measured, or when `other` names a parameter
+    /// differently; `TypeError` when `other` is not a `Circuit`.
     #[pyo3(signature = (other, qubits = None))]
     fn compose<'py>(
         slf: &Bound<'py, Self>,
         other: &Bound<'py, Circuit>,
-        qubits: Option<Vec<usize>>,
+        qubits: Option<Vec<Index>>,
     ) -> PyResult<Bound<'py, Self>> {
+        let qubits = indices("qubits", qubits)?;
         // `qc.compose(qc)` would borrow the same object twice: copy it first.
         // A circuit a call in progress holds (an argument's `__index__` that
         // composes it) raises `RuntimeError` instead of panicking.
@@ -1077,7 +1199,8 @@ impl Circuit {
     /// * `ascii` — text only: draw with plain ASCII (`-`, `|`, `+`, `*`, `pi`)
     ///   for terminals and logs without Unicode.
     /// * `fold` — text only: wrap into pages at most this many characters wide
-    ///   (default 80); `None` never wraps.
+    ///   (default 80), an integer from 0 to the largest `usize` (another one
+    ///   raises `ValueError`); `None` never wraps.
     ///
     /// Angles show as the circuit holds them: a free parameter by its name
     /// ([`param_names`](Circuit::param_names)), an expression as written, a
@@ -1090,10 +1213,11 @@ impl Circuit {
     /// open("bell.svg", "w").write(qc.draw("svg"))
     /// ```
     #[pyo3(
-        signature = (output="text", *, ascii=false, fold=Some(80)),
+        signature = (output="text", *, ascii=false, fold=Some(UnsignedArg::of(80))),
         text_signature = "($self, output='text', *, ascii=False, fold=80)"
     )]
-    fn draw(&self, output: &str, ascii: bool, fold: Option<usize>) -> PyResult<String> {
+    fn draw(&self, output: &str, ascii: bool, fold: Option<Index>) -> PyResult<String> {
+        let fold = fold.map(|fold| index("fold", &fold)).transpose()?;
         match output {
             "text" => Ok(self.inner.draw_text(TextOptions { ascii, fold })),
             "svg" => Ok(self.inner.draw_svg()),
@@ -1139,7 +1263,8 @@ impl Circuit {
 ///   `False` when the surrounding circuit already handles bit order.
 ///
 /// Raises `ValueError` above 2827 qubits: the gate count grows quadratically,
-/// and 2827 is the largest QFT the OpenQASM importers read back.
+/// and 2827 is the largest QFT the OpenQASM importers read back. A negative
+/// `num_qubits` raises `ValueError` too, and a `bool` `TypeError`.
 ///
 /// ```python
 /// import polypus
@@ -1150,7 +1275,8 @@ impl Circuit {
 /// ```
 #[pyfunction]
 #[pyo3(signature = (num_qubits, inverse = false, swaps = true))]
-pub fn qft(py: Python<'_>, num_qubits: usize, inverse: bool, swaps: bool) -> PyResult<Circuit> {
+pub fn qft(py: Python<'_>, num_qubits: Index, inverse: bool, swaps: bool) -> PyResult<Circuit> {
+    let num_qubits = index("num_qubits", &num_qubits)?;
     let inner = py
         .detach(|| polypus_circuit::templates::qft_with_options(num_qubits, inverse, swaps))
         .map_err(to_py_err)?;
@@ -1177,7 +1303,9 @@ pub fn qft(py: Python<'_>, num_qubits: usize, inverse: bool, swaps: bool) -> PyR
 /// exports up to 16 bits, beyond which the text passes 32 MiB. Raises
 /// `ValueError` for a `modulus` below 3 or above 24 bits, an `a` that is not
 /// between 1 and `modulus - 1` or shares a factor with `modulus` (that factor
-/// already divides it), and a `counting_qubits` not between 1 and `2n`.
+/// already divides it), and a `counting_qubits` not between 1 and `2n`. A
+/// negative `a`, `modulus` or `counting_qubits`, or one larger than its type
+/// holds, raises `ValueError` too, naming it; a `bool` raises `TypeError`.
 ///
 /// ```python
 /// import polypus
@@ -1194,10 +1322,15 @@ pub fn qft(py: Python<'_>, num_qubits: usize, inverse: bool, swaps: bool) -> PyR
 #[pyo3(signature = (a, modulus, counting_qubits = None))]
 pub fn shor_order_finding(
     py: Python<'_>,
-    a: u64,
-    modulus: u64,
-    counting_qubits: Option<usize>,
+    a: UnsignedArg<u64>,
+    modulus: UnsignedArg<u64>,
+    counting_qubits: Option<Index>,
 ) -> PyResult<Circuit> {
+    let a = builder_integer("a", &a, u64::MAX)?;
+    let modulus = builder_integer("modulus", &modulus, u64::MAX)?;
+    let counting_qubits = counting_qubits
+        .map(|counting_qubits| index("counting_qubits", &counting_qubits))
+        .transpose()?;
     let inner = py
         .detach(|| polypus_circuit::templates::shor_order_finding(a, modulus, counting_qubits))
         .map_err(to_py_err)?;

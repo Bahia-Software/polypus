@@ -17,6 +17,53 @@ use polypus_observable::{IsingObservable, QuboObservable};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use super::extract::{builder_integer, UnsignedArg};
+
+/// `num_vars` or an index as Python passes it: read the way the binding reads
+/// every integer (contract C-11, **Builder integers**), a `bool` or another
+/// type being a `TypeError` as the arguments are read.
+type Index = UnsignedArg<usize>;
+
+/// `num_vars` within a `usize`, or a plain `ValueError` naming it and the
+/// value, as the observables' other checks raise.
+fn num_vars(value: &Index) -> PyResult<usize> {
+    builder_integer("num_vars", value, usize::MAX)
+}
+
+/// The `(index, coefficient)` entries of `name` (`linear`, `fields`), each
+/// index within a `usize` or a plain `ValueError` naming it by its position
+/// (`linear[0][0]`).
+fn single_terms(name: &str, terms: Option<Vec<(Index, f64)>>) -> PyResult<Vec<(usize, f64)>> {
+    terms
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(position, (i, coefficient))| {
+            let i = builder_integer(&format!("{name}[{position}][0]"), i, usize::MAX)?;
+            Ok((i, *coefficient))
+        })
+        .collect()
+}
+
+/// The `(i, j, weight)` entries of `name` (`quadratic`, `couplings`), each
+/// index within a `usize` or a plain `ValueError` naming it by its position
+/// (`quadratic[2][1]`).
+fn pair_terms(
+    name: &str,
+    terms: Option<Vec<(Index, Index, f64)>>,
+) -> PyResult<Vec<(usize, usize, f64)>> {
+    terms
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(position, (i, j, weight))| {
+            let i = builder_integer(&format!("{name}[{position}][0]"), i, usize::MAX)?;
+            let j = builder_integer(&format!("{name}[{position}][1]"), j, usize::MAX)?;
+            Ok((i, j, *weight))
+        })
+        .collect()
+}
+
 /// A QUBO cost `f(x) = Σ_i linear[i]·x_i + Σ_(i,j) w·x_i·x_j + constant`, times
 /// `scale`, over bits `x_i ∈ {0, 1}`.
 ///
@@ -24,15 +71,18 @@ use pyo3::prelude::*;
 /// problem. Bit ordering matches the simulator/Qiskit read-out (MSB left; the
 /// right-most bit is variable 0).
 ///
-/// Raises `ValueError` at construction when `num_vars` is 0, an index is out
-/// of range, a quadratic term names one variable twice (fold `(i, i)` into
-/// `linear`, since `x_i² = x_i`), a coefficient, `constant` or `scale` is not
+/// Raises `ValueError` at construction when `num_vars` is not between 1 and
+/// the largest `usize`, an index is out of range (a negative one, or one
+/// larger than a `usize` holds, is named by its position, `linear[0][0]`), a
+/// quadratic term names one variable twice (fold `(i, i)` into `linear`, since
+/// `x_i² = x_i`), a coefficient, `constant` or `scale` is not
 /// finite, or `(|constant| + Σ|linear| + Σ|quadratic|)·|scale|` exceeds
 /// `sys.float_info.max / 2**65` (about 4.9e288). That bound keeps every value
 /// and every count-weighted mean finite. The sums run over the entries as
 /// given, before repeated ones accumulate. During `train`, counts of one
 /// candidate that add up to more than `2**64 - 1` raise
-/// `polypus.EvaluationError`.
+/// `polypus.EvaluationError`. A `bool` as `num_vars` or an index raises
+/// `TypeError` (contract C-11, **Builder integers**).
 #[pyclass(module = "polypus", name = "Qubo", frozen)]
 pub struct Qubo {
     pub(crate) inner: Arc<QuboObservable>,
@@ -49,20 +99,17 @@ impl Qubo {
     #[new]
     #[pyo3(signature = (num_vars, linear=None, quadratic=None, constant=0.0, scale=1.0))]
     fn new(
-        num_vars: usize,
-        linear: Option<Vec<(usize, f64)>>,
-        quadratic: Option<Vec<(usize, usize, f64)>>,
+        num_vars: Index,
+        linear: Option<Vec<(Index, f64)>>,
+        quadratic: Option<Vec<(Index, Index, f64)>>,
         constant: f64,
         scale: f64,
     ) -> PyResult<Self> {
-        let inner = QuboObservable::new(
-            num_vars,
-            linear.unwrap_or_default(),
-            quadratic.unwrap_or_default(),
-            constant,
-            scale,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let num_vars = self::num_vars(&num_vars)?;
+        let linear = single_terms("linear", linear)?;
+        let quadratic = pair_terms("quadratic", quadratic)?;
+        let inner = QuboObservable::new(num_vars, linear, quadratic, constant, scale)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -104,13 +151,16 @@ impl Qubo {
 /// `J·z_i·z_j = J - 2J·x_i - 2J·x_j + 4J·x_i·x_j`), and the bound of `Qubo`
 /// applies to that QUBO: each field `h` adds up to `3·|h|` to its
 /// `Σ|c|·|scale|`, and each coupling `J` up to `9·|J|`. Raises `ValueError`
-/// at construction when `num_vars` is 0, an index is out of range, a field,
-/// coupling, `constant` or `scale` is not finite, an expanded coefficient
-/// overflows (`-2h`, `-2J`, `4J`, or the constant once the fields and
-/// couplings are folded into it), or the expanded QUBO's `Σ|c|·|scale|` exceeds
-/// `sys.float_info.max / 2**65` (about 4.9e288). During `train`, counts of
-/// one candidate that add up to more than `2**64 - 1` raise
-/// `polypus.EvaluationError`.
+/// at construction when `num_vars` is not between 1 and the largest `usize`, an
+/// index is out of range (a negative one, or one larger than a `usize` holds,
+/// is named by its position, `fields[0][0]`), a field, coupling, `constant`
+/// or `scale` is not finite, an expanded coefficient overflows (`-2h`, `-2J`,
+/// `4J`, or the constant once the fields and couplings are folded into it),
+/// or the expanded QUBO's `Σ|c|·|scale|` exceeds `sys.float_info.max / 2**65`
+/// (about 4.9e288). During `train`, counts of one candidate that add up to
+/// more than `2**64 - 1` raise `polypus.EvaluationError`. A `bool` as
+/// `num_vars` or an index raises `TypeError` (contract C-11, **Builder
+/// integers**).
 #[pyclass(module = "polypus", name = "Ising", frozen)]
 pub struct Ising {
     pub(crate) inner: Arc<IsingObservable>,
@@ -126,20 +176,17 @@ impl Ising {
     #[new]
     #[pyo3(signature = (num_vars, fields=None, couplings=None, constant=0.0, scale=1.0))]
     fn new(
-        num_vars: usize,
-        fields: Option<Vec<(usize, f64)>>,
-        couplings: Option<Vec<(usize, usize, f64)>>,
+        num_vars: Index,
+        fields: Option<Vec<(Index, f64)>>,
+        couplings: Option<Vec<(Index, Index, f64)>>,
         constant: f64,
         scale: f64,
     ) -> PyResult<Self> {
-        let inner = IsingObservable::new(
-            num_vars,
-            fields.unwrap_or_default(),
-            couplings.unwrap_or_default(),
-            constant,
-            scale,
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let num_vars = self::num_vars(&num_vars)?;
+        let fields = single_terms("fields", fields)?;
+        let couplings = pair_terms("couplings", couplings)?;
+        let inner = IsingObservable::new(num_vars, fields, couplings, constant, scale)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
             inner: Arc::new(inner),
         })

@@ -171,7 +171,8 @@ class TestAdamOptions:
     def test_negative_counts_are_rejected_at_construction(self, kwargs):
         import polypus
 
-        with pytest.raises(OverflowError):
+        (name,) = kwargs
+        with pytest.raises(polypus.ConfigurationError, match=f"^{name} must be"):
             polypus.Adam(**kwargs)
 
     @pytest.mark.parametrize("rule", ["Adam", "MOMENTUM", "nesterov", ""])
