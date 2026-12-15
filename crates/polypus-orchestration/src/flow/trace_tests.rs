@@ -108,10 +108,13 @@ fn run_train(
         dimensions: 2,
         seed: 7,
         initial_point: None,
+        bounds: None,
         final_shots,
         observer,
         errors: OracleErrorSlot::new(),
         trace,
+        stop: None,
+        minimize: false,
     };
     // `OracleError` does not implement `Debug`, so match rather than `.expect`.
     match Scheduler::ephemeral(resources).run(flow) {
@@ -225,10 +228,13 @@ fn run_failing<F: OracleFactory>(
         dimensions: 2,
         seed: 7,
         initial_point: None,
+        bounds: None,
         final_shots: None,
         observer: None,
         errors: OracleErrorSlot::new(),
         trace,
+        stop: None,
+        minimize: false,
     };
     let error = match Scheduler::ephemeral(resources).run(flow) {
         Err(OracleError::Evaluation(err)) => format!("{err:?}"),
@@ -334,10 +340,13 @@ fn trace_off_installs_nothing() {
             dimensions: 2,
             seed: 7,
             initial_point: None,
+            bounds: None,
             final_shots: None,
             observer: None,
             errors: OracleErrorSlot::new(),
             trace,
+            stop: None,
+            minimize: false,
         };
         assert!(Scheduler::ephemeral(resources).run(flow).is_ok());
         let built_with = seen.lock().unwrap().take().unwrap();

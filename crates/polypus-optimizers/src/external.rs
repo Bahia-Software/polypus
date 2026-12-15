@@ -10,6 +10,7 @@
 //! nothing of Python: [`AskTell`] is a plain Rust trait, and any Rust optimizer
 //! can implement it too.
 
+use crate::bounds::Bounds;
 use crate::error::OptimizerError;
 use crate::objective::EvaluationOracle;
 use crate::observer::{IterationObserver, IterationReport};
@@ -79,9 +80,19 @@ pub trait AskTell: Send + Sync {
 /// [`IterationObserver`], which sees each batch once
 /// it is told and stops the run without another `ask`.
 ///
+/// # Bounds
+///
+/// With [`parameter_bounds`](AlgorithmExternalArgs::parameter_bounds), each
+/// asked candidate is brought into the box before it is scored (wrapped or
+/// clamped, as the box's [`BoundsMode`](crate::BoundsMode) says), so the
+/// oracle only sees points inside it and `best_params` is the point scored.
+/// `tell` still gets the batch as asked, with the values of the points
+/// scored for it, its images in the box.
+///
 /// # Errors
 ///
-/// - Before any `ask`: `max_evaluations` and `dimensions` must be at least 1
+/// - Before any `ask`: `max_evaluations` and `dimensions` must be at least 1,
+///   and `parameter_bounds`, when given, one interval per dimension
 ///   ([`OptimizerError::InvalidConfig`]).
 /// - A row that is not `dimensions` finite values:
 ///   [`OptimizerError::InvalidCandidate`], naming the row and the batch;
@@ -138,6 +149,7 @@ pub trait AskTell: Send + Sync {
 ///         optimizer: Box::new(Bracket { centre: 0.0, width: 2.0 }),
 ///         max_evaluations: 300,
 ///         dimensions: 1,
+///         parameter_bounds: None,
 ///     })
 ///     .expect("valid arguments optimize successfully");
 ///
@@ -154,7 +166,8 @@ pub struct AlgorithmExternal;
 ///
 /// Checked before the first `ask`, each violation an
 /// [`OptimizerError::InvalidConfig`] naming the parameter, in this order:
-/// `max_evaluations >= 1`, `dimensions >= 1`.
+/// `max_evaluations >= 1`, `dimensions >= 1`, and `parameter_bounds`, when
+/// given, one interval per dimension.
 pub struct AlgorithmExternalArgs {
     /// Maps parameter vectors to fitness values (higher is better).
     pub oracle: Box<dyn EvaluationOracle>,
@@ -167,6 +180,10 @@ pub struct AlgorithmExternalArgs {
     /// Number of parameters: every candidate must have exactly this many
     /// values.
     pub dimensions: u32,
+    /// Optional per-parameter box the scored points are brought into (see
+    /// [Bounds](AlgorithmExternal#bounds)). `None` scores the asked points as
+    /// they are.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 impl AlgorithmExternal {
@@ -194,8 +211,13 @@ impl AlgorithmExternal {
     pub fn check_preconditions(
         max_evaluations: u64,
         dimensions: u32,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
-        validate(max_evaluations, dimensions)
+        validate(max_evaluations, dimensions)?;
+        match parameter_bounds {
+            Some(bounds) => bounds.check_dimensions(dimensions as usize),
+            None => Ok(()),
+        }
     }
 
     fn run(
@@ -207,8 +229,9 @@ impl AlgorithmExternal {
             mut optimizer,
             max_evaluations,
             dimensions,
+            parameter_bounds,
         } = args;
-        Self::check_preconditions(max_evaluations, dimensions)?;
+        Self::check_preconditions(max_evaluations, dimensions, parameter_bounds.as_ref())?;
         let dims = dimensions as usize;
 
         let mut best = BestMeasured::new();
@@ -268,10 +291,18 @@ impl AlgorithmExternal {
                 break;
             }
             check_candidates(&batch, dims, batch_index)?;
-            // ── 3. One oracle call for the whole batch ──────────────────────
-            let values = oracle.evaluate_batch(&batch);
-            check_oracle_len(batch.len(), values.len())?;
-            for (candidate, &value) in batch.iter().zip(&values) {
+            // ── 3. One oracle call for the whole batch (in the box) ─────────
+            let scored = parameter_bounds.as_ref().map(|bounds| {
+                let mut scored = batch.clone();
+                for candidate in &mut scored {
+                    bounds.apply(candidate);
+                }
+                scored
+            });
+            let points = scored.as_ref().unwrap_or(&batch);
+            let values = oracle.evaluate_batch(points);
+            check_oracle_len(points.len(), values.len())?;
+            for (candidate, &value) in points.iter().zip(&values) {
                 best.offer(candidate, value);
             }
             fitness_history.push(best.value());

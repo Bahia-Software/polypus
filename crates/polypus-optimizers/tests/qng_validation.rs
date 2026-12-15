@@ -55,6 +55,7 @@ fn valid_args() -> AlgorithmQNGArgs {
         tikhonov_reg: 1e-3,
         seed: Some(42),
         initial_point: None,
+        parameter_bounds: None,
     }
 }
 

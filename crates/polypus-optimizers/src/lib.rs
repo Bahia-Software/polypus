@@ -89,6 +89,7 @@
 //!         initial_point: None,
 //!         mutation_factor: None,
 //!         crossover_rate: None,
+//!         parameter_bounds: None,
 //!     })
 //!     .expect("valid arguments optimize successfully");
 //!
@@ -100,6 +101,7 @@
 //! ```
 
 pub mod adam;
+pub mod bounds;
 pub mod cmaes;
 pub mod differential_evolution;
 pub mod error;
@@ -119,6 +121,7 @@ mod shade;
 mod util;
 
 pub use adam::{AdamRule, AlgorithmAdam, AlgorithmAdamArgs};
+pub use bounds::{Bounds, BoundsMode};
 pub use cmaes::{AlgorithmCmaEs, AlgorithmCmaEsArgs, CmaEsBatchSchedule};
 pub use differential_evolution::{
     AlgorithmDifferentialEvolution, AlgorithmDifferentialEvolutionArgs, DeStrategy,

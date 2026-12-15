@@ -1349,7 +1349,7 @@ impl Model {
         })?;
         // The optimizer and its point, then `final_shots` and `callback`, in
         // `train`'s order (C-5).
-        validate_method(method, dimensions, initial_point.as_deref())?;
+        validate_method(method, dimensions, initial_point.as_deref(), None)?;
         let final_shots = validate_final_shots(final_shots.as_ref())?;
         let callback = validate_callback(callback.as_ref())?;
         let backend = resolve_backend(backend, infrastructure);
@@ -1442,9 +1442,12 @@ impl Model {
             seed: effective_seed,
             errors: errors.clone(),
             initial_point,
+            bounds: None,
             final_shots,
             observer: training_observer(callback, &errors, &effective_id),
             trace: None,
+            stop: None,
+            minimize: false,
         };
         // GIL released for the run, as in `train`; the interrupt token keeps
         // Ctrl+C prompt between waves. The backend is created, run, closed and

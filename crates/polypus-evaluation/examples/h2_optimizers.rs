@@ -491,10 +491,13 @@ fn training_flow<F: OracleFactory>(
         dimensions,
         seed,
         initial_point: None,
+        bounds: None,
         final_shots: Some(FINAL_SHOTS),
         observer: Some(observer),
         errors: OracleErrorSlot::new(),
         trace: None,
+        stop: None,
+        minimize: false,
     }
 }
 

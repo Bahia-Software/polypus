@@ -30,7 +30,10 @@ from . import (
     Qubo,
     RunResult,
     SampleCost,
+    StopCriteria,
     TrainResult,
+    _Bounds,
+    _BoundsMode,
     _FloatVector,
     _Method,
     _Options,
@@ -556,6 +559,10 @@ def train(
     final_shots: Optional[SupportsIndex] = None,
     callback: Optional[_TrainCallback] = None,
     target: Optional[_Target] = None,
+    bounds: Optional[_Bounds] = None,
+    bounds_mode: _BoundsMode = "wrap",
+    stop: Optional[StopCriteria] = None,
+    minimize: bool = False,
 ) -> TrainResult: ...
 def predict(
     feature_map: QuantumCircuit,

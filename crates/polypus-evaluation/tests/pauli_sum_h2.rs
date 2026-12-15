@@ -309,10 +309,13 @@ fn de_trains_h2_to_within_three_sigma_of_fci() {
         dimensions: 1,
         seed: 531,
         initial_point: None,
+        bounds: None,
         final_shots: Some(SHOTS),
         observer: None,
         errors: OracleErrorSlot::new(),
         trace: None,
+        stop: None,
+        minimize: false,
     };
     // `OracleError` does not implement `Debug`, so match rather than `.expect`.
     let outcome = match Scheduler::ephemeral(resources).run(flow) {
@@ -508,10 +511,13 @@ fn adam_trains_h2_with_the_parameter_shift_gradient() {
         dimensions: 1,
         seed: 536,
         initial_point: Some(vec![start]),
+        bounds: None,
         final_shots: None,
         observer: None,
         errors: OracleErrorSlot::new(),
         trace: None,
+        stop: None,
+        minimize: false,
     };
     let outcome = match Scheduler::ephemeral(resources).run(flow) {
         Ok(outcome) => outcome,
