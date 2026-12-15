@@ -140,6 +140,7 @@ fn native_training_reaches_perfect_train_accuracy() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         })
         .expect("DE optimizes successfully");
 

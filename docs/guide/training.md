@@ -40,6 +40,8 @@ Optimizers **maximise** the fitness. For a minimisation problem, return the nega
 | `final_shots` | Optional shots per circuit for one last batch that re-evaluates the best candidates after the optimizer stops: an integer `>= 1`. See [Final re-evaluation](#final-re-evaluation). |
 | `callback` | Keyword-only. Optional callable, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run. See [Watching and stopping a run](#watching-and-stopping-a-run). |
 | `trace` | Keyword-only. Optional path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12). See [Tracing the calls of a run](#tracing-the-calls-of-a-run). |
+| `bounds` | Keyword-only. Optional box the search stays in: one `(lower, upper)` pair per dimension. See [Bounds](#bounds). |
+| `bounds_mode` | Keyword-only. `"wrap"` (default) or `"clip"`: what happens at an edge of `bounds`. See [Bounds](#bounds). |
 
 Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or without a `callback`. An exception raised by `expectation_function`, by the `ask()` or `tell()` of an [external optimizer](#external-optimizers), or by a `callback`, propagates as itself.
 
@@ -129,7 +131,7 @@ More, smaller batches mean more sequential rounds: with several QPUs, an L-SHADE
 polypus.PSO(
     generations=100,
     population_size=50,
-    bounds=(-math.pi, math.pi),
+    bounds=None,  # reads (-π, π); see Bounds
     inertia_weight=0.5,
     cognitive_weight=1.0,
     social_weight=1.0,
@@ -144,7 +146,7 @@ polypus.PSO(
 polypus.QNG(
     variance_function,
     max_iters=100,
-    bounds=(-math.pi, math.pi),
+    bounds=None,  # reads (-π, π); see Bounds
     learning_rate=0.1,
     finite_difference_step=0.1,
     tikhonov_reg=0.05,
@@ -195,7 +197,7 @@ polypus.Adam(
     beta1=0.9,
     beta2=0.999,
     epsilon=1e-8,
-    bounds=(-math.pi, math.pi),
+    bounds=None,  # reads (-π, π); see Bounds
     tolerance=0.01,
     patience=20,
     finite_difference_step=0.2,
@@ -219,7 +221,7 @@ Any other `rule` raises `ValueError`.
 | `learning_rate` | Step size, finite and `> 0`. The default `0.1` is sized for rotation angles in radians rather than network weights, so it is larger than deep learning's usual `0.001`. With `"momentum"`, tune it to the scale of the cost |
 | `beta1`, `beta2` | Decay of the running averages of the gradient and of its square, in `[0, 1)`. With `"momentum"`, `beta1` is the momentum and `beta2` is unused |
 | `epsilon` | Added to the denominator for numerical stability, finite and `> 0`. Unused by `"momentum"` |
-| `bounds` | Range the initial parameters are drawn from, finite with `lower < upper`. The run itself is not confined to it, and the parameters are not wrapped into `[0, 2π)` |
+| `bounds` | Range the initial parameters are drawn from, finite with `lower < upper`; unset, it reads `(-π, π)`. The run itself is not confined to it, and the parameters are not wrapped into `[0, 2π)`. To confine it, pass the per-parameter `bounds` of [Bounds](#bounds) to `train` instead |
 | `tolerance`, `patience` | The run ends when its best fitness improves by less than `tolerance` over its last `patience` iterations, as with DE. `patience` is at least 1 |
 | `finite_difference_step` | Step of the central difference, in radians, finite and `> 0` |
 | `rule` | `"adam"` or `"momentum"`, above |
@@ -266,7 +268,7 @@ A run has three parts:
 | `stability_constant` | Spall's `A`, finite and `>= 0`: a larger value slows the decay of the early steps without changing the first. It comes after `seed` in the positional order |
 | `eval_interval` | Iterations between measurements of θ, at least 1 |
 
-θ₀ is drawn uniformly from `[0, 2π)`, since SPSA takes no `bounds`, or is `initial_point`; the parameters are not wrapped afterwards. The run always makes `max_iters` iterations and reports `converged=False`, as QNG does: there is no early stop. It sends `2 + max_iters` batches and `50 + 2 × resamplings × max_iters` circuits plus one per measurement of θ, the final one included, 666 with the defaults. Invalid settings raise `ValueError` when `train` starts, before any circuit runs.
+θ₀ is `initial_point`, or is drawn uniformly from `[0, 2π)`, or from the box of [Bounds](#bounds); without a box the parameters are not wrapped afterwards. The run always makes `max_iters` iterations and reports `converged=False`, as QNG does: there is no early stop. It sends `2 + max_iters` batches and `50 + 2 × resamplings × max_iters` circuits plus one per measurement of θ, the final one included, 666 with the defaults. Invalid settings raise `ValueError` when `train` starts, before any circuit runs.
 
 **When to prefer SPSA: many parameters, few QPUs.** An Adam iteration is one batch of `2 × dimensions + 1` circuits, 61 for 30 parameters and 401 for 200, which a single QPU runs one after another. An SPSA iteration is 2 circuits whatever the number of parameters. Its estimates are noisier than a finite difference, so it takes many cheap steps where Adam takes few expensive ones.
 
@@ -501,13 +503,15 @@ By default every optimizer starts from random parameters. `initial_point` makes 
 | `Rotosolve` | Starts from it and measures it first: the first batch is the point, then its two neighbours at `±π/2` along the first parameter. It is taken as given; a parameter is wrapped into `[0, 2π)` when a step moves it |
 | `External` | Refuses it with `ValueError` before anything runs: the library chooses its start. Pass the point to `from_optuna` or `from_nevergrad` as their `initial_point`, or as the `x0` of pycma's `CMAEvolutionStrategy` (see [External optimizers](#external-optimizers)) |
 
+With the per-parameter `bounds` of [Bounds](#bounds), every optimizer but `External` treats `initial_point` alike, and the scalar `bounds` above no longer apply: under `"wrap"` the point is wrapped into the box, under `"clip"` a point outside it raises `ConfigurationError` before anything runs.
+
 Without `initial_point`, every optimizer starts as before and a seeded run reproduces exactly. With one, a run reproduces with the same seed and the same point; the result does not echo the point, so keep it with the seed.
 
 CMA-ES keeps its `sigma0`. With the default `π/2`, two standard deviations already span the whole circle, so the first generation explores around the point rather than refining it; to refine around a point, pass a smaller `sigma0` too, such as `0.3`. IPOP restarts start from a new random mean, not from the point.
 
 CMA-ES and QNG never evaluate the point itself. CMA-ES samples around it; QNG estimates the gradient around it, and the first value it keeps is that of the point after one step. Their `best_fitness` can therefore come out below the one the point had in the earlier run.
 
-PSO's default `bounds` are `(-π, π)`, while DE and CMA-ES return points in `[0, 2π)`, so starting PSO from their `best_params` raises `ValueError` as soon as a value passes π. Adam and SPSA never wrap their parameters, and Rotosolve measures its neighbours unwrapped, so their `best_params` can lie outside both ranges. Pass bounds that contain the point, such as `polypus.PSO(bounds=(0, 2 * math.pi))`, or move every value into `[-π, π)` first by adding or subtracting a multiple of 2π: the angles are the same, as DE and CMA-ES assume when they wrap.
+PSO's default `bounds` are `(-π, π)`, while DE and CMA-ES return points in `[0, 2π)`, so starting PSO from their `best_params` raises `ValueError` as soon as a value passes π. Adam and SPSA never wrap their parameters, and Rotosolve measures its neighbours unwrapped, so their `best_params` can lie outside both ranges. Pass bounds that contain the point, such as `polypus.PSO(bounds=(0, 2 * math.pi))`, or move every value into `[-π, π)` first by adding or subtracting a multiple of 2π: the angles are the same, as DE and CMA-ES assume when they wrap. A per-parameter box under `"wrap"`, such as `train(..., bounds=[(0, 2 * math.pi)] * dimensions)`, wraps the point for every optimizer.
 
 **Explore, then refine.** A global search followed by a local refinement from its best point was the most reliable pattern in [Choosing an optimizer](#choosing-an-optimizer): L-SHADE with half of the evaluation budget, then Adam from its `best_params` with the other half. A complete example, QAOA with p = 1 for MaxCut on a 4-node ring:
 
@@ -584,6 +588,34 @@ best = max(runs, key=lambda run: run.best_fitness)
 ```
 
 In the benchmark, three runs raised the worst instance at p = 5, where single runs sometimes ended in a poor optimum, but their mean there was within noise of one run's. With 500 evaluations and on the HEA they did worse, likely because a third of the budget was too short for each run, and starting from L-SHADE had the higher mean in every scenario.
+
+## Bounds
+
+`bounds` confines the search to a box, one `(lower, upper)` pair per dimension, as a list of pairs or a `(dimensions, 2)` NumPy array, in the parameters' own units: radians for rotation angles. Every optimizer takes it, through `train` and `qml.train`, and every circuit the run sends is bound to a point inside it: the random start (drawn uniformly from the box instead of the optimizer's own range), every step, the finite-difference and SPSA probes, Rotosolve's neighbours and the final re-evaluation. An `External` optimizer's candidates are brought into the box before they are scored; the library is told the points it asked for, with the values of their images in the box.
+
+`bounds_mode` says what happens at an edge:
+
+| `bounds_mode` | At an edge | Use it for |
+|---|---|---|
+| `"wrap"` (default) | Each interval is one period: a point past `upper` re-enters at `lower`, distances are the shorter way round, and a finite difference keeps its step. An `initial_point` outside the box is wrapped into it | Angles, with an interval of one period such as `(0, 2π)` or `(-π, π)` |
+| `"clip"` | A point past an edge is moved onto it, so the box is `[lower, upper]`. A finite difference at an edge is one-sided, divided by the step actually taken. An `initial_point` must lie in the box | Physical ranges, or angles restricted to part of the circle |
+
+```python
+import math
+
+# QAOA with p = 3: betas in [0, π), gammas in [0, 2π), each its own period.
+p = 3
+bounds = [(0.0, math.pi)] * p + [(0.0, 2 * math.pi)] * p
+result = polypus.train(qc, polypus.DE(), ..., bounds=bounds)
+```
+
+Some optimizers need more of the box:
+
+- `Rotosolve`'s parameters have period 2π, so under `"wrap"` every interval must span a multiple of 2π, such as `(-π, π)`; any other width raises `ConfigurationError`. Use `"clip"` to keep it within part of the circle.
+- Under `"wrap"`, keep `finite_difference_step` (QNG, Adam) and SPSA's `perturbation` well below half of every interval's width: at half the width the two probes are the same point and the gradient is zero.
+- CMA-ES's `sigma0` is in the parameters' units and does not adapt to the box. Under `"clip"`, a `sigma0` wider than an interval puts many candidates on its edges, so size it to the box.
+
+Without `bounds` every optimizer runs exactly as before, and a seeded run reproduces bit for bit. A run with a box reproduces with the same seed, box and mode. `PSO`, `QNG` and `Adam` also have a scalar `bounds`, one range for every parameter; it reads `(-π, π)` unless set. The per-parameter `bounds` replace it, so passing both raises `ConfigurationError`. A box of the wrong length, `lower >= upper`, a `NaN` or infinite end, a width `upper − lower` that overflows, a pair that is not two values, an unknown `bounds_mode`, and `bounds_mode="clip"` without `bounds` raise `ConfigurationError` before anything runs.
 
 ## Final re-evaluation
 

@@ -115,6 +115,12 @@ _DeStrategy = Literal["rand1bin", "shade", "lshade"]
 # `Adam.rule`: how the gradient becomes a step (bindings/adam.rs). Any other
 # name raises `ValueError`.
 _AdamRule = Literal["adam", "momentum"]
+# `train(bounds=...)`: one `(lower, upper)` pair per dimension, as a sequence
+# of pairs or a `(dimensions, 2)` NumPy array.
+_Bounds = Union[Sequence[Sequence[float]], npt.NDArray[np.floating[Any]]]
+# `train(bounds_mode=...)`: what happens at an edge of the box. Any other name
+# raises `ConfigurationError`.
+_BoundsMode = Literal["wrap", "clip"]
 # `options` of a registry-backed backend: each value a `str` or a list/tuple of
 # `str` (docs/adr/0005-registry-option-values.md).
 _Options = dict[str, Union[str, list[str], tuple[str, ...]]]
@@ -182,7 +188,6 @@ class DE:
 class PSO:
     generations: int
     population_size: int
-    bounds: tuple[float, float]
     inertia_weight: float
     cognitive_weight: float
     social_weight: float
@@ -192,19 +197,22 @@ class PSO:
         cls,
         generations: int = 100,
         population_size: int = 50,
-        # Default `(-pi, pi)` (bindings/pso.rs).
-        bounds: tuple[float, float] = ...,
+        # `None` (unset) reads as `(-pi, pi)` (bindings/pso.rs).
+        bounds: Optional[tuple[float, float]] = None,
         inertia_weight: float = 0.5,
         cognitive_weight: float = 1.0,
         social_weight: float = 1.0,
         tolerance: float = 0.01,
         seed: Optional[int] = None,
     ) -> PSO: ...
+    @property
+    def bounds(self) -> tuple[float, float]: ...
+    @bounds.setter
+    def bounds(self, value: Optional[tuple[float, float]]) -> None: ...
 
 @final
 class QNG:
     max_iters: int
-    bounds: tuple[float, float]
     learning_rate: float
     finite_difference_step: float
     tikhonov_reg: float
@@ -216,13 +224,17 @@ class QNG:
         cls,
         variance_function: Callable[[list[float], int], float],
         max_iters: int = 100,
-        # Default `(-pi, pi)` (bindings/qng.rs).
-        bounds: tuple[float, float] = ...,
+        # `None` (unset) reads as `(-pi, pi)` (bindings/qng.rs).
+        bounds: Optional[tuple[float, float]] = None,
         learning_rate: float = 0.1,
         finite_difference_step: float = 0.1,
         tikhonov_reg: float = 0.05,
         seed: Optional[int] = None,
     ) -> QNG: ...
+    @property
+    def bounds(self) -> tuple[float, float]: ...
+    @bounds.setter
+    def bounds(self, value: Optional[tuple[float, float]]) -> None: ...
 
 @final
 class CMAES:
@@ -253,7 +265,6 @@ class Adam:
     beta1: float
     beta2: float
     epsilon: float
-    bounds: tuple[float, float]
     tolerance: float
     patience: int
     finite_difference_step: float
@@ -266,14 +277,18 @@ class Adam:
         beta1: float = 0.9,
         beta2: float = 0.999,
         epsilon: float = 1e-8,
-        # Default `(-pi, pi)` (bindings/adam.rs).
-        bounds: tuple[float, float] = ...,
+        # `None` (unset) reads as `(-pi, pi)` (bindings/adam.rs).
+        bounds: Optional[tuple[float, float]] = None,
         tolerance: float = 0.01,
         patience: int = 20,
         finite_difference_step: float = 0.2,
         rule: _AdamRule = "adam",
         seed: Optional[int] = None,
     ) -> Adam: ...
+    @property
+    def bounds(self) -> tuple[float, float]: ...
+    @bounds.setter
+    def bounds(self, value: Optional[tuple[float, float]]) -> None: ...
 
 @final
 class SPSA:
@@ -663,6 +678,8 @@ def train(
     callback: Optional[_TrainCallback] = None,
     trace: Optional[Union[str, PathLike[str]]] = None,
     target: Optional[_Target] = None,
+    bounds: Optional[_Bounds] = None,
+    bounds_mode: _BoundsMode = "wrap",
 ) -> TrainResult: ...
 def run_quantum_circuit(
     qc: Union[QuantumCircuit, Circuit, str],

@@ -17,13 +17,14 @@
 //!   step matters (`0.4` works, `0.01` ruins the gradient). `polypus.Adam`
 //!   defaults to a step of `0.2` and a `learning_rate` of `0.1`.
 
+use crate::bounds::Bounds;
 use crate::error::OptimizerError;
 use crate::objective::{EvaluationOracle, GradientOracle};
 use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
 use crate::util::{
-    check_initial_point, check_oracle_len, fitness_stagnated, measure_last_point, BestMeasured,
+    check_oracle_len, check_start, fitness_stagnated, measure_last_point, BestMeasured,
 };
 use rand::{Rng, RngExt};
 use std::fmt;
@@ -136,8 +137,9 @@ impl FromStr for AdamRule {
 /// nor `epsilon`), `patience >= 1` (the stagnation rule compares the best
 /// fitness with `patience` iterations earlier, and `0` would compare an
 /// iteration with itself), `bounds` finite with `lb < ub` (the initial `θ` is
-/// drawn uniformly from it), and `initial_point`, when given, `dimensions`
-/// finite values.
+/// drawn uniformly from it), `parameter_bounds`, when given, one interval per
+/// dimension, and `initial_point`, when given, `dimensions` finite values,
+/// inside the box when `parameter_bounds` clips.
 pub struct AlgorithmAdamArgs {
     /// Maps parameter vectors to fitness values (higher is better). Scores `θ`
     /// once per iteration to track the best solution, unless the gradient
@@ -186,6 +188,16 @@ pub struct AlgorithmAdamArgs {
     /// It is the first `θ` measured, and the first gradient is taken at it.
     /// `None` draws `θ` uniformly from `bounds`.
     pub initial_point: Option<Vec<f64>>,
+    /// Optional per-parameter box (see [`Bounds`]) that replaces `bounds`:
+    /// `θ` is drawn from it and brought back into it after every step;
+    /// `initial_point` is wrapped into it, or must lie in it under
+    /// [`Clip`](crate::BoundsMode::Clip). Give the same box to a
+    /// [`FiniteDifferenceGradient`](crate::FiniteDifferenceGradient)
+    /// ([`with_bounds`](crate::FiniteDifferenceGradient::with_bounds)) so its
+    /// stencil stays in it too; an exact gradient chooses its own circuits.
+    /// `bounds` is still checked. `None` runs exactly as before: `θ` drawn
+    /// from `bounds` and never moved back.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 impl AlgorithmAdam {
@@ -214,8 +226,9 @@ impl AlgorithmAdam {
     /// Check the preconditions of [`AlgorithmAdamArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: the configuration
-    /// listed on [`AlgorithmAdamArgs`], `bounds`, then `initial_point`
-    /// (`dimensions` finite values, inside `bounds` or not). `train` and
+    /// listed on [`AlgorithmAdamArgs`], `bounds`, `parameter_bounds` (one
+    /// interval per dimension), then `initial_point` (`dimensions` finite
+    /// values, inside `bounds` or not, but inside a clipping box). `train` and
     /// `qml.train` call it before any backend exists.
     pub fn check_preconditions(
         max_iters: u32,
@@ -227,6 +240,7 @@ impl AlgorithmAdam {
         bounds: (f64, f64),
         dimensions: u32,
         initial_point: Option<&[f64]>,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         validate(
             max_iters,
@@ -244,7 +258,7 @@ impl AlgorithmAdam {
         if !lb.is_finite() || !ub.is_finite() || lb >= ub {
             return Err(OptimizerError::InvalidBounds { lb, ub });
         }
-        check_initial_point(initial_point, dimensions as usize, None)
+        check_start(initial_point, dimensions as usize, parameter_bounds, None)
     }
 
     fn run_with_rng<R: Rng>(
@@ -267,6 +281,7 @@ impl AlgorithmAdam {
             rule,
             seed: _,
             initial_point,
+            parameter_bounds,
         } = args;
 
         Self::check_preconditions(
@@ -279,6 +294,7 @@ impl AlgorithmAdam {
             bounds,
             dimensions,
             initial_point.as_deref(),
+            parameter_bounds.as_ref(),
         )?;
         let (lb, ub) = bounds;
 
@@ -286,8 +302,14 @@ impl AlgorithmAdam {
         let patience = patience as usize;
         // Draw θ uniformly in [lb, ub), or start at the caller's point: θ is
         // drawn either way, so the RNG stream does not depend on it.
-        let drawn: Vec<f64> = (0..dims).map(|_| rng.random_range(lb..ub)).collect();
+        let drawn: Vec<f64> = match &parameter_bounds {
+            None => (0..dims).map(|_| rng.random_range(lb..ub)).collect(),
+            Some(b) => b.sample(rng),
+        };
         let mut theta = initial_point.unwrap_or(drawn);
+        if let Some(b) = &parameter_bounds {
+            b.apply(&mut theta);
+        }
         let mut m = vec![0.0_f64; dims];
         let mut v = vec![0.0_f64; dims];
         // β₁ᵗ and β₂ᵗ, one product each per iteration rather than `powi`, whose
@@ -355,6 +377,9 @@ impl AlgorithmAdam {
                         theta[i] += m[i];
                     }
                 }
+            }
+            if let Some(b) = &parameter_bounds {
+                b.apply(&mut theta);
             }
 
             // ── 4. Stop when the best fitness stagnates (C-5) ─────────────────

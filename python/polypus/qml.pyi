@@ -31,6 +31,8 @@ from . import (
     RunResult,
     SampleCost,
     TrainResult,
+    _Bounds,
+    _BoundsMode,
     _FloatVector,
     _Method,
     _Options,
@@ -556,6 +558,8 @@ def train(
     final_shots: Optional[SupportsIndex] = None,
     callback: Optional[_TrainCallback] = None,
     target: Optional[_Target] = None,
+    bounds: Optional[_Bounds] = None,
+    bounds_mode: _BoundsMode = "wrap",
 ) -> TrainResult: ...
 def predict(
     feature_map: QuantumCircuit,

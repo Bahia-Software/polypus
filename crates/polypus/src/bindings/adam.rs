@@ -1,6 +1,8 @@
 use polypus_optimizers::{AdamRule, OptimizerError};
 use pyo3::prelude::*;
 
+use super::bounds::DEFAULT_SCALAR_BOUNDS;
+
 /// Adam optimizer configuration: Kingma and Ba's Adam with bias correction,
 /// climbing the fitness along its gradient, or Polyak's heavy-ball momentum
 /// with `rule="momentum"`.
@@ -38,10 +40,8 @@ pub struct Adam {
     /// Defaults to `1e-8`. Unused by `rule="momentum"`.
     #[pyo3(get, set)]
     pub epsilon: f64,
-    /// Range the initial parameters are drawn from, finite with
-    /// `lower < upper`. Defaults to `(-π, π)`. The run is not confined to it.
-    #[pyo3(get, set)]
-    pub bounds: (f64, f64),
+    /// The scalar bounds, `None` until set (see the `bounds` property).
+    pub bounds: Option<(f64, f64)>,
     /// Minimum improvement of the best fitness over the last `patience`
     /// iterations below which the run ends (DE's rule, contract C-5).
     #[pyo3(get, set)]
@@ -79,14 +79,14 @@ fn parse_rule(name: &str) -> PyResult<AdamRule> {
 #[pymethods]
 impl Adam {
     #[new]
-    #[pyo3(signature = (max_iters = 100, learning_rate = 0.1, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8, bounds = (-std::f64::consts::PI, std::f64::consts::PI), tolerance = 0.01, patience = 20, finite_difference_step = 0.2, rule = "adam", seed = None))]
+    #[pyo3(signature = (max_iters = 100, learning_rate = 0.1, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8, bounds = None, tolerance = 0.01, patience = 20, finite_difference_step = 0.2, rule = "adam", seed = None))]
     pub fn new(
         max_iters: u32,
         learning_rate: f64,
         beta1: f64,
         beta2: f64,
         epsilon: f64,
-        bounds: (f64, f64),
+        bounds: Option<(f64, f64)>,
         tolerance: f64,
         patience: u32,
         finite_difference_step: f64,
@@ -128,5 +128,20 @@ impl Adam {
     fn set_rule(&mut self, rule: &str) -> PyResult<()> {
         self.rule = parse_rule(rule)?;
         Ok(())
+    }
+
+    /// Range the initial parameters are drawn from, finite with
+    /// `lower < upper`; the run is not confined to it. Reads `(-π, π)` when
+    /// unset (the default). Setting it, or passing it, makes it explicit:
+    /// `train(bounds=...)` and `qml.train(bounds=...)` then refuse it, since
+    /// their per-parameter bounds replace it.
+    #[getter]
+    fn bounds(&self) -> (f64, f64) {
+        self.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS)
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, bounds: Option<(f64, f64)>) {
+        self.bounds = bounds;
     }
 }
