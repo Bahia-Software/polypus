@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, real_arg, setting, UnsignedArg};
 
 /// Rotosolve optimizer configuration: Ostaszewski, Grant and Benedetti's
 /// closed-form coordinate update, with the value reuse of Nakanishi, Fujii and
@@ -50,7 +50,7 @@ pub struct Rotosolve {
     /// The least improvement of the best measured fitness over a sweep that
     /// counts as progress, in the objective's units, finite and `>= 0`.
     /// Defaults to `0.01`; `0` never stops early.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub tolerance: f64,
     /// Consecutive sweeps without progress that stop the run, an integer up
     /// to 2³² − 1; at least 1, checked when `train` starts. Defaults to 2.
@@ -75,7 +75,7 @@ impl Rotosolve {
     pub(crate) fn new(
         sweeps: UnsignedArg<u32>,
         reevaluate_every: UnsignedArg<u32>,
-        tolerance: f64,
+        #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64,
         patience: UnsignedArg<u32>,
         seed: Option<UnsignedArg<u64>>,
     ) -> PyResult<Self> {
@@ -114,5 +114,10 @@ impl Rotosolve {
     #[setter]
     fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
         assign_optional(&mut self.seed, "seed", seed.as_ref())
+    }
+
+    #[setter]
+    fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
+        self.tolerance = tolerance;
     }
 }

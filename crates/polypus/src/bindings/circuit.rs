@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use super::expr::{self, Operand, ParamExpr};
-use super::extract::{builder_integer, UnsignedArg};
+use super::extract::{builder_integer, real_arg, RealReader, UnsignedArg};
 use crate::infrastructure::{
     active_budget, attach_or, check_statevector_against, InterpreterUnavailable, StatevectorRefusal,
 };
@@ -139,7 +139,9 @@ impl Param {
 }
 
 /// An angle argument: a number (fixed angle), a [`Param`] reference or a
-/// [`ParamExpr`] expression.
+/// [`ParamExpr`] expression. A complex number, Python's or NumPy's, whatever
+/// its imaginary part, is a `TypeError` (`angle is …, a complex number`)
+/// rather than an angle cut to its real part (#637).
 pub(crate) enum AngleArg {
     Fixed(f64),
     Param(usize),
@@ -156,6 +158,10 @@ impl<'a, 'py> FromPyObject<'a, 'py> for AngleArg {
         if let Ok(e) = ob.extract::<PyRef<'_, ParamExpr>>() {
             return Ok(AngleArg::Expr(e.inner.clone()));
         }
+        // Before `float()`, which drops the imaginary part of a NumPy complex
+        // number with a `ComplexWarning` (#637). The parameter's name is not
+        // known here: PyO3 adds it in a note, on Python 3.11 and later.
+        RealReader::new(ob.py())?.refuse_complex(&ob, || "angle".to_string())?;
         if let Ok(v) = ob.extract::<f64>() {
             return Ok(AngleArg::Fixed(v));
         }
@@ -282,7 +288,7 @@ fn push(mut slf: PyRefMut<'_, Circuit>, gate: GateInstruction) -> PyResult<PyRef
 #[pyfunction(signature = (qc, params = None, fusion = true))]
 pub fn statevector<'py>(
     qc: PyRef<'py, Circuit>,
-    params: Option<Vec<f64>>,
+    #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
     fusion: bool,
 ) -> PyResult<Bound<'py, PyArray1<polypus_sim::C64>>> {
     let params = params.unwrap_or_default();
@@ -1119,7 +1125,10 @@ impl Circuit {
     /// than the qubits). It is the same program; `from_qasm2` reads them back
     /// as `barrier()` and `measure_all()`.
     #[pyo3(signature = (params=None))]
-    fn to_qasm2(&self, params: Option<Vec<f64>>) -> PyResult<String> {
+    fn to_qasm2(
+        &self,
+        #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
+    ) -> PyResult<String> {
         self.inner
             .to_qasm2_with_params(&params.unwrap_or_default())
             .map_err(to_py_err)
@@ -1147,7 +1156,11 @@ impl Circuit {
     /// qiskit.qasm3.loads(text)   # needs qiskit-qasm3-import
     /// ```
     #[pyo3(signature = (params=None))]
-    fn to_qasm3(&self, py: Python<'_>, params: Option<Vec<f64>>) -> PyResult<String> {
+    fn to_qasm3(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
+    ) -> PyResult<String> {
         let circuit = &self.inner;
         py.detach(|| match &params {
             None => circuit.to_qasm3(),
@@ -1169,7 +1182,10 @@ impl Circuit {
     /// qir = qc.to_qir()                       # complete LLVM IR module
     /// ```
     #[pyo3(signature = (params=None))]
-    fn to_qir(&self, params: Option<Vec<f64>>) -> PyResult<String> {
+    fn to_qir(
+        &self,
+        #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
+    ) -> PyResult<String> {
         self.inner
             .to_qir_with_params(&params.unwrap_or_default())
             .map_err(to_py_err)
@@ -1182,7 +1198,7 @@ impl Circuit {
     fn to_qir_bitcode<'py>(
         &self,
         py: Python<'py>,
-        params: Option<Vec<f64>>,
+        #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let bitcode = self
             .inner

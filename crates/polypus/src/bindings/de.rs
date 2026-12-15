@@ -1,7 +1,7 @@
 use polypus_optimizers::{AlgorithmDifferentialEvolution, DeStrategy, OptimizerError};
 use pyo3::prelude::*;
 
-use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, real_arg, setting, UnsignedArg};
 
 /// Differential Evolution optimizer configuration.
 ///
@@ -24,7 +24,7 @@ pub struct DE {
     /// `patience` generations below which the run stops early. DE maximises, so
     /// this is a threshold on quality progress in the cost/fitness units, not a
     /// population-spread threshold (contract C-5).
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub tolerance: f64,
     /// Number of generations over which the best-fitness improvement is
     /// measured for the stagnation early stop; no stop can fire before
@@ -81,12 +81,12 @@ impl DE {
     pub(crate) fn new(
         generations: UnsignedArg<u32>,
         population_size: UnsignedArg<u32>,
-        tolerance: f64,
+        #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64,
         patience: UnsignedArg<u32>,
         seed: Option<UnsignedArg<u64>>,
         strategy: &str,
-        mutation_factor: Option<f64>,
-        crossover_rate: Option<f64>,
+        #[pyo3(from_py_with = real_arg::mutation_factor)] mutation_factor: Option<f64>,
+        #[pyo3(from_py_with = real_arg::crossover_rate)] crossover_rate: Option<f64>,
     ) -> PyResult<Self> {
         // The integers' ranges first, in the order of the signature, then the
         // strategy and its rates.
@@ -160,7 +160,10 @@ impl DE {
     }
 
     #[setter]
-    fn set_mutation_factor(&mut self, mutation_factor: Option<f64>) -> PyResult<()> {
+    fn set_mutation_factor(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::mutation_factor)] mutation_factor: Option<f64>,
+    ) -> PyResult<()> {
         check_rates(self.strategy, mutation_factor, self.crossover_rate)?;
         self.mutation_factor = mutation_factor;
         Ok(())
@@ -176,9 +179,17 @@ impl DE {
     }
 
     #[setter]
-    fn set_crossover_rate(&mut self, crossover_rate: Option<f64>) -> PyResult<()> {
+    fn set_crossover_rate(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::crossover_rate)] crossover_rate: Option<f64>,
+    ) -> PyResult<()> {
         check_rates(self.strategy, self.mutation_factor, crossover_rate)?;
         self.crossover_rate = crossover_rate;
         Ok(())
+    }
+
+    #[setter]
+    fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
+        self.tolerance = tolerance;
     }
 }

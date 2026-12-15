@@ -17,7 +17,7 @@ use polypus_observable::{IsingObservable, QuboObservable};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use super::extract::{builder_integer, UnsignedArg};
+use super::extract::{builder_integer, real_arg, UnsignedArg};
 
 /// `num_vars` or an index as Python passes it: read the way the binding reads
 /// every integer (contract C-11, **Builder integers**), a `bool` or another
@@ -79,10 +79,13 @@ fn pair_terms(
 /// finite, or `(|constant| + Σ|linear| + Σ|quadratic|)·|scale|` exceeds
 /// `sys.float_info.max / 2**65` (about 4.9e288). That bound keeps every value
 /// and every count-weighted mean finite. The sums run over the entries as
-/// given, before repeated ones accumulate. During `train`, counts of one
-/// candidate that add up to more than `2**64 - 1` raise
-/// `polypus.EvaluationError`. A `bool` as `num_vars` or an index raises
-/// `TypeError` (contract C-11, **Builder integers**).
+/// given, before repeated ones accumulate. A complex coefficient, `constant`
+/// or `scale`, Python's or NumPy's, whatever its imaginary part, raises
+/// `TypeError` naming its position (`linear[i][1]`, `quadratic[i][2]`,
+/// `matrix[r][c]`). During `train`, counts of one candidate that add up to
+/// more than `2**64 - 1` raise `polypus.EvaluationError`. A `bool` as
+/// `num_vars` or an index raises `TypeError` (contract C-11, **Builder
+/// integers**).
 #[pyclass(module = "polypus", name = "Qubo", frozen)]
 pub struct Qubo {
     pub(crate) inner: Arc<QuboObservable>,
@@ -100,10 +103,10 @@ impl Qubo {
     #[pyo3(signature = (num_vars, linear=None, quadratic=None, constant=0.0, scale=1.0))]
     fn new(
         num_vars: Index,
-        linear: Option<Vec<(Index, f64)>>,
-        quadratic: Option<Vec<(Index, Index, f64)>>,
-        constant: f64,
-        scale: f64,
+        #[pyo3(from_py_with = real_arg::linear)] linear: Option<Vec<(Index, f64)>>,
+        #[pyo3(from_py_with = real_arg::quadratic)] quadratic: Option<Vec<(Index, Index, f64)>>,
+        #[pyo3(from_py_with = real_arg::constant)] constant: f64,
+        #[pyo3(from_py_with = real_arg::scale)] scale: f64,
     ) -> PyResult<Self> {
         let num_vars = self::num_vars(&num_vars)?;
         let linear = single_terms("linear", linear)?;
@@ -122,7 +125,10 @@ impl Qubo {
     /// linear, `Q_ij + Q_ji` quadratic) exceed the bound of the constructor.
     #[staticmethod]
     #[pyo3(signature = (matrix, scale=1.0))]
-    fn from_matrix(matrix: Vec<Vec<f64>>, scale: f64) -> PyResult<Self> {
+    fn from_matrix(
+        #[pyo3(from_py_with = real_arg::matrix)] matrix: Vec<Vec<f64>>,
+        #[pyo3(from_py_with = real_arg::scale)] scale: f64,
+    ) -> PyResult<Self> {
         let inner = QuboObservable::from_matrix(&matrix, scale)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
@@ -157,10 +163,12 @@ impl Qubo {
 /// or `scale` is not finite, an expanded coefficient overflows (`-2h`, `-2J`,
 /// `4J`, or the constant once the fields and couplings are folded into it),
 /// or the expanded QUBO's `Σ|c|·|scale|` exceeds `sys.float_info.max / 2**65`
-/// (about 4.9e288). During `train`, counts of one candidate that add up to
-/// more than `2**64 - 1` raise `polypus.EvaluationError`. A `bool` as
-/// `num_vars` or an index raises `TypeError` (contract C-11, **Builder
-/// integers**).
+/// (about 4.9e288). A complex field, coupling, `constant` or `scale`,
+/// Python's or NumPy's, whatever its imaginary part, raises `TypeError`
+/// naming its position (`fields[i][1]`, `couplings[i][2]`). During `train`,
+/// counts of one candidate that add up to more than `2**64 - 1` raise
+/// `polypus.EvaluationError`. A `bool` as `num_vars` or an index raises
+/// `TypeError` (contract C-11, **Builder integers**).
 #[pyclass(module = "polypus", name = "Ising", frozen)]
 pub struct Ising {
     pub(crate) inner: Arc<IsingObservable>,
@@ -177,10 +185,10 @@ impl Ising {
     #[pyo3(signature = (num_vars, fields=None, couplings=None, constant=0.0, scale=1.0))]
     fn new(
         num_vars: Index,
-        fields: Option<Vec<(Index, f64)>>,
-        couplings: Option<Vec<(Index, Index, f64)>>,
-        constant: f64,
-        scale: f64,
+        #[pyo3(from_py_with = real_arg::fields)] fields: Option<Vec<(Index, f64)>>,
+        #[pyo3(from_py_with = real_arg::couplings)] couplings: Option<Vec<(Index, Index, f64)>>,
+        #[pyo3(from_py_with = real_arg::constant)] constant: f64,
+        #[pyo3(from_py_with = real_arg::scale)] scale: f64,
     ) -> PyResult<Self> {
         let num_vars = self::num_vars(&num_vars)?;
         let fields = single_terms("fields", fields)?;

@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, real_arg, setting, UnsignedArg};
 
 /// CMA-ES optimizer configuration: the covariance matrix adaptation evolution
 /// strategy, with optional IPOP restarts that double the population.
@@ -31,11 +31,11 @@ pub struct CMAES {
     /// Initial step size σ₀ in radians, finite and in `(0, 2π]`; every restart
     /// starts from it again. Defaults to π/2. The spread of each angle stays
     /// within `max(σ₀, π/2)` during the run.
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub sigma0: f64,
     /// Minimum improvement of a run's best fitness over its last `patience`
     /// generations below which the run ends (DE's rule, contract C-5).
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub tolerance: f64,
     /// Generations over which a run's best-fitness improvement is measured,
     /// an integer up to 2³² − 1; at least 1, checked when `train` starts.
@@ -67,8 +67,8 @@ impl CMAES {
     pub(crate) fn new(
         generations: UnsignedArg<u32>,
         population_size: Option<UnsignedArg<u32>>,
-        sigma0: f64,
-        tolerance: f64,
+        #[pyo3(from_py_with = real_arg::sigma0)] sigma0: f64,
+        #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64,
         patience: UnsignedArg<u32>,
         restarts: UnsignedArg<u32>,
         seed: Option<UnsignedArg<u64>>,
@@ -117,5 +117,15 @@ impl CMAES {
     #[setter]
     fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
         assign_optional(&mut self.seed, "seed", seed.as_ref())
+    }
+
+    #[setter]
+    fn set_sigma0(&mut self, #[pyo3(from_py_with = real_arg::sigma0)] sigma0: f64) {
+        self.sigma0 = sigma0;
+    }
+
+    #[setter]
+    fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
+        self.tolerance = tolerance;
     }
 }

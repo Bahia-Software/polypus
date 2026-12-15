@@ -47,7 +47,7 @@ qaoa.measure_all()
 qaoa.to_qasm3()  # rzz(2.0*theta_0) q[0], q[1]; ...
 ```
 
-Expressions follow the same rules as those imported from OpenQASM 3 (contract C-2): a gate method rejects a `NaN` or infinite number, a constant division by zero, and an expression nested more than 64 levels deep with `ValueError`; binding evaluates the expression exactly as written, in binary64 and without reassociation, and raises `ValueError` for a division by zero or a non-finite angle. An expression without parameters (`polypus.pi / 2`) is evaluated when the gate is added. `repr` shows the expression in OpenQASM 3 syntax, with `Param(i)` for each parameter; two expressions compare equal when they are built the same way (`a + b != b + a`). The constants are expressions, not floats: use `math.pi` where a number is needed.
+Expressions follow the same rules as those imported from OpenQASM 3 (contract C-2): a gate method rejects a `NaN` or infinite number, a constant division by zero, and an expression nested more than 64 levels deep with `ValueError`, and a complex number, even a NumPy one with no imaginary part, with `TypeError` (a number given as the angle; a NumPy complex operand of an expression, as in `Param(0) * c`, is not refused yet); binding evaluates the expression exactly as written, in binary64 and without reassociation, and raises `ValueError` for a division by zero or a non-finite angle. An expression without parameters (`polypus.pi / 2`) is evaluated when the gate is added. `repr` shows the expression in OpenQASM 3 syntax, with `Param(i)` for each parameter; two expressions compare equal when they are built the same way (`a + b != b + a`). The constants are expressions, not floats: use `math.pi` where a number is needed.
 
 ### Composing circuits
 
@@ -156,7 +156,7 @@ c2: ═════════════════════════�
 | QIR text (`.ll`) | `qc.to_qir(values)` | `to_qir_with_params(&values)` |
 | QIR bitcode (`.bc`) | `qc.to_qir_bitcode(values)` | `to_qir_bitcode_with_params(&values)` |
 
-`values` binds the parameters and can be omitted for a circuit without them. The OpenQASM 2.0 output uses the standard `qelib1.inc` gate names and is accepted by Qiskit (`QuantumCircuit.from_qasm_str`) and Aer. QIR bitcode needs `llvm-as` in `PATH`, since the textual module is assembled externally; it is stopped after 120 s.
+`values` binds the parameters and can be omitted for a circuit without them; a complex value in it, even a NumPy one with no imaginary part, raises `TypeError` naming its position (`params[1]`), as in `polypus.statevector(qc, params)`. The OpenQASM 2.0 output uses the standard `qelib1.inc` gate names and is accepted by Qiskit (`QuantumCircuit.from_qasm_str`) and Aer. QIR bitcode needs `llvm-as` in `PATH`, since the textual module is assembled externally; it is stopped after 120 s.
 
 ## OpenQASM 2.0 import
 

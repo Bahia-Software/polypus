@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use super::extract::{assign, assign_optional, optional_setting, setting, UnsignedArg};
+use super::extract::{assign, assign_optional, optional_setting, real_arg, setting, UnsignedArg};
 
 /// Particle Swarm Optimization configuration.
 ///
@@ -19,15 +19,15 @@ pub struct PSO {
     /// Particles in the swarm, an integer up to 2³² − 1.
     #[pyo3(get)]
     pub population_size: u32,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub bounds: (f64, f64),
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub inertia_weight: f64,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub cognitive_weight: f64,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub social_weight: f64,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub tolerance: f64,
     /// Optional RNG seed pinned on the optimizer object, `None` or an integer
     /// from 0 to 2⁶⁴ − 1. Consumed by `train`/`qml.train` per the precedence
@@ -48,11 +48,11 @@ impl PSO {
     pub(crate) fn new(
         generations: UnsignedArg<u32>,
         population_size: UnsignedArg<u32>,
-        bounds: (f64, f64),
-        inertia_weight: f64,
-        cognitive_weight: f64,
-        social_weight: f64,
-        tolerance: f64,
+        #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64),
+        #[pyo3(from_py_with = real_arg::inertia_weight)] inertia_weight: f64,
+        #[pyo3(from_py_with = real_arg::cognitive_weight)] cognitive_weight: f64,
+        #[pyo3(from_py_with = real_arg::social_weight)] social_weight: f64,
+        #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64,
         seed: Option<UnsignedArg<u64>>,
     ) -> PyResult<Self> {
         let generations = setting("generations", &generations, u32::MAX)?;
@@ -87,5 +87,39 @@ impl PSO {
     #[setter]
     fn set_seed(&mut self, seed: Option<UnsignedArg<u64>>) -> PyResult<()> {
         assign_optional(&mut self.seed, "seed", seed.as_ref())
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64)) {
+        self.bounds = bounds;
+    }
+
+    #[setter]
+    fn set_inertia_weight(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::inertia_weight)] inertia_weight: f64,
+    ) {
+        self.inertia_weight = inertia_weight;
+    }
+
+    #[setter]
+    fn set_cognitive_weight(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::cognitive_weight)] cognitive_weight: f64,
+    ) {
+        self.cognitive_weight = cognitive_weight;
+    }
+
+    #[setter]
+    fn set_social_weight(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::social_weight)] social_weight: f64,
+    ) {
+        self.social_weight = social_weight;
+    }
+
+    #[setter]
+    fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
+        self.tolerance = tolerance;
     }
 }
