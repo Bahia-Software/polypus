@@ -282,7 +282,8 @@ fn watch_wave<T: Send>(
 #[derive(Debug)]
 pub struct BackendCapabilities {
     /// Most circuits to run concurrently in one wave (native/local: a memory
-    /// budget; CUNQA: `n_qpus`; QMIO: 1).
+    /// budget; CUNQA: `n_qpus`, or `circuits_per_qpu * n_qpus` from
+    /// `capabilities_for`; QMIO: 1).
     pub max_concurrency: usize,
     /// Whether the backend can split one circuit's shots across replicas and
     /// merge them (contract C-3).

@@ -218,9 +218,10 @@ boundary stays out-of-process and explicit; see
   single-core allocation (a common SLURM/container case, or `RAYON_NUM_THREADS=1`),
   where the cap always equals the core count regardless of qubit count and would
   wrongly report one uninterruptible wave for a memory-heavy batch (issue #147's
-  single-thread case). Backends whose cap is static (CUNQA at `n_qpus`, QMIO at 1)
-  do not override it and inherit the default, which delegates to `capabilities()`
-  ignoring the batch, so their behaviour is unchanged.
+  single-thread case). QMIO (cap 1) does not override it and inherits the default,
+  which delegates to `capabilities()` ignoring the batch. CUNQA overrides it with
+  `circuits_per_qpu * n_qpus` and keeps `capabilities()` at `n_qpus`, which sizes
+  QML windows and shot replicas (#437).
   - **`capabilities_for` is fallible, so a Ctrl+C during width-reading is not
     swallowed.** It runs at the top of every `execute` — for training, once per
     generation on the optimizer thread, with the GIL released. `LocalBackend` sizes

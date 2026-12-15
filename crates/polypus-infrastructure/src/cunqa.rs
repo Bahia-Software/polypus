@@ -2,7 +2,10 @@ use crate::attach::{attach_for_cleanup, attach_or, InterpreterUnavailable};
 use crate::error::BackendError;
 use crate::execution_config::AER_SEED_LIMIT;
 use crate::transpiler::{IdentityTranspiler, TranspileOptions, Transpiler};
-use crate::{record_cleanup_failure, BoundCircuit, CallSeeds, QuantumBackend, RunParams};
+use crate::{
+    record_cleanup_failure, BoundCircuit, CallSeeds, CircuitTask, InfrastructureError,
+    QuantumBackend, RunParams,
+};
 use polypus_backend::{shot_groups, stream_seed};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -26,6 +29,10 @@ type ReleaseFn = Box<dyn Fn(Python<'_>) -> PyResult<()> + Send + Sync>;
 
 /// SLURM walltime of the virtual QPUs when the caller does not set one.
 pub const DEFAULT_WALLTIME: &str = "10:00:00";
+
+/// Circuits a wave sends to each QPU when the caller does not set it (#437):
+/// a vQPU queues its jobs, so the second one is ready when the first ends.
+pub const DEFAULT_CIRCUITS_PER_QPU: u32 = 2;
 
 /// A walltime string that is not `HH:MM:SS` (see [`validate_walltime`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,9 +107,10 @@ pub struct CunqaBackend {
     closed: AtomicBool,
     /// Simulation method for CUNQA's simulated QPUs.
     sim_method: String,
-    /// Number of physical QPUs in the allocation. Bounds how many circuits can
-    /// be dispatched per `run_circuits` call (one circuit per QPU).
+    /// Number of QPUs in the allocation.
     n_qpus: u32,
+    /// Circuits a planner wave sends to each QPU, which queues them (#437).
+    circuits_per_qpu: u32,
     /// SLURM walltime the QPUs were raised with (see [`QuantumBackend::walltime`]).
     walltime: Option<Duration>,
     /// Native-circuit transpiler applied before submission. CUNQA's simulated
@@ -115,7 +123,8 @@ pub struct CunqaBackend {
     release: ReleaseFn,
     /// The seed of each call: the run's on the first, then one derived from it
     /// and the call's index (contract C-7). QPU `k` of a call runs with
-    /// [`qpu_seed`]`(call seed, k)`.
+    /// [`qpu_seed`]`(call seed, k)`; a call of more than `n_qpus` circuits
+    /// counts as one per `n_qpus` of them ([`wave_seeds`]).
     seeds: CallSeeds,
 }
 
@@ -144,6 +153,25 @@ fn qpu_seed(call_seed: u64, qpu: usize) -> u64 {
     seed & (AER_SEED_LIMIT - 1)
 }
 
+/// The seeds of a `run_circuits` call of `len` circuits on `n_qpus` QPUs: each
+/// `n_qpus` of them, in order, seeded as a call of its own, circuit `i` of it
+/// with [`qpu_seed`]`(that call's seed, i)`. A wave of `circuits_per_qpu *
+/// n_qpus` circuits thus runs every circuit with the seed it had in the waves
+/// of `n_qpus` it replaces (C-7, #437). Counts at least one call, as a call of
+/// no circuit always did; `None` when the run is unseeded.
+fn wave_seeds(seeds: &CallSeeds, base: Option<u64>, n_qpus: usize, len: usize) -> Option<Vec<u64>> {
+    let n_qpus = n_qpus.max(1);
+    let mut out = base.map(|_| Vec::with_capacity(len));
+    for call in 0..len.div_ceil(n_qpus).max(1) {
+        let seed = seeds.next(base);
+        let chunk = len.saturating_sub(call * n_qpus).min(n_qpus);
+        if let (Some(out), Some(seed)) = (out.as_mut(), seed) {
+            out.extend((0..chunk).map(|i| qpu_seed(seed, i)));
+        }
+    }
+    out
+}
+
 impl CunqaBackend {
     /// The parameters of one call: `config` with the call's seed (C-7).
     fn call_params(&self, config: &RunParams) -> RunParams {
@@ -153,14 +181,15 @@ impl CunqaBackend {
         }
     }
 
-    /// Runs `qcs` on QPUs `qpu_offset..qpu_offset + qcs.len()` of the family,
-    /// the circuit on QPU `k` with seed [`qpu_seed`]`(seed, k)`, `seed` the
-    /// call's (contracts C-1, C-7).
+    /// Runs `qcs` on the family's QPUs from `qpu_offset` on, circuit `i` on
+    /// QPU `(qpu_offset + i) % n_qpus` with `seeds[i]` (contracts C-1, C-7);
+    /// `None` leaves CUNQA unseeded.
     fn submit(
         &self,
         qcs: &[BoundCircuit],
         config: &RunParams,
         qpu_offset: usize,
+        seeds: Option<Vec<u64>>,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
         // An empty batch is a valid request with no results, as on the native
         // backend; do not reach the seal with it.
@@ -200,14 +229,11 @@ impl CunqaBackend {
                 kwargs
                     .set_item("sim_method", &self.sim_method)
                     .map_err(conv)?;
-                // One seed per circuit, the one its QPU runs with (contract C-7,
-                // issue #635), forwarded to each QPU's `run(..., seed=...)` on the
+                // One seed per circuit, the one it runs with (contract C-7,
+                // issue #635), forwarded to its QPU's `run(..., seed=...)` on the
                 // Python side as is; `None` is simply omitted, so CUNQA's own
                 // unseeded default behavior is unchanged.
-                if let Some(seed) = config.seed {
-                    let seeds: Vec<u64> = (0..qcs.len())
-                        .map(|i| qpu_seed(seed, qpu_offset + i))
-                        .collect();
+                if let Some(seeds) = &seeds {
                     kwargs.set_item("seeds", seeds).map_err(conv)?;
                 }
 
@@ -237,7 +263,8 @@ impl QuantumBackend for CunqaBackend {
         qcs: &[BoundCircuit],
         config: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
-        self.submit(qcs, &self.call_params(config), 0)
+        let seeds = wave_seeds(&self.seeds, config.seed, self.n_qpus as usize, qcs.len());
+        self.submit(qcs, config, 0, seeds)
     }
 
     /// The default grouping (one submission per batch size), with each
@@ -260,17 +287,35 @@ impl QuantumBackend for CunqaBackend {
             let qcs: Vec<BoundCircuit> = (0..len).map(|_| qc.duplicate()).collect();
             let mut cfg = params.clone();
             cfg.shots = shots;
-            out.extend(self.submit(&qcs, &cfg, start)?);
+            let seeds = params
+                .seed
+                .map(|seed| (start..start + len).map(|k| qpu_seed(seed, k)).collect());
+            out.extend(self.submit(&qcs, &cfg, start, seeds)?);
         }
         Ok(out)
     }
 
+    /// `n_qpus`: what sizes QML windows and shot replicas, which must not move
+    /// with `circuits_per_qpu`.
     fn capabilities(&self) -> super::BackendCapabilities {
-        // One circuit per QPU per call, so a wave is at most `n_qpus` circuits.
         super::BackendCapabilities {
             max_concurrency: self.n_qpus as usize,
             supports_shot_distribution: true,
         }
+    }
+
+    /// A planner wave: `circuits_per_qpu` circuits on each QPU, which runs
+    /// them one after another (#437). `run_circuits` seeds it as waves of
+    /// `n_qpus` (`wave_seeds`).
+    fn capabilities_for(
+        &self,
+        tasks: &[CircuitTask<'_>],
+    ) -> Result<super::BackendCapabilities, InfrastructureError> {
+        let _ = tasks;
+        Ok(super::BackendCapabilities {
+            max_concurrency: (self.n_qpus as usize).saturating_mul(self.circuits_per_qpu as usize),
+            ..self.capabilities()
+        })
     }
 
     /// CUNQA allocated exactly `n_qpus` QPUs, so a shot-distributing planner paired
@@ -327,13 +372,14 @@ impl CunqaBackend {
         nodes: u32,
         id: &str,
         cores_per_qpu: u32,
+        circuits_per_qpu: u32,
         walltime: &str,
         sim_method: String,
     ) -> Result<Self, BackendError> {
         // Allocating QPUs reserves an HPC (SLURM) allocation — a rare, coarse
         // lifecycle event an operator wants to see at the default level.
         log::info!(
-            "Raising QPUs in CUNQA: n_qpus={n_qpus}, nodes={nodes}, id={id}, cores_per_qpu={cores_per_qpu}, walltime={walltime}"
+            "Raising QPUs in CUNQA: n_qpus={n_qpus}, nodes={nodes}, id={id}, cores_per_qpu={cores_per_qpu}, circuits_per_qpu={circuits_per_qpu}, walltime={walltime}"
         );
         let family = raise_qpus(n_qpus, nodes, id, cores_per_qpu, walltime)?;
         // The edge validated the string; one that does not parse here only loses
@@ -347,6 +393,7 @@ impl CunqaBackend {
             closed: AtomicBool::new(false),
             sim_method,
             n_qpus,
+            circuits_per_qpu,
             walltime,
             transpiler: Box::new(IdentityTranspiler),
             release,
@@ -364,6 +411,7 @@ impl CunqaBackend {
             closed: AtomicBool::new(false),
             sim_method: String::new(),
             n_qpus: 1,
+            circuits_per_qpu: DEFAULT_CIRCUITS_PER_QPU,
             walltime: None,
             transpiler: Box::new(IdentityTranspiler),
             release,
@@ -494,6 +542,47 @@ mod tests {
                 (0..32).map(|qpu| qpu_seed(seed, qpu)).collect();
             assert_eq!(call.len(), 32, "seed {seed}");
         }
+    }
+
+    /// #437: a wave of `k * n_qpus` circuits is seeded as `k` calls of
+    /// `n_qpus` circuits, so no circuit's seed depends on `circuits_per_qpu`
+    /// (C-7).
+    #[test]
+    fn a_wave_draws_one_call_seed_per_n_qpus_circuits() {
+        let chunked = CallSeeds::new();
+        let mut split = Vec::new();
+        for len in [2, 2, 1] {
+            split.extend(wave_seeds(&chunked, Some(42), 2, len).unwrap());
+        }
+        assert_eq!(
+            wave_seeds(&CallSeeds::new(), Some(42), 2, 5).unwrap(),
+            split
+        );
+        let second = stream_seed(42, 1);
+        assert_eq!(split[..3], [42, qpu_seed(42, 1), qpu_seed(second, 0)]);
+        // An unseeded wave counts its calls all the same, and an empty one
+        // counts one, as a call of no circuit always did.
+        let unseeded = CallSeeds::new();
+        assert_eq!(wave_seeds(&unseeded, None, 2, 5), None);
+        assert_eq!(wave_seeds(&unseeded, Some(42), 2, 0), Some(Vec::new()));
+        assert_eq!(unseeded.next(Some(42)), Some(stream_seed(42, 4)));
+    }
+
+    /// #437: only the planner's wave holds `circuits_per_qpu` circuits per QPU;
+    /// the batch-agnostic cap stays `n_qpus`, which sizes QML windows and shot
+    /// replicas.
+    #[test]
+    fn a_wave_holds_circuits_per_qpu_circuits_on_each_qpu() {
+        let mut backend = CunqaBackend::with_releaser(Box::new(|_py| Ok(())));
+        backend.n_qpus = 3;
+        backend.circuits_per_qpu = 2;
+        assert_eq!(backend.capabilities().max_concurrency, 3);
+        assert_eq!(backend.capabilities_for(&[]).unwrap().max_concurrency, 6);
+        backend.circuits_per_qpu = u32::MAX;
+        assert_eq!(
+            backend.capabilities_for(&[]).unwrap().max_concurrency,
+            3 * u32::MAX as usize
+        );
     }
 
     #[test]
@@ -637,7 +726,15 @@ mod tests {
             Err(BackendError::External(boxed)) => boxed.is::<InterpreterUnavailable>(),
             other => panic!("expected External(InterpreterUnavailable), got {other:?}"),
         };
-        let raised = CunqaBackend::new(2, 1, "no-interpreter", 1, DEFAULT_WALLTIME, String::new());
+        let raised = CunqaBackend::new(
+            2,
+            1,
+            "no-interpreter",
+            1,
+            DEFAULT_CIRCUITS_PER_QPU,
+            DEFAULT_WALLTIME,
+            String::new(),
+        );
         assert!(unavailable(raised.map(|_backend| ())));
 
         let backend = CunqaBackend::with_releaser(Box::new(|_py| Ok(())));
