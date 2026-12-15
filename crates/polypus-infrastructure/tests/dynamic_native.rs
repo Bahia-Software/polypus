@@ -169,3 +169,25 @@ fn distributed_dynamic_runs_one_tree_per_batch() {
         .unwrap();
     assert_ne!(again[0], out[0]);
 }
+
+/// A dynamic circuit with an out-of-range qubit, assembled without
+/// validation: planning its memory does not panic, and the run fails with the
+/// simulator's typed error.
+#[test]
+fn out_of_range_dynamic_circuit_is_a_typed_error() {
+    let circuit = BoundCircuit::Native(ConcreteCircuit::new_unchecked(
+        2,
+        vec![G::H(0), m(0, 0), G::X(0), m(5, 1), if_bit(0, G::X(6))],
+    ));
+    let backend = NativeStatevectorBackend::new(SEED);
+    backend
+        .capabilities_for(&[CircuitTask {
+            circuit: &circuit,
+            shots: 64,
+        }])
+        .expect("capabilities are always reported");
+    let err = backend
+        .run_circuits(std::slice::from_ref(&circuit), &params(64))
+        .unwrap_err();
+    assert!(err.to_string().contains("qubit 5"), "{err:?}");
+}

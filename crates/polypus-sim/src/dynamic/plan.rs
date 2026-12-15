@@ -44,8 +44,16 @@ pub(crate) fn plan(gates: &[GateInstruction], num_qubits: usize) -> DynamicPlan 
 
     // Backward scan. `touched[q]`: a later unitary, reset or IfBit inner gate
     // acts on q. `read[c]`: a later IfBit reads c. `split_write[c]`: a later
-    // write to c splits.
+    // write to c splits. A qubit out of range (a circuit built without
+    // validation) is skipped, so that sizing memory with
+    // `statevectors_per_circuit` does not panic and the simulator's structural
+    // check reports it.
     let mut touched = vec![false; num_qubits];
+    let touch = |touched: &mut [bool], q: usize| {
+        if let Some(t) = touched.get_mut(q) {
+            *t = true;
+        }
+    };
     let mut read: Vec<bool> = Vec::new();
     let mut split_write: Vec<bool> = Vec::new();
     let grow = |v: &mut Vec<bool>, i: usize| {
@@ -59,26 +67,27 @@ pub(crate) fn plan(gates: &[GateInstruction], num_qubits: usize) -> DynamicPlan 
             GateInstruction::Measure { qubit, cbit } => {
                 grow(&mut read, *cbit);
                 grow(&mut split_write, *cbit);
-                if touched[*qubit] || read[*cbit] || split_write[*cbit] {
+                let later_touch = touched.get(*qubit).copied().unwrap_or(false);
+                if later_touch || read[*cbit] || split_write[*cbit] {
                     is_split[i] = true;
                     split_write[*cbit] = true;
                 }
             }
             GateInstruction::Reset(q) => {
-                touched[*q] = true;
+                touch(&mut touched, *q);
                 is_split[i] = true;
             }
             GateInstruction::IfBit { cbit, .. } => {
                 grow(&mut read, *cbit);
                 read[*cbit] = true;
                 for q in gate.unitary_qubits() {
-                    touched[q] = true;
+                    touch(&mut touched, q);
                 }
             }
             GateInstruction::Barrier(_) => {}
             other => {
                 for q in other.unitary_qubits() {
-                    touched[q] = true;
+                    touch(&mut touched, q);
                 }
             }
         }
