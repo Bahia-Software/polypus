@@ -846,15 +846,16 @@ include "qelib1.inc";
 qreg q[1];
 creg c[1];
 x q[0];
-reset q[0];
+measure q[0] -> c[0];
+if (c == 0) x q[0];
 measure q[0] -> c[0];
 """
 report = polypus.backend_compatibility(qasm)
 # {"aer": [],
-#  "polypus": ["native backend could not parse OpenQASM 2.0: ... 'reset' is not supported ..."],
+#  "polypus": ["native backend could not parse OpenQASM 2.0: ... only `== 1` is supported ..."],
 #  "cunqa": ['infrastructure="cunqa" does not run dynamic circuits ...'],
 #  "qmio": ["the 'qmio' infrastructure requires compiling polypus with --features qmio",
-#           "could not build a circuit for QMIO: ... 'reset' is not supported ..."]}
+#           "could not build a circuit for QMIO: QMIO runs terminal circuits only ..."]}
 backend = "polypus" if not report["polypus"] else "aer"
 result = polypus.run_quantum_circuit(
     qasm, shots=1000, infrastructure="local", backend=backend

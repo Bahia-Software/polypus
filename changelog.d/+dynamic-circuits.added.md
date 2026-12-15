@@ -48,3 +48,9 @@ and a nested `if_bit` with `ValueError`), and the `Circuit.is_dynamic` property.
 finding with a semiclassical inverse QFT on `2n + 3` qubits, one counting qubit
 measured and recycled per round; classical bit `j` holds bit `j` of the phase
 estimate.
+Python: `polypus.shor.factor(..., semiclassical=True)` builds
+`shor_order_finding_semiclassical` instead of the textbook circuit and skips the
+per-qubit measure loop: `2n + 3` qubits whatever `counting_qubits` is, which
+keeps its meaning as the number of phase bits. It runs on the native backend
+and on Aer; `cunqa` and `qmio` reject it (with one round the circuit is terminal
+and they accept it).
