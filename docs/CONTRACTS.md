@@ -2231,7 +2231,8 @@ upfront too.
   `TypeError` naming it as `x_train[r][c]` (0-based), as `Model.fit` refuses a
   complex `x` (C-11, #602); a value that reads as a float but is `NaN` or
   infinite is a `ValueError` (`polypus.ConfigurationError`) naming it the same
-  way. Each row's width is checked first, then its complex values, then its
+  way, with its value, as the native readers of rows do (C-11, #695). Each
+  row's width is checked first, then its complex values, then its
   non-finite ones; every row is checked before any is bound (#638). Any other
   value (a `bool`, an `int`, a NumPy real scalar) is handed to Qiskit as it is,
   and a value that does not read as a float (`float()` raises `TypeError`,
@@ -3069,6 +3070,14 @@ is also a `ValueError` (#418), as `train`'s do:
   The same holds for every native reader of rows (`predict`, `run`,
   `qml.Dataset`, the primitives, `qml.kernel_matrix`) and, naming the index,
   for the labels of `y` and of `qml.Dataset(x, y)`.
+  A value that reads as a float but is `NaN` or infinite is named the same
+  way, with its value, as C-8 names one of `x_train`: `x[r][c] is NaN; every
+  feature must be a finite number` (`x1`/`x2` for `qml.kernel_matrix`), the
+  first in row-major order; a label of `qml.Dataset(x, y)` as `y[i] is NaN;
+  labels must be finite numbers`, as `fit`'s `y` already is (C-8). Only the
+  message is shared: each reader keeps its exception
+  (`polypus.ConfigurationError`, a plain `ValueError` for `qml.Dataset`)
+  (#695).
 - **Labels and loss.** With labels, `loss` is required and is a supervised
   loss; `"expectation"` (which ignores labels) is an error. Without
   labels (`y=None`, or a `Dataset` built without them), `loss=None` means
@@ -3146,7 +3155,8 @@ The bound circuit is the one `run` and `predict` execute for that row: run on
 the native simulator with the same seed and shots it gives `run([x])`'s counts,
 and its statevector gives `run([x], exact=True)`'s probabilities. `x` is
 checked as a row of `fit`: a feature count the encoders cannot carry, a
-non-finite value or, for the amplitude encoder, a zero sample is a
+non-finite value (named `x[c] is NaN; every feature must be a finite number`,
+its 0-based position in `x`) or, for the amplitude encoder, a zero sample is a
 `ValueError`; several rows or a `Dataset` is a `TypeError`, and so is a
 complex value, naming its 0-based position in `x` as a row's does (not the
 `TypeError` for what is not one sample). These are plain
@@ -3321,7 +3331,8 @@ seed=None, exact=False)` exposes (h) to Python:
   amplitude encoding, a non-binary one for basis encoding); the same for
   `x2`, whose rows must be as wide as `x1`'s; a matrix too large; the range
   of `seed`, then a `seed` on `qmio`, then a `seed` of `2**63` or more on Aer
-  or CUNQA (C-7). The messages name `x1` or `x2`.
+  or CUNQA (C-7). The messages name `x1` or `x2` (a non-finite value as
+  `x1[r][c] is …`, with no `x1:` prefix).
 
 **The PyTorch layer (`polypus.torch`).** `polypus.torch.QuantumLayer(model, *,
 initial_params=None, <qml.expval's execution arguments>)` is a
@@ -3513,6 +3524,10 @@ reads, a JSON file shared with the `polypus-qml` crate's `TrainedModel`:
   `x`, `x1`/`x2` and `y`, in every container, whatever its imaginary part;
   `x` read before the cotangent; a `bool` still 0 or 1; the other rejections
   of `x` unchanged),
+  `test_qml_native_non_finite.py` (a `NaN` or infinite value named with its
+  position and value by every native reader of `x`, `x1`/`x2` and
+  `qml.Dataset`'s `y`, in a list and a NumPy array, each reader keeping its
+  exception),
   `test_qml_native_kernel.py` (`qml.kernel_matrix`: types, shape and
   contiguity, every encoder against a NumPy closed form and Qiskit's own
   statevectors, symmetry bit for bit, the executed diagonal, PSD, the circuits

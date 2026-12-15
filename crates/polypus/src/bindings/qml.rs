@@ -40,7 +40,10 @@ use super::backend_config::{
 };
 use super::callback::validate_callback;
 use super::circuit::Circuit;
-use super::extract::{extract_labels, extract_unsigned, OutOfRangeCount, RealReader, UnsignedArg};
+use super::extract::{
+    extract_labels, extract_unsigned, non_finite_feature, non_finite_label, OutOfRangeCount,
+    RealReader, UnsignedArg,
+};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
@@ -75,6 +78,62 @@ fn validation_to_py_err(e: ValidationError) -> PyErr {
 /// `ValueError`, as `polypus.Circuit`'s do.
 fn validation_to_config_err(e: ValidationError) -> PyErr {
     configuration_error(e.to_string())
+}
+
+/// How a native reader's rows came from Python, to name a value in them.
+#[derive(Clone, Copy)]
+enum RowsArg<'a> {
+    /// Rows of the argument (`x`, `x1`, `x2`): a value is `x[r][c]`.
+    Rows(&'a str),
+    /// The one sample `x` of `circuit`, read as a single row: a value is
+    /// `x[c]`.
+    Sample(&'a str),
+}
+
+/// The message for a [`ValidationError::NonFiniteFeature`] that
+/// `Dataset::from_rows(rows, labels)` returned, naming the value as the Qiskit
+/// path names one of `x_train` (C-8): the Python argument, its 0-based
+/// position and the value, read back from `rows`. The variant holds no value
+/// and the pure crate knows no argument names, hence this (#695). `None` for
+/// any other error, or if the position does not hold a non-finite value: the
+/// caller then keeps the error's own `Display`.
+fn named_non_finite_feature(
+    err: &ValidationError,
+    rows: &[Vec<f64>],
+    rows_arg: RowsArg<'_>,
+) -> Option<String> {
+    let ValidationError::NonFiniteFeature { sample, index } = *err else {
+        return None;
+    };
+    let value = rows
+        .get(sample)?
+        .get(index)
+        .copied()
+        .filter(|v| !v.is_finite())?;
+    Some(match rows_arg {
+        RowsArg::Rows(name) => non_finite_feature(format_args!("{name}[{sample}][{index}]"), value),
+        RowsArg::Sample(name) => non_finite_feature(format_args!("{name}[{index}]"), value),
+    })
+}
+
+/// The message for a [`ValidationError::NonFiniteLabel`], as
+/// [`named_non_finite_feature`] names a feature: `labels_name[i]` and the
+/// value, read back from `labels`. Only `qml.Dataset(x, y)` needs it: `fit`'s
+/// `y` is refused earlier, by [`extract_labels`], with the same text. `None`
+/// as for a feature.
+fn named_non_finite_label(
+    err: &ValidationError,
+    labels: &[f64],
+    labels_name: &str,
+) -> Option<String> {
+    let ValidationError::NonFiniteLabel { sample } = *err else {
+        return None;
+    };
+    let value = labels.get(sample).copied().filter(|v| !v.is_finite())?;
+    Some(non_finite_label(
+        format_args!("{labels_name}[{sample}]"),
+        value,
+    ))
 }
 
 /// `ob` as a `usize`, the conversion every count-like argument of the native
@@ -991,8 +1050,11 @@ impl PyDataset {
             // labels; `labeled` keeps them from ever reaching a supervised loss.
             None => (vec![0.0; rows.len()], false),
         };
-        let inner =
-            polypus_qml::Dataset::from_rows(&rows, &labels).map_err(validation_to_py_err)?;
+        let inner = polypus_qml::Dataset::from_rows(&rows, &labels).map_err(|e| {
+            named_non_finite_feature(&e, &rows, RowsArg::Rows("x"))
+                .or_else(|| named_non_finite_label(&e, &labels, "y"))
+                .map_or_else(|| validation_to_py_err(e), PyValueError::new_err)
+        })?;
         Ok(PyDataset { inner, labeled })
     }
 
@@ -1544,8 +1606,10 @@ fn native_dataset(
     // Unlabeled: zeros satisfy the pure crate; `labeled` keeps a supervised loss
     // from ever training against them (plan F3).
     let labels = labels.unwrap_or_else(|| vec![0.0; rows.len()]);
-    let dataset =
-        polypus_qml::Dataset::from_rows(&rows, &labels).map_err(validation_to_config_err)?;
+    let dataset = polypus_qml::Dataset::from_rows(&rows, &labels).map_err(|e| {
+        named_non_finite_feature(&e, &rows, RowsArg::Rows("x"))
+            .map_or_else(|| validation_to_config_err(e), configuration_error)
+    })?;
     Ok((dataset, labeled))
 }
 
@@ -2145,8 +2209,11 @@ fn sample_circuit(
             e
         }
     })?;
-    let rows = polypus_qml::Dataset::from_rows(std::slice::from_ref(&x), &[0.0])
-        .map_err(validation_to_py_err)?;
+    let sample = std::slice::from_ref(&x);
+    let rows = polypus_qml::Dataset::from_rows(sample, &[0.0]).map_err(|e| {
+        named_non_finite_feature(&e, sample, RowsArg::Sample("x"))
+            .map_or_else(|| validation_to_py_err(e), PyValueError::new_err)
+    })?;
     let compiled = spec
         .clone()
         .compile(rows.num_features())
@@ -3730,14 +3797,20 @@ fn kernel_encoder<'py>(encoder: &Bound<'py, PyAny>) -> PyResult<Bound<'py, Encod
 /// `qml.kernel_matrix`, checked as `qml.expval` checks its rows: a complex
 /// value is a `TypeError` naming `name` and its position (see
 /// [`RealReader`]); then empty, zero-width, ragged or non-finite rows, each a
-/// `polypus.ConfigurationError` naming `name`.
+/// `polypus.ConfigurationError` naming `name`: a non-finite value as
+/// `name[r][c]`, as `qml.expval` names one of `x`; the others after a
+/// `name: ` prefix.
 fn kernel_rows(x: &Bound<'_, PyAny>, name: &str) -> PyResult<polypus_qml::Dataset> {
     if let Ok(dataset) = x.cast::<PyDataset>() {
         return Ok(dataset.try_borrow()?.inner.clone());
     }
     let rows = RealReader::new(x.py())?.rows(x, name, |e| e)?;
-    polypus_qml::Dataset::from_rows(&rows, &vec![0.0; rows.len()])
-        .map_err(|e| configuration_error(format!("{name}: {e}")))
+    polypus_qml::Dataset::from_rows(&rows, &vec![0.0; rows.len()]).map_err(|e| {
+        named_non_finite_feature(&e, &rows, RowsArg::Rows(name)).map_or_else(
+            || configuration_error(format!("{name}: {e}")),
+            configuration_error,
+        )
+    })
 }
 
 /// The states of every row of `rows` under `feature_map`, each rejection (a
@@ -3912,6 +3985,110 @@ mod tests {
     use crate::bindings::extract::index_only;
     use polypus_qml::SizeLimit;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // `named_non_finite_feature`/`_label` are pure (no Python): these run on a
+    // bare interpreter.
+
+    #[test]
+    fn a_non_finite_feature_is_named_by_its_row_and_column_with_its_value() {
+        let rows = [vec![0.3, 1.2], vec![f64::NAN, 0.1]];
+        let err = ValidationError::NonFiniteFeature {
+            sample: 1,
+            index: 0,
+        };
+        assert_eq!(
+            named_non_finite_feature(&err, &rows, RowsArg::Rows("x1")).as_deref(),
+            Some("x1[1][0] is NaN; every feature must be a finite number")
+        );
+    }
+
+    #[test]
+    fn a_non_finite_value_of_one_sample_is_named_by_its_index_alone() {
+        let sample = [vec![0.3, f64::INFINITY]];
+        let err = ValidationError::NonFiniteFeature {
+            sample: 0,
+            index: 1,
+        };
+        assert_eq!(
+            named_non_finite_feature(&err, &sample, RowsArg::Sample("x")).as_deref(),
+            Some("x[1] is inf; every feature must be a finite number")
+        );
+    }
+
+    #[test]
+    fn a_non_finite_label_is_named_by_its_index_with_its_value() {
+        let err = ValidationError::NonFiniteLabel { sample: 1 };
+        assert_eq!(
+            named_non_finite_label(&err, &[1.0, f64::NEG_INFINITY], "y").as_deref(),
+            Some("y[1] is -inf; labels must be finite numbers")
+        );
+    }
+
+    #[test]
+    fn a_feature_is_named_only_for_a_non_finite_value_in_range() {
+        let rows = [vec![0.3, 1.2], vec![0.5, 0.1]];
+        let named =
+            |err: ValidationError| named_non_finite_feature(&err, &rows, RowsArg::Rows("x"));
+        // Any other variant, the label's included.
+        assert_eq!(
+            named(ValidationError::RaggedRows {
+                sample: 1,
+                expected: 2,
+                got: 1
+            }),
+            None
+        );
+        assert_eq!(named(ValidationError::NonFiniteLabel { sample: 0 }), None);
+        // Out of range: `None`, never a panic.
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 2,
+                index: 0
+            }),
+            None
+        );
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 0,
+                index: 2
+            }),
+            None
+        );
+        // A finite value there is never called non-finite.
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 1,
+                index: 0
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_label_is_named_only_for_a_non_finite_value_in_range() {
+        let labels = [1.0, -1.0];
+        let named = |err: ValidationError| named_non_finite_label(&err, &labels, "y");
+        // Any other variant, the feature's included.
+        assert_eq!(
+            named(ValidationError::RaggedRows {
+                sample: 1,
+                expected: 2,
+                got: 1
+            }),
+            None
+        );
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 0,
+                index: 0
+            }),
+            None
+        );
+        // Out of range: `None`, never a panic.
+        assert_eq!(named(ValidationError::NonFiniteLabel { sample: 2 }), None);
+        // A finite value there is never called non-finite.
+        assert_eq!(named(ValidationError::NonFiniteLabel { sample: 0 }), None);
+    }
 
     #[test]
     fn every_loss_round_trips_through_its_name() {
