@@ -2830,6 +2830,54 @@ mod tests {
         assert_eq!(feedforward(1), 2);
     }
 
+    /// Contract C-7 for dynamic circuits: the `max_live` a batch runs with
+    /// (from the memory budget, through `live_allowance` and
+    /// `engine_max_live`) changes how many branches are stored and how many
+    /// are recomputed, never the counts. With 1 nothing is stored; with 2 one
+    /// sibling at a time; `usize::MAX` stores every pending branch.
+    /// `run_circuits`, which derives its own `max_live` from the active
+    /// budget, gives the same counts.
+    #[test]
+    fn dynamic_counts_do_not_depend_on_max_live() {
+        let mut pc = ParameterizedCircuit::new(3);
+        for k in 0..4 {
+            pc = pc
+                .ry(0, 0.3 + 0.4 * k as f64)
+                .measure(0, k)
+                .if_bit(k, GateInstruction::X(1))
+                .h(2)
+                .cx(2, 1)
+                .measure(1, 4 + k)
+                .reset(1);
+        }
+        let dynamic = pc.measure(2, 8).assign_parameters(&[]).unwrap();
+        assert!(dynamic.is_dynamic());
+        let batch = vec![
+            BoundCircuit::Native(dynamic.clone()),
+            BoundCircuit::Native(bell()),
+            BoundCircuit::Native(dynamic),
+        ];
+        let params = RunParams {
+            id: "max-live".to_string(),
+            shots: 1024,
+            seed: Some(11),
+            opt_level: OptLevel::default(),
+        };
+        let reference = NativeStatevectorBackend::new(11)
+            .run_batch_with_cap(sources(&batch), &params, usize::MAX, usize::MAX, 0)
+            .unwrap();
+        for max_live in [1, 2] {
+            let counts = NativeStatevectorBackend::new(11)
+                .run_batch_with_cap(sources(&batch), &params, usize::MAX, max_live, 0)
+                .unwrap();
+            assert_eq!(counts, reference, "max_live {max_live}");
+        }
+        let run = NativeStatevectorBackend::new(11)
+            .run_circuits(&batch, &params)
+            .unwrap();
+        assert_eq!(run, reference);
+    }
+
     /// Issue #215: a circuit whose statevector does not fit in a *known* budget is
     /// refused with `InsufficientMemory` (never started), a fallback budget never
     /// refuses, and a width above the qubit ceiling is left to the simulator's own
