@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyModule};
 
@@ -407,9 +407,11 @@ pub(super) trait RealSlot<'py>: Sized {
     ) -> PyResult<Self>;
 }
 
-/// `Qubo`'s `linear` and `Ising`'s `fields`: `(index, coefficient)`.
-impl<'py> RealSlot<'py> for (usize, f64) {
-    type Raw = (usize, Bound<'py, PyAny>);
+/// `Qubo`'s `linear` and `Ising`'s `fields`: `(index, coefficient)`, the
+/// index read as every builder integer is ([`UnsignedArg`]; contract C-11,
+/// **Builder integers**), its range checked by the observable.
+impl<'py> RealSlot<'py> for (UnsignedArg<usize>, f64) {
+    type Raw = (UnsignedArg<usize>, Bound<'py, PyAny>);
     const SLOT: usize = 1;
     fn with_real(
         (index, value): Self::Raw,
@@ -419,9 +421,10 @@ impl<'py> RealSlot<'py> for (usize, f64) {
     }
 }
 
-/// `Qubo`'s `quadratic` and `Ising`'s `couplings`: `(i, j, weight)`.
-impl<'py> RealSlot<'py> for (usize, usize, f64) {
-    type Raw = (usize, usize, Bound<'py, PyAny>);
+/// `Qubo`'s `quadratic` and `Ising`'s `couplings`: `(i, j, weight)`, the
+/// indices read as `(index, coefficient)`'s is.
+impl<'py> RealSlot<'py> for (UnsignedArg<usize>, UnsignedArg<usize>, f64) {
+    type Raw = (UnsignedArg<usize>, UnsignedArg<usize>, Bound<'py, PyAny>);
     const SLOT: usize = 2;
     fn with_real(
         (i, j, value): Self::Raw,
@@ -462,13 +465,13 @@ fn slotted<'py, T: RealSlot<'py>>(
         .collect()
 }
 
-impl<'py> ReadReal<'py> for Vec<(usize, f64)> {
+impl<'py> ReadReal<'py> for Vec<(UnsignedArg<usize>, f64)> {
     fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
         slotted(reals, value, name)
     }
 }
 
-impl<'py> ReadReal<'py> for Vec<(usize, usize, f64)> {
+impl<'py> ReadReal<'py> for Vec<(UnsignedArg<usize>, UnsignedArg<usize>, f64)> {
     fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
         slotted(reals, value, name)
     }
@@ -547,6 +550,19 @@ pub(super) mod real_arg {
         gamma,
         stability_constant,
     );
+}
+
+/// The message for a feature `value` that is `NaN` or infinite, at `position`
+/// (`x[1][0]`, `x_train[1][0]`, `x[1]` for one sample): every reader of rows
+/// names one so, the Qiskit path (C-8) and the native one (C-11, #695).
+pub(super) fn non_finite_feature(position: impl std::fmt::Display, value: f64) -> String {
+    format!("{position} is {value}; every feature must be a finite number")
+}
+
+/// The message for a label `value` that is `NaN` or infinite, at `position`
+/// (`y[1]`): [`extract_labels`] and `qml.Dataset(x, y)` name one so (#695).
+pub(super) fn non_finite_label(position: impl std::fmt::Display, value: f64) -> String {
+    format!("{position} is {value}; labels must be finite numbers")
 }
 
 /// The `dtype.kind` of a NumPy scalar or array (`"f"`, `"c"`, `"b"`, ...), or
@@ -629,8 +645,9 @@ pub(super) fn extract_labels(labels: &Bound<'_, PyAny>, name: &str) -> PyResult<
         match item.extract::<f64>() {
             Ok(value) if value.is_finite() => raw.push(Raw::Float(value)),
             Ok(value) => {
-                return Err(crate::exceptions::configuration_error(format!(
-                    "{name}[{idx}] is {value}; labels must be finite numbers"
+                return Err(crate::exceptions::configuration_error(non_finite_label(
+                    format_args!("{name}[{idx}]"),
+                    value,
                 )));
             }
             Err(_) => {
@@ -748,12 +765,14 @@ pub(super) fn is_numpy_bool(ob: &Bound<'_, PyAny>) -> bool {
 /// point, native (`Model.fit`, `TrainedModel.predict`/`run`, the primitives)
 /// and Qiskit (`run_quantum_circuit`, `train`, `qml.train`, `qml.predict`),
 /// the `dimensions` of `train` and `qml.train`, `polypus.Cunqa`'s `nodes` and
-/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`) and the
-/// `seed` of `Dataset.train_test_split`. The value when it fits in `T`, or the
-/// integer that does not (negative or oversized), kept so that the caller
-/// refuses it at its place in the order of checks, naming the argument,
-/// rather than PyO3's `OverflowError` at the call. A `bool` or any other type
-/// is a `TypeError`.
+/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`), the
+/// `seed` of `Dataset.train_test_split`, and the integers of the builders
+/// (contract C-11, **Builder integers**: the optimizers' settings,
+/// `polypus.Circuit`, `Param`, `qft`, `shor_order_finding`, `Qubo`, `Ising`).
+/// The value when it fits in `T`, or the integer that does not (negative or
+/// oversized), kept so that the caller refuses it at its place in the order of
+/// checks, naming the argument, rather than PyO3's `OverflowError` at the
+/// call. A `bool` or any other type is a `TypeError`.
 pub(crate) struct UnsignedArg<T>(Result<T, OutOfRangeCount>);
 
 impl<'a, 'py, T> FromPyObject<'a, 'py> for UnsignedArg<T>
@@ -831,6 +850,102 @@ impl<T: std::fmt::Display> std::fmt::Debug for UnsignedArg<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Builder integers (contract C-11): the integers of the optimizers, of
+// `polypus.Circuit` and its templates, and of `Qubo`/`Ising`, checked against
+// their type only, when they are passed or set.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// What a negative builder integer must be: the bound of its type, since the
+/// binding takes `0` (a setting's own minimum is checked elsewhere, C-5).
+const NON_NEGATIVE_INTEGER: &str = "an integer >= 0";
+
+/// What a negative optimizer `seed` or `CMAES.population_size`, which also
+/// take `None`, must be: the words of the execution `seed`'s refusal.
+const NON_NEGATIVE_INTEGER_OR_NONE: &str = "an integer >= 0 or None";
+
+/// An optimizer's integer setting `name` (`DE.generations`, `Adam.max_iters`,
+/// …) within its type, whose largest value is `max`: otherwise a
+/// `polypus.ConfigurationError`, as for the optimizer's `strategy` or `rule`,
+/// `"{name} must be an integer >= 0, got -1"` or
+/// `"{name} must be at most {max}, got …"`. The constructors and setters
+/// check this much; the setting's own minimum (`max_iters >= 1`…) is a C-5
+/// precondition, checked when `train` starts.
+pub(super) fn setting<T: Copy>(
+    name: &str,
+    value: &UnsignedArg<T>,
+    max: impl std::fmt::Display,
+) -> PyResult<T> {
+    value
+        .in_range(name, NON_NEGATIVE_INTEGER, max)
+        .map_err(crate::exceptions::configuration_error)
+}
+
+/// [`setting`] for a setting that also takes `None` (an optimizer's `seed`,
+/// `CMAES.population_size`): `None` stays `None`, and a negative value is
+/// `"{name} must be an integer >= 0 or None, got -1"`.
+pub(super) fn optional_setting<T: Copy>(
+    name: &str,
+    value: Option<&UnsignedArg<T>>,
+    max: impl std::fmt::Display,
+) -> PyResult<Option<T>> {
+    value
+        .map(|value| value.in_range(name, NON_NEGATIVE_INTEGER_OR_NONE, max))
+        .transpose()
+        .map_err(crate::exceptions::configuration_error)
+}
+
+/// The unsigned type of an optimizer's integer setting, with its largest
+/// value: what [`assign`] and [`assign_optional`] refuse above.
+pub(super) trait SettingInteger: Copy + std::fmt::Display {
+    const LARGEST: Self;
+}
+
+impl SettingInteger for u32 {
+    const LARGEST: Self = u32::MAX;
+}
+
+impl SettingInteger for u64 {
+    const LARGEST: Self = u64::MAX;
+}
+
+/// An optimizer's setter: [`setting`] within the whole of `T`, then the
+/// assignment, so a refused value leaves `field` as it was.
+pub(super) fn assign<T: SettingInteger>(
+    field: &mut T,
+    name: &str,
+    value: &UnsignedArg<T>,
+) -> PyResult<()> {
+    *field = setting(name, value, T::LARGEST)?;
+    Ok(())
+}
+
+/// [`assign`] for a setting that also takes `None`, through
+/// [`optional_setting`].
+pub(super) fn assign_optional<T: SettingInteger>(
+    field: &mut Option<T>,
+    name: &str,
+    value: Option<&UnsignedArg<T>>,
+) -> PyResult<()> {
+    *field = optional_setting(name, value, T::LARGEST)?;
+    Ok(())
+}
+
+/// The integer argument `name` of a circuit or observable builder (a qubit, a
+/// classical bit, `num_vars`, an index of `Qubo`'s `linear`…) within its type,
+/// whose largest value is `max`: otherwise a plain `ValueError`, as the
+/// builders' other checks, `"{name} must be an integer >= 0, got -1"` or
+/// `"{name} must be at most {max}, got …"`.
+pub(super) fn builder_integer<T: Copy>(
+    name: &str,
+    value: &UnsignedArg<T>,
+    max: impl std::fmt::Display,
+) -> PyResult<T> {
+    value
+        .in_range(name, NON_NEGATIVE_INTEGER, max)
+        .map_err(PyValueError::new_err)
 }
 
 /// A Python expression for an object whose only integer protocol is
@@ -1372,6 +1487,9 @@ mod tests {
         });
     }
 
+    /// An index of `Qubo`/`Ising`, as `observable.rs` reads it.
+    type Index = UnsignedArg<usize>;
+
     /// A scope for the tests of [`real_arg`]: `Complex64` stands in for
     /// NumPy's `complex64`, which is not a subclass of `complex`, only
     /// registered with `numbers.Complex`, and whose `float()` drops the
@@ -1473,11 +1591,11 @@ mod tests {
                     "ranges[1][1]",
                 );
                 refused(
-                    real_arg::linear::<Vec<(usize, f64)>>(&value("[(0, 0.5), (1, {c})]")).map(drop),
+                    real_arg::linear::<Vec<(Index, f64)>>(&value("[(0, 0.5), (1, {c})]")).map(drop),
                     "linear[1][1]",
                 );
                 refused(
-                    real_arg::quadratic::<Vec<(usize, usize, f64)>>(&value("[(0, 1, {c})]"))
+                    real_arg::quadratic::<Vec<(Index, Index, f64)>>(&value("[(0, 1, {c})]"))
                         .map(drop),
                     "quadratic[0][2]",
                 );
@@ -1551,17 +1669,43 @@ mod tests {
                 real_arg::ranges::<Vec<(f64, f64)>>(&value).expect("read"),
                 value.extract::<Vec<(f64, f64)>>().expect("PyO3 reads it")
             );
-            let value = eval_in(&scope, "[(0, True), (1, -2.5)]");
+            // An index is read as every builder integer is (`UnsignedArg`,
+            // which keeps a negative one for the observable to refuse); it
+            // has no `PartialEq`, so the reads are compared as printed.
+            for expr in ["[(0, True), (1, -2.5)]", "[(-1, 0.5)]"] {
+                let value = eval_in(&scope, expr);
+                assert_eq!(
+                    format!(
+                        "{:?}",
+                        real_arg::fields::<Vec<(Index, f64)>>(&value).expect("read")
+                    ),
+                    format!(
+                        "{:?}",
+                        value.extract::<Vec<(Index, f64)>>().expect("PyO3 reads it")
+                    ),
+                    "{expr}"
+                );
+            }
             assert_eq!(
-                real_arg::fields::<Vec<(usize, f64)>>(&value).expect("read"),
-                value.extract::<Vec<(usize, f64)>>().expect("PyO3 reads it")
+                format!(
+                    "{:?}",
+                    real_arg::fields::<Vec<(Index, f64)>>(&eval_in(&scope, "[(-1, 0.5)]"))
+                        .expect("a negative index is read, for the observable to refuse")
+                ),
+                "[(-1, 0.5)]"
             );
             let value = eval_in(&scope, "[(0, 1, False), (1, 0, 4)]");
             assert_eq!(
-                real_arg::couplings::<Vec<(usize, usize, f64)>>(&value).expect("read"),
-                value
-                    .extract::<Vec<(usize, usize, f64)>>()
-                    .expect("PyO3 reads it")
+                format!(
+                    "{:?}",
+                    real_arg::couplings::<Vec<(Index, Index, f64)>>(&value).expect("read")
+                ),
+                format!(
+                    "{:?}",
+                    value
+                        .extract::<Vec<(Index, Index, f64)>>()
+                        .expect("PyO3 reads it")
+                )
             );
             let value = eval_in(&scope, "[(True, 'Z0'), (-0.5, 'Z1')]");
             let read: Vec<(f64, String)> = real_arg::terms::<Vec<(f64, Bound<'_, PyAny>)>>(&value)
@@ -1648,7 +1792,7 @@ mod tests {
             );
             same_as_pyo3!(
                 linear,
-                Vec<(usize, f64)>,
+                Vec<(Index, f64)>,
                 [
                     "[(0,)]",
                     "[(0, 1.0, 2)]",
@@ -1659,14 +1803,16 @@ mod tests {
                     "'ab'",
                     "[0]",
                     "3.0",
-                    "[(-1, 1.0)]",
+                    "[(True, 1.0)]",
+                    "[(True, 1j)]",
                 ]
             );
             same_as_pyo3!(
                 quadratic,
-                Vec<(usize, usize, f64)>,
+                Vec<(Index, Index, f64)>,
                 [
                     "[(0, 1)]",
+                    "[(0, False, 1.0)]",
                     "[(0, 1, 'x')]",
                     "[(0, 'a', 1.0)]",
                     "[(0, 1, 2.0, 3)]"
@@ -1684,6 +1830,114 @@ mod tests {
                     "[(None, 'Z')]"
                 ]
             );
+        });
+    }
+
+    /// Contract C-11, **Builder integers**: an optimizer's setting out of its
+    /// type is a `polypus.ConfigurationError`, a circuit's or an observable's
+    /// integer a plain `ValueError`, both naming the argument and showing the
+    /// integer (an `__index__` object's by the integer it returns); `None`
+    /// stays `None` where the setting takes it.
+    #[test]
+    fn a_builder_integer_out_of_its_type_is_refused_by_name_with_its_class() {
+        Python::initialize();
+        Python::attach(|py| {
+            let eval = |source: &str| {
+                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
+                    .unwrap()
+            };
+            let as_u32 = |source: &str| eval(source).extract::<UnsignedArg<u32>>().unwrap();
+            let as_u64 = |source: &str| eval(source).extract::<UnsignedArg<u64>>().unwrap();
+            let as_usize = |source: &str| eval(source).extract::<UnsignedArg<usize>>().unwrap();
+            let configuration_error = crate::exceptions::configuration_error_type(py).unwrap();
+            let is_configuration_error =
+                |err: &PyErr| err.is_instance(py, configuration_error.as_any());
+            let message = |err: &PyErr| err.value(py).to_string();
+
+            // In range: the value, the whole of each type and `0` included.
+            let index_three = index_only("3");
+            for (source, value) in [("0", 0), ("2**32 - 1", u32::MAX), (index_three.as_str(), 3)] {
+                assert_eq!(
+                    setting("generations", &as_u32(source), u32::MAX).unwrap(),
+                    value
+                );
+            }
+            assert_eq!(
+                optional_setting("seed", Some(&as_u64("2**64 - 1")), u64::MAX).unwrap(),
+                Some(u64::MAX)
+            );
+            assert_eq!(
+                optional_setting::<u64>("seed", None, u64::MAX).unwrap(),
+                None
+            );
+            assert_eq!(
+                builder_integer("qubit", &as_usize(&index_three), usize::MAX).unwrap(),
+                3
+            );
+
+            // A setter assigns what fits and leaves the field as it was
+            // otherwise.
+            let mut generations = 7_u32;
+            assign(&mut generations, "generations", &as_u32("9")).unwrap();
+            assert_eq!(generations, 9);
+            let err = assign(&mut generations, "generations", &as_u32("-1")).unwrap_err();
+            assert!(is_configuration_error(&err), "{err}");
+            assert_eq!(generations, 9);
+            let mut seed = Some(7_u64);
+            assign_optional(&mut seed, "seed", None).unwrap();
+            assert_eq!(seed, None);
+            assign_optional(&mut seed, "seed", Some(&as_u64("5"))).unwrap();
+            assert_eq!(seed, Some(5));
+            let err = assign_optional(&mut seed, "seed", Some(&as_u64("2**64"))).unwrap_err();
+            assert!(is_configuration_error(&err), "{err}");
+            assert_eq!(seed, Some(5));
+
+            // An optimizer's setting: `polypus.ConfigurationError`.
+            let index_minus_one = index_only("-1");
+            for (source, text) in [
+                ("-1", "generations must be an integer >= 0, got -1"),
+                (
+                    index_minus_one.as_str(),
+                    "generations must be an integer >= 0, got -1",
+                ),
+                (
+                    "2**32",
+                    "generations must be at most 4294967295, got 4294967296",
+                ),
+            ] {
+                let err = setting("generations", &as_u32(source), u32::MAX).unwrap_err();
+                assert!(is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
+            for (source, text) in [
+                ("-1", "seed must be an integer >= 0 or None, got -1"),
+                (
+                    "2**64",
+                    "seed must be at most 18446744073709551615, got 18446744073709551616",
+                ),
+            ] {
+                let err = optional_setting("seed", Some(&as_u64(source)), u64::MAX).unwrap_err();
+                assert!(is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
+
+            // A circuit's or an observable's integer: a plain `ValueError`.
+            for (source, text) in [
+                ("-1", "qubit must be an integer >= 0, got -1"),
+                (
+                    index_minus_one.as_str(),
+                    "qubit must be an integer >= 0, got -1",
+                ),
+                (
+                    "2**64",
+                    "qubit must be at most 18446744073709551615, got 18446744073709551616",
+                ),
+            ] {
+                let err = builder_integer("qubit", &as_usize(source), usize::MAX).unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py), "{source}: {err}");
+                assert!(!is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
         });
     }
 }

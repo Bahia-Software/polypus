@@ -31,9 +31,10 @@ class TestCompose:
         with pytest.raises(ValueError):
             polypus.Circuit(3).compose(polypus.Circuit(2).cx(0, 1), qubits=qubits)
 
-    def test_a_negative_qubit_raises_overflow_error(self):
-        with pytest.raises(OverflowError):
+    def test_a_negative_qubit_raises_value_error(self):
+        with pytest.raises(ValueError, match=r"^qubits\[0\] must be") as err:
             polypus.Circuit(2).compose(polypus.Circuit(1).x(0), qubits=[-1])
+        assert not isinstance(err.value, polypus.ConfigurationError)
 
     def test_a_non_circuit_raises_type_error(self):
         with pytest.raises(TypeError):
