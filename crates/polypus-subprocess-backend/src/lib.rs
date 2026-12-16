@@ -30,13 +30,22 @@
 //!   explicit `close()`/`Drop` that kills the child). The kernel delivers that
 //!   signal when the *thread* that forked the child exits, not when the process
 //!   does (`prctl(2)`), so the worker is forked from a dedicated long-lived spawner
-//!   thread that lives as long as the backend — a short-lived caller thread (a pool
+//!   thread that lives as long as that worker — a short-lived caller thread (a pool
 //!   worker, a Python `threading.Thread`) can then build the backend without
 //!   killing a healthy worker when it ends. After arming the signal the child also
 //!   checks `getppid()`, closing the race where the parent died before `prctl` ran.
 //! - **SLURM resource sharing.** The worker shares the job's `--mem`/cores with the
 //!   Rust process — the usage guide requires explicit `--cpus-per-task`/`--mem`.
 //! - **IPC overhead.** Measured for large payloads by `src/bin/payload_overhead.rs`.
+//!
+//! ## A dead worker is replaced
+//!
+//! A worker found dead — it crashed or exited, or the bridge killed it after a
+//! timeout or a protocol error — is replaced at the start of the next call by a
+//! fresh worker, spawned and handshaken from the same configuration, so one fault
+//! fails the call it hit rather than every later call on the backend. The calls keep
+//! their seed numbering ([`CallSeeds`]) across the replacement. A closed backend
+//! starts no worker.
 //!
 //! ## Cancellation
 //!
@@ -60,9 +69,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -213,8 +222,8 @@ struct Worker {
 /// exits the kernel sends the signal, even though the process is alive. Forking from
 /// the caller's thread would therefore kill a healthy worker as soon as a short-lived
 /// caller (a thread pool, a Python `threading.Thread`) ended. This thread forks the
-/// child and then parks until the owning [`Worker`] is dropped, so it lives exactly as
-/// long as the backend does.
+/// child and then parks until the owning [`Worker`] is dropped (with the backend, or
+/// when the worker is replaced), so it lives exactly as long as its worker does.
 struct Spawner {
     /// Dropping this wakes the parked thread so it can exit.
     release: Option<Sender<()>>,
@@ -364,7 +373,7 @@ impl Worker {
     /// leaving stderr inherited so worker logs reach our stderr. `arm_pdeathsig`
     /// requests a kernel SIGKILL to the child when the **spawning thread** exits
     /// (Linux only) — callers go through [`spawn_detached`](Self::spawn_detached) so
-    /// that thread lives as long as the backend. With the guard armed the child also
+    /// that thread lives as long as the worker. With the guard armed the child also
     /// verifies that `getppid()` is `expected_parent` (it may have died before the
     /// `prctl` took effect) and fails the spawn otherwise.
     fn spawn(
@@ -495,6 +504,35 @@ impl Worker {
         self.child.id()
     }
 
+    /// Spawn the worker `config` describes and complete the protocol handshake,
+    /// bounded by the read timeout so a worker that never answers at startup does
+    /// not hang the caller.
+    fn start(
+        config: &SubprocessConfig,
+        expected_parent: nix::unistd::Pid,
+    ) -> Result<Worker, BridgeError> {
+        let mut worker = Worker::spawn_detached(
+            config.command.clone(),
+            config.cwd.clone(),
+            config.env.clone(),
+            config.arm_pdeathsig,
+            config.max_frame_bytes,
+            expected_parent,
+        )?;
+        worker.send(&Request::Hello {
+            protocol: PROTOCOL_VERSION,
+        })?;
+        match worker.recv_timeout(config.recv_timeout)? {
+            Response::Ready { protocol } if protocol == PROTOCOL_VERSION => Ok(worker),
+            Response::Ready { protocol } => Err(BridgeError::Handshake(format!(
+                "worker speaks protocol v{protocol}, this bridge speaks v{PROTOCOL_VERSION}"
+            ))),
+            other => Err(BridgeError::Handshake(format!(
+                "expected a 'ready' frame, got {other:?}"
+            ))),
+        }
+    }
+
     /// Send one request frame. A broken pipe means the worker already died.
     fn send(&mut self, req: &Request) -> Result<(), BridgeError> {
         if self.dead {
@@ -570,6 +608,22 @@ impl Worker {
         result
     }
 
+    /// Whether the child has exited although no call saw it end (killed while
+    /// idle, say by the OOM killer); it is then reaped and marked dead.
+    fn exited_while_idle(&mut self) -> bool {
+        if self.dead {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.dead = true;
+                self.reaped = true;
+                true
+            }
+            Ok(None) | Err(_) => false,
+        }
+    }
+
     /// Mark the worker unusable and force-kill it (after a timeout).
     fn kill_and_mark_dead(&mut self) {
         self.dead = true;
@@ -622,7 +676,7 @@ pub struct SubprocessConfig {
     /// Arm the `PR_SET_PDEATHSIG` orphan guard (Linux only; ignored, with a logged
     /// warning, elsewhere). The kernel fires it when the *thread* that forked the
     /// worker exits, so the worker is forked from a dedicated thread that lives as
-    /// long as the backend — building the backend from a short-lived thread is safe.
+    /// long as the worker — building the backend from a short-lived thread is safe.
     pub arm_pdeathsig: bool,
 }
 
@@ -639,20 +693,37 @@ impl Default for SubprocessConfig {
     }
 }
 
+/// The worker a [`SubprocessBackend`] talks to, and whether the backend was closed.
+struct Slot {
+    worker: Worker,
+    /// Set by [`close`](QuantumBackend::close): a closed backend starts no worker.
+    closed: bool,
+}
+
 /// A [`QuantumBackend`] bridging to a Python worker subprocess.
+///
+/// A worker the bridge finds dead (it crashed or exited, or was killed after a
+/// timeout or a protocol error) is replaced by a fresh one, spawned and handshaken,
+/// at the start of the next call, so one fault fails the call it hit, not every
+/// later call on the backend (#436). A closed backend starts no worker.
 pub struct SubprocessBackend {
     /// The worker behind a mutex: `run_circuits` serialises access to the pipe. A
     /// single worker services one call at a time.
-    worker: Mutex<Worker>,
-    /// The worker's PID, copied out so [`cancel`](Self::cancel) can signal it
-    /// **without taking the pipe lock** (which an in-flight call holds).
-    pid: u32,
+    slot: Mutex<Slot>,
+    /// The current worker's PID, copied out so [`cancel`](Self::cancel) can signal
+    /// it **without taking the pipe lock** (which an in-flight call holds).
+    pid: AtomicU32,
     /// Whether a cancellation signal was already sent (so a repeated `cancel` is a
     /// no-op rather than a second SIGINT).
     cancel_sent: AtomicBool,
-    recv_timeout: Duration,
+    /// How to start a replacement worker.
+    config: SubprocessConfig,
+    /// The pid a replacement worker must find as its parent (see
+    /// [`spawn_expecting_parent`](Self::spawn_expecting_parent)).
+    expected_parent: nix::unistd::Pid,
     /// The seed sent with each call: the run's on the first, then one derived
-    /// from it and the call's index (contract C-7).
+    /// from it and the call's index (contract C-7). A replacement worker does not
+    /// restart it.
     seeds: CallSeeds,
 }
 
@@ -673,40 +744,70 @@ impl SubprocessBackend {
         config: SubprocessConfig,
         expected_parent: nix::unistd::Pid,
     ) -> Result<SubprocessBackend, BridgeError> {
-        let mut worker = Worker::spawn_detached(
-            config.command.clone(),
-            config.cwd.clone(),
-            config.env.clone(),
-            config.arm_pdeathsig,
-            config.max_frame_bytes,
+        let worker = Worker::start(&config, expected_parent)?;
+        Ok(SubprocessBackend {
+            pid: AtomicU32::new(worker.pid()),
+            slot: Mutex::new(Slot {
+                worker,
+                closed: false,
+            }),
+            cancel_sent: AtomicBool::new(false),
+            config,
             expected_parent,
-        )?;
-        let pid = worker.pid();
-        // Handshake, bounded by the read timeout so a worker that never answers at
-        // startup does not hang construction.
-        worker.send(&Request::Hello {
-            protocol: PROTOCOL_VERSION,
-        })?;
-        match worker.recv_timeout(config.recv_timeout)? {
-            Response::Ready { protocol } if protocol == PROTOCOL_VERSION => {}
-            Response::Ready { protocol } => {
-                return Err(BridgeError::Handshake(format!(
-                    "worker speaks protocol v{protocol}, this bridge speaks v{PROTOCOL_VERSION}"
-                )));
+            seeds: CallSeeds::new(),
+        })
+    }
+
+    /// The pid of the current worker process: another one once a dead worker has
+    /// been replaced.
+    pub fn worker_pid(&self) -> u32 {
+        self.pid.load(Ordering::SeqCst)
+    }
+
+    fn lock_slot(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The slot, locked, with a live worker in it: a dead worker is replaced by a
+    /// fresh one first. Fails when the backend is closed or the replacement does
+    /// not start; the dead worker then stays, so the next call tries again.
+    ///
+    /// The replacement is started, and the worker it replaces torn down and
+    /// logged, with the lock released: teardown and logging may block
+    /// (docs/ENGINEERING.md §9).
+    fn live_worker(&self) -> Result<MutexGuard<'_, Slot>, BridgeError> {
+        loop {
+            {
+                let mut slot = self.lock_slot();
+                if slot.closed {
+                    // Not `WorkerDied`, which is `Unresponsive`: closing is not a
+                    // fault a caller should retry.
+                    return Err(BridgeError::Io("the backend is closed".to_string()));
+                }
+                if !slot.worker.dead && !slot.worker.exited_while_idle() {
+                    return Ok(slot);
+                }
             }
-            other => {
-                return Err(BridgeError::Handshake(format!(
-                    "expected a 'ready' frame, got {other:?}"
-                )));
+            let fresh =
+                Worker::start(&self.config, self.expected_parent).map_err(replacement_failed)?;
+            let started = fresh.pid();
+            // Unless another call replaced the dead worker meanwhile (or closed the
+            // backend), ours takes its place; either way the spare is dropped below.
+            let (spare, replaced) = {
+                let mut slot = self.lock_slot();
+                if slot.closed || !slot.worker.dead {
+                    (fresh, false)
+                } else {
+                    self.pid.store(started, Ordering::SeqCst);
+                    (std::mem::replace(&mut slot.worker, fresh), true)
+                }
+            };
+            let dead = spare.pid();
+            drop(spare);
+            if replaced {
+                log::warn!("subprocess worker {dead} had ended; replaced by worker {started}");
             }
         }
-        Ok(SubprocessBackend {
-            worker: Mutex::new(worker),
-            pid,
-            cancel_sent: AtomicBool::new(false),
-            seeds: CallSeeds::new(),
-            recv_timeout: config.recv_timeout,
-        })
     }
 
     /// Build a [`SubprocessBackend`] from a registry [`BackendBuildContext`].
@@ -726,6 +827,20 @@ impl SubprocessBackend {
         let config = config_from_context(ctx)?;
         let backend = SubprocessBackend::spawn(config)?;
         Ok(Arc::new(backend))
+    }
+}
+
+/// `err`, from starting a replacement worker, saying so.
+fn replacement_failed(err: BridgeError) -> BridgeError {
+    const WHAT: &str = "starting a replacement worker";
+    match err {
+        BridgeError::WorkerDied { detail } => BridgeError::WorkerDied {
+            detail: format!("{WHAT}: {detail}"),
+        },
+        BridgeError::Io(m) => BridgeError::Io(format!("{WHAT}: {m}")),
+        BridgeError::Handshake(m) => BridgeError::Handshake(format!("{WHAT}: {m}")),
+        BridgeError::Protocol(m) => BridgeError::Protocol(format!("{WHAT}: {m}")),
+        other => other,
     }
 }
 
@@ -852,7 +967,14 @@ impl QuantumBackend for SubprocessBackend {
         let circuits: Vec<Circuit> = qcs.iter().map(to_wire_circuit).collect::<Result<_, _>>()?;
         // A fresh call clears any prior cancel latch, so a new cancel is delivered.
         self.cancel_sent.store(false, Ordering::SeqCst);
-        let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = self.live_worker()?;
+        // A cancel that came while this call waited for its worker (a replacement
+        // takes as long as the worker's start-up) had no request to interrupt:
+        // honour it here, before one is sent.
+        if self.cancel_sent.load(Ordering::SeqCst) {
+            return Err(BridgeError::Aborted.into());
+        }
+        let worker = &mut slot.worker;
         // Under the lock, so the seeds follow the order of the requests.
         let seed = self.seeds.next(params.seed);
         worker.send(&Request::Run {
@@ -861,7 +983,7 @@ impl QuantumBackend for SubprocessBackend {
             shots: params.shots,
             seed,
         })?;
-        match worker.recv_timeout(self.recv_timeout) {
+        match worker.recv_timeout(self.config.recv_timeout) {
             Ok(Response::Result { counts, .. }) => Ok(counts),
             Ok(Response::Aborted { .. }) => Err(BridgeError::Aborted.into()),
             Ok(Response::Error { message, .. }) => Err(BridgeError::Worker(message).into()),
@@ -870,7 +992,7 @@ impl QuantumBackend for SubprocessBackend {
             }
             Err(e @ BridgeError::Timeout { .. }) => {
                 // A hung worker leaves the stream desynced: kill it so a later call
-                // fails fast rather than reading a stale late reply.
+                // starts a replacement rather than reading a stale late reply.
                 worker.kill_and_mark_dead();
                 Err(e.into())
             }
@@ -891,14 +1013,12 @@ impl QuantumBackend for SubprocessBackend {
             // in-flight call holds it), via `nix`'s safe `kill` wrapper — no `unsafe`.
             // std can only `Child::kill()` (SIGKILL, and via `&mut`), which does not
             // fit here.
+            let pid = self.worker_pid();
             if let Err(errno) = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(self.pid as i32),
+                nix::unistd::Pid::from_raw(pid as i32),
                 nix::sys::signal::Signal::SIGINT,
             ) {
-                log::debug!(
-                    "subprocess backend: kill(SIGINT) on worker {} failed: {errno}",
-                    self.pid,
-                );
+                log::debug!("subprocess backend: kill(SIGINT) on worker {pid} failed: {errno}");
             }
         }
     }
@@ -908,9 +1028,10 @@ impl QuantumBackend for SubprocessBackend {
     }
 
     fn close(&self) {
-        let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
-        if !worker.dead {
-            let _ = worker.send(&Request::Shutdown);
+        let mut slot = self.lock_slot();
+        slot.closed = true;
+        if !slot.worker.dead {
+            let _ = slot.worker.send(&Request::Shutdown);
         }
         // The Drop on the inner Worker kills + reaps + joins regardless.
     }
