@@ -1,8 +1,11 @@
-//! What the four entry points (`run_quantum_circuit`, `train`, `qml.train`,
-//! `qml.predict`) share to prepare a run (#419): choosing the target and
+//! What the entry points share to prepare a run: choosing the target and
 //! checking the arguments every one of them takes, the rule that keeps a
 //! Qiskit circuit off the native backend and QMIO, and building the backend
-//! the run goes to.
+//! the run goes to and pairing it with its planner. The entry points are
+//! `run_quantum_circuit`, `train`, `qml.train` and `qml.predict` (#419), and
+//! the native QML API (#615): `Model.fit`, `TrainedModel.predict` and `run`,
+//! `qml.expval`, `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`, which run
+//! only native circuits and so never need the circuit rule.
 //!
 //! These are phases, not one call: each entry point calls them in its own
 //! order, so its own checks (the optimizer, `final_shots`, the callback, the
@@ -24,6 +27,7 @@ use super::targets::{self, Allocation, Selection};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{
     BackendConfig, ExecutionConfig, Infrastructure, InfrastructureError, OptLevel, Planner,
+    QuantumBackend, RunParams,
 };
 use crate::orchestration::{Resources, Scheduler};
 
@@ -76,16 +80,37 @@ pub(super) enum Entry {
     QmlTrain,
     /// `polypus.qml.predict`.
     QmlPredict,
+    /// `polypus.qml.Model.fit`.
+    ModelFit,
+    /// `polypus.qml.TrainedModel.predict`.
+    TrainedPredict,
+    /// `polypus.qml.TrainedModel.run`.
+    TrainedRun,
+    /// `polypus.qml.expval`.
+    Expval,
+    /// `polypus.qml.jacobian`.
+    Jacobian,
+    /// `polypus.qml.vjp`.
+    Vjp,
+    /// `polypus.qml.kernel_matrix`.
+    KernelMatrix,
 }
 
 impl Entry {
     /// The function name its argument errors show (`train() missing …`):
-    /// `qml.train` and `qml.predict` are `train` and `predict` in Python.
+    /// `qml.train` and `qml.predict` are `train` and `predict` in Python, and
+    /// a method is its own name.
     fn name(self) -> &'static str {
         match self {
             Entry::Run => "run_quantum_circuit",
             Entry::Train | Entry::QmlTrain => "train",
-            Entry::QmlPredict => "predict",
+            Entry::QmlPredict | Entry::TrainedPredict => "predict",
+            Entry::ModelFit => "fit",
+            Entry::TrainedRun => "run",
+            Entry::Expval => "expval",
+            Entry::Jacobian => "jacobian",
+            Entry::Vjp => "vjp",
+            Entry::KernelMatrix => "kernel_matrix",
         }
     }
 
@@ -93,8 +118,15 @@ impl Entry {
     /// on the string path, and `id` is the caller's.
     fn trains(self) -> bool {
         match self {
-            Entry::Train | Entry::QmlTrain => true,
-            Entry::Run | Entry::QmlPredict => false,
+            Entry::Train | Entry::QmlTrain | Entry::ModelFit => true,
+            Entry::Run
+            | Entry::QmlPredict
+            | Entry::TrainedPredict
+            | Entry::TrainedRun
+            | Entry::Expval
+            | Entry::Jacobian
+            | Entry::Vjp
+            | Entry::KernelMatrix => false,
         }
     }
 
@@ -106,24 +138,48 @@ impl Entry {
         match self {
             Entry::Run => Some("run"),
             Entry::QmlPredict => Some("predict"),
-            Entry::Train | Entry::QmlTrain => None,
+            Entry::TrainedPredict | Entry::TrainedRun => Some("qml"),
+            Entry::Expval => Some("qml_expval"),
+            Entry::Jacobian => Some("qml_jacobian"),
+            Entry::Vjp => Some("qml_vjp"),
+            Entry::KernelMatrix => Some("qml_kernel_matrix"),
+            Entry::Train | Entry::QmlTrain | Entry::ModelFit => None,
         }
     }
 
-    /// Why a Qiskit circuit cannot run on the native backend here.
+    /// Why a Qiskit circuit cannot run on the native backend here. The
+    /// native QML entry points run only native circuits and never call
+    /// [`reject_foreign_circuit`], so they never show it; they name
+    /// `run_quantum_circuit`'s message only to keep the `match` exhaustive.
     fn native_rejection(self) -> &'static str {
         match self {
-            Entry::Run => NATIVE_REJECTS_QISKIT,
+            Entry::Run
+            | Entry::ModelFit
+            | Entry::TrainedPredict
+            | Entry::TrainedRun
+            | Entry::Expval
+            | Entry::Jacobian
+            | Entry::Vjp
+            | Entry::KernelMatrix => NATIVE_REJECTS_QISKIT,
             Entry::Train => TRAIN_NATIVE_REJECTS_QISKIT,
             Entry::QmlTrain => QML_TRAIN_NATIVE,
             Entry::QmlPredict => QML_PREDICT_NATIVE,
         }
     }
 
-    /// Why a Qiskit circuit cannot run on QMIO here.
+    /// Why a Qiskit circuit cannot run on QMIO here. As for
+    /// [`native_rejection`](Self::native_rejection), the native QML entry
+    /// points never show it.
     fn qmio_rejection(self) -> &'static str {
         match self {
-            Entry::Run => QMIO_REJECTS_QISKIT,
+            Entry::Run
+            | Entry::ModelFit
+            | Entry::TrainedPredict
+            | Entry::TrainedRun
+            | Entry::Expval
+            | Entry::Jacobian
+            | Entry::Vjp
+            | Entry::KernelMatrix => QMIO_REJECTS_QISKIT,
             Entry::Train => TRAIN_QMIO_REJECTS_QISKIT,
             Entry::QmlTrain | Entry::QmlPredict => QMIO_REJECTS_QML,
         }
@@ -176,9 +232,11 @@ pub(super) fn select(entry: Entry, args: TargetArgs<'_, '_>) -> PyResult<Selecti
 /// resolved with.
 pub(super) struct CheckedArguments {
     /// The prefix of the run id, which [`unique_id`](super::seeds::unique_id)
-    /// suffixes with a UUID: the caller's `id` when training,
-    /// `run_{n_qpus}_{infrastructure}` for `run_quantum_circuit` and
-    /// `predict_{n_qpus}_{infrastructure}` for `qml.predict`.
+    /// suffixes with a UUID: the caller's `id` when training, else
+    /// `{label}_{n_qpus}_{infrastructure}`, the label being `run` for
+    /// `run_quantum_circuit`, `predict` for `qml.predict`, `qml` for
+    /// `TrainedModel.predict` and `run`, and `qml_expval`, `qml_jacobian`,
+    /// `qml_vjp` and `qml_kernel_matrix` for the primitives.
     pub(super) id: String,
     pub(super) shots: u32,
     pub(super) n_qpus: u32,
@@ -295,26 +353,50 @@ pub(super) fn execution_config(
     }
 }
 
-/// Create the backend `config` selects and a single-run scheduler over it,
-/// with `planner`, or the backend's default planner when `None`, paired and
-/// checked up front. Creating the backend is what requests a CUNQA
+/// Create the backend `config` selects. Creating it is what requests a CUNQA
 /// allocation, so every argument check comes before this. In tests, each
 /// call counts as one attempt to build a backend on its thread, failed ones
 /// included, which `take_backend_builds` reads.
+pub(super) fn backend(
+    config: &ExecutionConfig,
+) -> Result<Arc<dyn QuantumBackend>, InfrastructureError> {
+    #[cfg(test)]
+    BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
+    Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)
+}
+
+/// A single-run scheduler over `backend`, for a run that owns it, with
+/// `planner`, or the backend's default planner when `None`, paired and
+/// checked up front. Should the pairing fail (`Resources::new`), the backend
+/// is closed before the error returns, so no allocation it holds (a CUNQA
+/// `qraise`) outlives the call.
+pub(super) fn scheduler_over(
+    backend: Arc<dyn QuantumBackend>,
+    planner: Option<Arc<dyn Planner>>,
+    params: RunParams,
+) -> Result<Scheduler, InfrastructureError> {
+    match Resources::new(Arc::clone(&backend), planner, Arc::new(params)) {
+        Ok(resources) => Ok(Scheduler::ephemeral(resources)),
+        Err(e) => {
+            backend.close();
+            Err(e)
+        }
+    }
+}
+
+/// The [`backend`] `config` selects and a single-run [`scheduler_over`] it,
+/// with `planner`, or the backend's default planner when `None`: a backend
+/// that cannot be paired is closed before the error returns.
 pub(super) fn scheduler(
     config: &ExecutionConfig,
     planner: Option<Arc<dyn Planner>>,
 ) -> Result<Scheduler, InfrastructureError> {
-    #[cfg(test)]
-    BACKEND_BUILDS.set(BACKEND_BUILDS.get() + 1);
-    let backend = Infrastructure::create_backend(config).map_err(InfrastructureError::Backend)?;
-    let resources = Resources::new(backend, planner, Arc::new(config.run_params()))?;
-    Ok(Scheduler::ephemeral(resources))
+    scheduler_over(backend(config)?, planner, config.run_params())
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The backends [`scheduler`] has tried to build on this thread, counted
+    /// The backends [`backend`] has tried to build on this thread, counted
     /// before each attempt, so a backend that fails to build (the sentinel of
     /// the entry-point tests) counts too. The sentinel counts only its own
     /// builds, so this count is what shows that a rejection on the native
@@ -324,8 +406,8 @@ thread_local! {
     static BACKEND_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The backends [`scheduler`] has tried to build on this thread since the
-/// last call, which resets the count.
+/// The backends [`backend`] has tried to build on this thread since the last
+/// call, which resets the count.
 #[cfg(test)]
 pub(super) fn take_backend_builds() -> usize {
     BACKEND_BUILDS.replace(0)
@@ -335,6 +417,8 @@ pub(super) fn take_backend_builds() -> usize {
 mod tests {
     use super::*;
     use crate::bindings::targets::{Aer, Native, Qmio};
+    use crate::bindings::test_support::{register_sentinel_backend, UnpairableBackend};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The selection of `infrastructure`/`backend` on the string path, or of
     /// `target` when given.
@@ -462,9 +546,22 @@ mod tests {
     /// from its own label.
     #[test]
     fn an_entry_point_generates_its_id_exactly_when_it_does_not_train() {
-        for entry in [Entry::Run, Entry::Train, Entry::QmlTrain, Entry::QmlPredict] {
+        for entry in [
+            Entry::Run,
+            Entry::Train,
+            Entry::QmlTrain,
+            Entry::QmlPredict,
+            Entry::ModelFit,
+            Entry::TrainedPredict,
+            Entry::TrainedRun,
+            Entry::Expval,
+            Entry::Jacobian,
+            Entry::Vjp,
+            Entry::KernelMatrix,
+        ] {
             assert_eq!(entry.id_label().is_none(), entry.trains(), "{entry:?}");
         }
+        assert!(Entry::ModelFit.trains());
     }
 
     /// The run id's prefix: the caller's `id` when training, checked after
@@ -506,6 +603,33 @@ mod tests {
             err.to_string(),
             "TypeError: train() missing 1 required positional argument: 'id'"
         );
+
+        // The native QML entry points (#615): the prefixes `TrainedModel` and
+        // the primitives generated before, and `Model.fit`'s own `id`.
+        let local = selection(Entry::TrainedPredict, None, Some("local"), "polypus");
+        for entry in [Entry::TrainedPredict, Entry::TrainedRun] {
+            assert_eq!(
+                id_of(entry, &local, 8, 1, None).unwrap(),
+                "qml_1_local",
+                "{entry:?}"
+            );
+        }
+        let cunqa = selection(Entry::Expval, None, Some("cunqa"), "aer");
+        for (entry, prefix) in [
+            (Entry::Expval, "qml_expval_2_cunqa"),
+            (Entry::Jacobian, "qml_jacobian_2_cunqa"),
+            (Entry::Vjp, "qml_vjp_2_cunqa"),
+            (Entry::KernelMatrix, "qml_kernel_matrix_2_cunqa"),
+        ] {
+            assert_eq!(id_of(entry, &cunqa, 8, 2, None).unwrap(), prefix);
+        }
+        let fit = selection(Entry::ModelFit, None, Some("local"), "polypus");
+        assert_eq!(
+            id_of(Entry::ModelFit, &fit, 8, 1, Some("qml")).unwrap(),
+            "qml"
+        );
+        let err = id_of(Entry::ModelFit, &fit, 8, 1, Some("a b")).expect_err("a space is rejected");
+        crate::exceptions::tests::assert_configuration_error(&err, "invalid character ' '");
     }
 
     /// `qml.train` and `qml.predict` call [`backend_config`], which calibrates
@@ -672,5 +796,59 @@ mod tests {
                     .contains("walltime"),
             );
         });
+    }
+
+    /// [`scheduler_over`], which every entry point pairs its backend with:
+    /// a backend it cannot pair is closed exactly once, and the pairing's
+    /// error returned.
+    #[test]
+    fn a_scheduler_that_cannot_be_built_closes_its_backend() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(UnpairableBackend {
+            closes: Arc::clone(&closes),
+        });
+        let params = execution_config(
+            "unpairable".to_owned(),
+            8,
+            1,
+            "local".to_owned(),
+            BackendConfig::LocalNative { fusion: true },
+            Some(1),
+        )
+        .run_params();
+        match scheduler_over(backend, None, params) {
+            Err(InfrastructureError::IncompatiblePlanner(_)) => {}
+            Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
+            Ok(_) => panic!("the pairing must fail"),
+        }
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    /// [`backend`] counts every attempt in [`take_backend_builds`], a backend
+    /// that fails to build included, and [`scheduler`] builds through it.
+    #[test]
+    fn every_attempt_to_build_a_backend_is_counted() {
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        register_sentinel_backend("sentinel-prepare-builds", &BUILDS);
+        take_backend_builds();
+        let config = execution_config(
+            "builds".to_owned(),
+            8,
+            1,
+            "sentinel-prepare-builds".to_owned(),
+            BackendConfig::Registered {
+                name: "sentinel-prepare-builds".to_owned(),
+                options: Default::default(),
+            },
+            Some(1),
+        );
+        assert!(backend(&config).is_err(), "the sentinel fails to build");
+        assert_eq!(take_backend_builds(), 1);
+        assert!(
+            scheduler(&config, None).is_err(),
+            "the sentinel fails to build"
+        );
+        assert_eq!(take_backend_builds(), 1);
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
     }
 }

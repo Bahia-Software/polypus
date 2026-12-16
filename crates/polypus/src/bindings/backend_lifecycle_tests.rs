@@ -23,7 +23,7 @@ use super::circuit::Circuit;
 use super::qml::{Ansatz, Encoder, Model, PyReadout};
 use super::qml_entry::{qml_predict, qml_train};
 use super::run::run_quantum_circuit;
-use super::test_support::{de, fake_qml_circuits};
+use super::test_support::{de, fake_qml_circuits, native_qml_functions};
 use super::training::train;
 use crate::infrastructure::{
     attach_or, register_backend, BackendBuildContext, BackendCapabilities, BackendError,
@@ -359,12 +359,14 @@ fn model_fit_closes_and_drops_its_backend_detached() {
     });
 }
 
-/// `train` creates and drops a backend it cannot pair with its planner with
-/// the GIL released, before the pairing error returns; `prepare::scheduler`
-/// drops that backend without closing it. Fails before #657: it created the
-/// backend, and dropped it on that error, before `py.detach`.
+/// `train` creates, closes and drops a backend it cannot pair with its
+/// planner with the GIL released, before the pairing error returns;
+/// `prepare::scheduler_over` closes that backend so nothing it holds outlives
+/// the call. Fails before #657: it created the backend, and dropped it on that
+/// error, before `py.detach`; and before #615, which closes it: it dropped it
+/// without closing it.
 #[test]
-fn train_drops_an_unpairable_backend_detached() {
+fn train_closes_and_drops_an_unpairable_backend_detached() {
     static LIFE: Lifecycle = Lifecycle::new();
     register_unpairable_backend("lifecycle-train-unpairable", &LIFE);
     let _serial = one_case_at_a_time();
@@ -391,15 +393,15 @@ fn train_drops_an_unpairable_backend_detached() {
             .unwrap()
             .call((), Some(&kwargs));
         let err = result.expect_err("train cannot pair the backend");
-        assert_detached_failed_creation("train", &err, &LIFE, 0);
+        assert_detached_failed_creation("train", &err, &LIFE, 1);
     });
 }
 
-/// `qml.train` creates and drops a backend it cannot pair with its planner
-/// with the GIL released, before the pairing error returns, without closing
-/// it, as `train` does. Fails before #657, as `train` does.
+/// `qml.train` creates, closes and drops a backend it cannot pair with its
+/// planner with the GIL released, before the pairing error returns, as
+/// `train` does. Fails before #657 and before #615, as `train` does.
 #[test]
-fn qml_train_drops_an_unpairable_backend_detached() {
+fn qml_train_closes_and_drops_an_unpairable_backend_detached() {
     static LIFE: Lifecycle = Lifecycle::new();
     register_unpairable_backend("lifecycle-qml-train-unpairable", &LIFE);
     let _serial = one_case_at_a_time();
@@ -428,15 +430,15 @@ fn qml_train_drops_an_unpairable_backend_detached() {
         let qml = entry_points(py).getattr("qml").unwrap();
         let result = qml.getattr("train").unwrap().call((), Some(&kwargs));
         let err = result.expect_err("qml.train cannot pair the backend");
-        assert_detached_failed_creation("qml.train", &err, &LIFE, 0);
+        assert_detached_failed_creation("qml.train", &err, &LIFE, 1);
     });
 }
 
 /// `Model.fit` creates, closes and drops a backend it cannot pair with its
 /// planner with the GIL released, before the pairing error returns;
-/// `scheduler_over` closes that backend so nothing it holds outlives the call.
-/// Fails before #657: it created, closed and dropped the backend on that error
-/// before `py.detach`.
+/// `prepare::scheduler_over` closes that backend so nothing it holds outlives
+/// the call. Fails before #657: it created, closed and dropped the backend on
+/// that error before `py.detach`.
 #[test]
 fn model_fit_closes_and_drops_an_unpairable_backend_detached() {
     static LIFE: Lifecycle = Lifecycle::new();
@@ -456,6 +458,43 @@ fn model_fit_closes_and_drops_an_unpairable_backend_detached() {
         let result = native_model(py).call_method("fit", (rows,), Some(&kwargs));
         let err = result.expect_err("Model.fit cannot pair the backend");
         assert_detached_failed_creation("Model.fit", &err, &LIFE, 1);
+    });
+}
+
+/// `qml.expval` creates, closes and drops a backend it cannot pair with its
+/// planner with the GIL released, before the pairing error returns, on the
+/// way every native QML primitive runs (`BlockRunner::sampled`). Regression
+/// guard: it already closed it before #615, through its own copy of
+/// `scheduler_over`; it keeps the primitives on the one that closes.
+#[test]
+fn qml_expval_closes_and_drops_an_unpairable_backend_detached() {
+    static LIFE: Lifecycle = Lifecycle::new();
+    register_unpairable_backend("lifecycle-expval-unpairable", &LIFE);
+    let _serial = one_case_at_a_time();
+    Python::initialize();
+    Python::attach(|py| {
+        let model = native_model(py);
+        let params = model
+            .getattr("num_params")
+            .and_then(|n| n.extract::<usize>())
+            .map(|n| vec![0.5; n])
+            .unwrap();
+        let kwargs = [
+            ("model", model),
+            ("x", py.eval(c"[[0.1], [0.2]]", None, None).unwrap()),
+            ("params", params.into_pyobject(py).unwrap().into_any()),
+            ("shots", int(py, 16)),
+            ("infrastructure", text(py, "lifecycle-expval-unpairable")),
+            ("seed", int(py, 3)),
+        ]
+        .into_py_dict(py)
+        .unwrap();
+        let result = native_qml_functions(py)
+            .getattr("expval")
+            .unwrap()
+            .call((), Some(&kwargs));
+        let err = result.expect_err("qml.expval cannot pair the backend");
+        assert_detached_failed_creation("qml.expval", &err, &LIFE, 1);
     });
 }
 
