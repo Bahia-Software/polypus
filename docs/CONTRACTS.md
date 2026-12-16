@@ -719,6 +719,12 @@ a circuit in the list is neither copied nor transpiled).
   receives. A float reduction over `.items()` therefore adds its terms in the
   same order in every call and process. Dicts travelling the other way
   (`run_qcs`, C-1) may list their keys in any order.
+- Inside Rust a batch may also travel as `PackedCounts`: one key width of 1 to
+  64 bits and the outcomes as integers in ascending order, bit `i` of a key
+  being character `width - 1 - i` of its bitstring. It is the same counts in
+  another form: the rules above hold, and a native reducer gives the same
+  `f64`, bit for bit, from either form. Counts wider than 64 bits stay
+  bitstrings. Python always receives bitstrings.
 
 The per-circuit dict format above is unchanged by C-7: `run_quantum_circuit`
 returns that payload inside a `RunResult` wrapper, whose shape does **not**
@@ -843,7 +849,18 @@ of several registers and the declared width in
 `test_declared_classical_width_is_kept` in
 `tests/python/test_cunqa_run_flow.py` (against a fake that answers as CUNQA
 3.0.0 did) and `tests/python/test_cunqa_real.py` (a real family, opt-in;
-issues #253 and #304).
+issues #253 and #304); counts with integer keys (issue #429) in the tests of
+`crates/polypus-observable/src/packed.rs` (the bit order, the order of the
+outcomes and the conversions),
+`packed_converted_and_text_counts_give_the_same_bits` in
+`crates/polypus-observable/src/{qubo,pauli}.rs` and
+`packed_and_text_counts_give_the_same_bits` in
+`crates/polypus-observable/src/ising.rs` (the same `f64` from either form),
+`compact_counts_are_the_counts_of_run_circuits` in
+`crates/polypus-infrastructure/src/native.rs` (the same counts from either
+method of the native backend), and the battery's
+`compact_run_satisfies_result_contract` check
+(`crates/polypus-backend-conformance/src/checks.rs`).
 
 ---
 
@@ -3750,8 +3767,8 @@ included, is a `TypeError` raised before anything runs.
 | `ev` | One line per | Fields |
 |---|---|---|
 | `run` | run, first | `v` (`1`), `ev`, `flow` (`"train"` or `"run_circuit"`), `id` (the run's effective id), `polypus` (the version that ran it), `method` (the optimizer; `null` for `"run_circuit"`), `dims` (the parameters it optimizes; `null` for `"run_circuit"`), `backend`, `infrastructure`, `n_qpus`, `shots` (per circuit), `seed` (the effective seed; `null` for a run without one, that is `run_quantum_circuit` on `qmio`, while `train` always has one), `t0_unix_ns` |
-| `batch` | planner call that runs circuits: `evaluate`, `execute` or `execute_replicas` | `ev`, `k` (the batch's index in the run, from 0), `op` (the method), `n` (circuits), `shots` (per circuit), `t`, `dt`, `ok` (whether it succeeded) |
-| `wave` | backend call that runs circuits: `run_circuits` or `run_shots_distributed` | `ev`, `k` (its batch; `null` for a call outside a planner batch, which the flows never make), `w` (its index in the batch, from 0), `op`, `n` (circuits; replicas for `run_shots_distributed`), `shots` (the shots per circuit asked for in that call; for `run_shots_distributed`, the sum of `replicas`), `t`, `dt`, `ok`, and for `run_shots_distributed` only, `replicas` (the shots of each replica) |
+| `batch` | planner call that runs circuits: `evaluate`, `execute` or `execute_replicas` (`execute_compact` is recorded as `execute`: the trace does not tell the form of the counts) | `ev`, `k` (the batch's index in the run, from 0), `op` (the method), `n` (circuits), `shots` (per circuit), `t`, `dt`, `ok` (whether it succeeded) |
+| `wave` | backend call that runs circuits: `run_circuits` or `run_shots_distributed` (`run_circuits_compact` is recorded as `run_circuits`, for the same reason) | `ev`, `k` (its batch; `null` for a call outside a planner batch, which the flows never make), `w` (its index in the batch, from 0), `op`, `n` (circuits; replicas for `run_shots_distributed`), `shots` (the shots per circuit asked for in that call; for `run_shots_distributed`, the sum of `replicas`), `t`, `dt`, `ok`, and for `run_shots_distributed` only, `replicas` (the shots of each replica) |
 | `iter` | optimizer iteration | `ev`, `i` (the iteration, from 1), `evals` (candidates scored so far), `batches` (the batches recorded before it), `best` (`TrainProgress.best_fitness`; `null` if it is not finite), `t` (when the optimizer reported the iteration, taken before the `callback` runs) |
 | `metric` | call to QNG's metric (a `VarianceOracle`) | `ev`, `n` (the elements asked for: 1 for `variance`, `dims` for `variance_diagonal`), `t`, `dt` |
 | `end` | run, last | `ev`, `status` (h), `batches`, `waves`, `circuits` (the sum of the batches' `n`), `truncated` (f), `t` |
@@ -3781,13 +3798,15 @@ check with `check_trace` (`tests/python/call_trace.py`).
 - **(c) Every method is forwarded.** Each decorator forwards every method of
   its trait to what it wraps, with the same arguments, and returns what that
   returns, error included, the methods the trait gives a default included:
-  `TracingBackend` the 10 of `QuantumBackend`, `TracingPlanner` the 5 of
+  `TracingBackend` the 12 of `QuantumBackend`, `TracingPlanner` the 6 of
   `Planner`, `TracingVariance` the 2 of `VarianceOracle` and `TracingObserver`
   the 1 of `TrainObserver`. A decorator that kept a default would make other
   calls than the untraced run: the default `run_shots_distributed` would call
-  the wrapper's `run_circuits`, and the default `variance_diagonal` would call
-  `variance` once per element. A method added to one of these traits gets its
-  forwarding, and its test, in the same PR.
+  the wrapper's `run_circuits`, the default `variance_diagonal` would call
+  `variance` once per element, and the default `execute_compact` or
+  `run_circuits_compact` would send a traced run down the bitstring path while
+  the untraced one reduces integer keys. A method added to one of these traits
+  gets its forwarding, and its test, in the same PR.
 
 ### Opening, naming, capping and closing
 
@@ -3978,6 +3997,8 @@ which validates every whole line against it.
     `iter_is_stamped_before_the_observer_and_metric_spans_the_oracle` (a);
     `traced_calls_return_what_untraced_calls_return` (b);
     `tracing_backend_forwards_every_method`,
+    `tracing_backend_forwards_interrupts_mid_wave`,
+    `a_traced_native_run_keeps_its_packed_counts`,
     `tracing_planner_forwards_every_method`,
     `tracing_planner_passes_on_the_callers_cancel_token`,
     `tracing_observer_forwards_every_call` and

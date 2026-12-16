@@ -50,9 +50,13 @@ pub use mem_budget::{
 };
 pub use params::RunParams;
 pub use planner::{
-    merge_counts, BackendCapabilities, CancelToken, CircuitTask, Counts, Interrupt, Planner,
-    PlannerRequirements, SequentialPlanner, ShotDistributingPlanner,
+    merge_counts, BackendCapabilities, BatchCounts, CancelToken, CircuitTask, Counts, Interrupt,
+    Planner, PlannerRequirements, SequentialPlanner, ShotDistributingPlanner,
 };
+/// Re-exported from `polypus-observable`, where the reducers that read them are
+/// defined: the integer-keyed counts of [`BatchCounts::Packed`] and the error of
+/// their constructor, so a backend needs no other dependency to answer with them.
+pub use polypus_observable::{ObservableError, PackedCounts};
 pub use registry::{
     create_registered_backend, is_registered, register_backend, registered_names,
     BackendBuildContext, BackendFactory, OptionValue,
@@ -164,6 +168,31 @@ pub trait QuantumBackend: Send + Sync {
         params: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError>;
 
+    /// [`run_circuits`](Self::run_circuits), free to answer with integer keys
+    /// instead of bitstrings ([`BatchCounts::Packed`]): the same batch, the same
+    /// shots and seeds, the same counts, in the form that costs less to build and
+    /// to reduce. [`SequentialPlanner`] calls this one from `execute_compact` and
+    /// `evaluate`, for a batch that Rust reduces to a cost, and `run_circuits` from
+    /// `execute`, whose caller wants bitstrings.
+    ///
+    /// The answer says which form it is, so nothing has to be declared
+    /// beforehand, and it may differ from call to call. The **default** answers
+    /// with `run_circuits`' bitstrings, which every reducer reads, so a backend
+    /// that has no integers at hand needs nothing. A backend that overrides it
+    /// answers with bitstrings whenever [`PackedCounts`] cannot hold an outcome
+    /// (a classical register wider than 64 bits).
+    ///
+    /// The errors, and how [`cancel`](Self::cancel) and
+    /// [`interrupts_mid_wave`](Self::interrupts_mid_wave) apply, are those of
+    /// `run_circuits`.
+    fn run_circuits_compact(
+        &self,
+        qcs: &[BoundCircuit],
+        params: &RunParams,
+    ) -> Result<BatchCounts, BackendError> {
+        self.run_circuits(qcs, params).map(BatchCounts::Text)
+    }
+
     /// Run a single circuit `qc` under a per-replica shot distribution, returning
     /// one counts map per entry of `shot_batches` (replica `i` runs
     /// `shot_batches[i]` shots). The caller has already apportioned the shots so
@@ -198,8 +227,9 @@ pub trait QuantumBackend: Send + Sync {
     /// Release any held resources (SLURM jobs, cloud sessions, QPU reservations, …).
     fn close(&self) {}
 
-    /// **Asynchronously abort the in-flight [`run_circuits`](Self::run_circuits)
-    /// and [`run_shots_distributed`](Self::run_shots_distributed) calls**, invoked
+    /// **Asynchronously abort the in-flight [`run_circuits`](Self::run_circuits),
+    /// [`run_circuits_compact`](Self::run_circuits_compact) and
+    /// [`run_shots_distributed`](Self::run_shots_distributed) calls**, invoked
     /// from *another thread* while a call runs or is blocked.
     ///
     /// Once a call has started, nothing inside it can poll a [`CancelToken`]: the
@@ -265,8 +295,9 @@ pub trait QuantumBackend: Send + Sync {
     ///
     /// The default is `false`: the wave runs on the calling thread and an
     /// interrupt is seen when it ends. Override it only together with a `cancel`
-    /// that stops a call in flight, and only if `run_circuits` and
-    /// `run_shots_distributed` may run on a thread other than the caller's
+    /// that stops a call in flight, and only if `run_circuits`,
+    /// `run_circuits_compact` and `run_shots_distributed` may run on a thread
+    /// other than the caller's
     /// (a backend whose calls must run Python on the caller's thread must not).
     /// That thread is a new one with the default stack size, and it does not
     /// inherit the caller's thread-local context: a call made inside a
@@ -369,36 +400,91 @@ pub fn validate_run_results(
     expected_circuits: usize,
     expected_shots: u32,
 ) -> Result<(), BackendError> {
-    if counts.len() != expected_circuits {
+    check_circuit_count(counts.len(), expected_circuits)?;
+    for (i, map) in counts.iter().enumerate() {
+        check_outcomes(
+            i,
+            map.is_empty(),
+            || map.values().copied().sum(),
+            expected_shots,
+        )?;
+        check_bitstring_keys(i, map)?;
+    }
+    Ok(())
+}
+
+/// [`validate_run_results`] for the answer of
+/// [`run_circuits_compact`](QuantumBackend::run_circuits_compact), in either
+/// form: the same checks in the same order, with the same messages. A
+/// [`PackedCounts`] has no key to check, its constructor having done it.
+pub fn validate_batch_counts(
+    counts: &BatchCounts,
+    expected_circuits: usize,
+    expected_shots: u32,
+) -> Result<(), BackendError> {
+    match counts {
+        BatchCounts::Text(counts) => {
+            validate_run_results(counts, expected_circuits, expected_shots)
+        }
+        BatchCounts::Packed(counts) => {
+            check_circuit_count(counts.len(), expected_circuits)?;
+            for (i, packed) in counts.iter().enumerate() {
+                check_outcomes(i, packed.is_empty(), || packed.total(), expected_shots)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// One counts map per submitted circuit.
+fn check_circuit_count(got: usize, expected: usize) -> Result<(), BackendError> {
+    if got != expected {
         return Err(BackendError::InvalidResults(format!(
-            "expected one counts map per circuit ({expected_circuits}), got {}",
-            counts.len()
+            "expected one counts map per circuit ({expected}), got {got}"
         )));
     }
-    let expected_shots = u64::from(expected_shots);
-    for (i, map) in counts.iter().enumerate() {
-        if map.is_empty() {
-            return Err(BackendError::InvalidResults(format!(
-                "empty counts map for circuit {i} ({expected_shots} shot(s) requested); an empty \
-                 result has no measurement outcomes and cannot be reduced to a fitness"
-            )));
-        }
-        let total: u64 = map.values().copied().sum();
-        if total != expected_shots {
-            return Err(BackendError::InvalidResults(format!(
-                "counts for circuit {i} sum to {total} shot(s) but {expected_shots} were requested \
-                 (contract C-3 shot conservation)"
-            )));
-        }
-        if let Some(bad) = map
-            .keys()
-            .find(|k| k.is_empty() || !k.bytes().all(|b| b == b'0' || b == b'1'))
-        {
-            return Err(BackendError::InvalidResults(format!(
-                "counts for circuit {i} contain a non-bitstring key {bad:?} (expected a string of \
-                 0/1 outcomes)"
-            )));
-        }
+    Ok(())
+}
+
+/// Circuit `i`'s counts are not `empty` and their `total`, read only if they
+/// are not, is the shots requested.
+fn check_outcomes(
+    i: usize,
+    empty: bool,
+    total: impl FnOnce() -> u64,
+    expected_shots: u32,
+) -> Result<(), BackendError> {
+    if empty {
+        return Err(empty_counts(i, expected_shots));
+    }
+    let total = total();
+    if total != u64::from(expected_shots) {
+        return Err(BackendError::InvalidResults(format!(
+            "counts for circuit {i} sum to {total} shot(s) but {expected_shots} were requested \
+             (contract C-3 shot conservation)"
+        )));
+    }
+    Ok(())
+}
+
+/// The error of a circuit without a single outcome.
+fn empty_counts(i: usize, expected_shots: u32) -> BackendError {
+    BackendError::InvalidResults(format!(
+        "empty counts map for circuit {i} ({expected_shots} shot(s) requested); an empty result \
+         has no measurement outcomes and cannot be reduced to a fitness"
+    ))
+}
+
+/// Every key of circuit `i`'s counts is a non-empty string of `0` and `1`.
+fn check_bitstring_keys(i: usize, map: &HashMap<String, u64>) -> Result<(), BackendError> {
+    if let Some(bad) = map
+        .keys()
+        .find(|k| k.is_empty() || !k.bytes().all(|b| b == b'0' || b == b'1'))
+    {
+        return Err(BackendError::InvalidResults(format!(
+            "counts for circuit {i} contain a non-bitstring key {bad:?} (expected a string of \
+             0/1 outcomes)"
+        )));
     }
     Ok(())
 }
@@ -443,6 +529,59 @@ mod result_validation_tests {
         let batch = vec![counts(&[("0x2", 8)])];
         let err = validate_run_results(&batch, 1, 8).unwrap_err();
         assert!(err.to_string().contains("non-bitstring"));
+    }
+
+    fn packed(entries: &[(u64, u64)]) -> PackedCounts {
+        PackedCounts::new(2, entries.to_vec()).unwrap()
+    }
+
+    /// The checks of packed counts are those of bitstrings, message included;
+    /// each batch here has a later fault too, which must not be the one named.
+    #[test]
+    fn packed_counts_are_rejected_as_their_bitstrings_are() {
+        let empty = packed(&[]);
+        let short = packed(&[(0, 3), (3, 4)]);
+        let good = packed(&[(0, 5), (3, 3)]);
+        let cases = [
+            (
+                vec![empty.clone()],
+                "expected one counts map per circuit (2), got 1",
+            ),
+            (
+                vec![good.clone(), empty],
+                "empty counts map for circuit 1 (8 shot(s) requested); an empty result has no \
+                 measurement outcomes and cannot be reduced to a fitness",
+            ),
+            (
+                vec![good.clone(), short],
+                "counts for circuit 1 sum to 7 shot(s) but 8 were requested (contract C-3 shot \
+                 conservation)",
+            ),
+        ];
+        for (batch, message) in cases {
+            let text = BatchCounts::Packed(batch.clone()).into_text();
+            for batch in [BatchCounts::Packed(batch), BatchCounts::Text(text)] {
+                match validate_batch_counts(&batch, 2, 8) {
+                    Err(BackendError::InvalidResults(got)) => assert_eq!(got, message),
+                    other => panic!("expected InvalidResults({message:?}), got {other:?}"),
+                }
+            }
+        }
+        let batch = BatchCounts::Packed(vec![good.clone(), good]);
+        assert!(validate_batch_counts(&batch, 2, 8).is_ok());
+    }
+
+    #[test]
+    fn text_batches_keep_the_check_of_their_keys() {
+        let batch = BatchCounts::Text(vec![counts(&[("0x2", 8)])]);
+        match validate_batch_counts(&batch, 1, 8) {
+            Err(BackendError::InvalidResults(got)) => assert_eq!(
+                got,
+                "counts for circuit 0 contain a non-bitstring key \"0x2\" (expected a string of \
+                 0/1 outcomes)"
+            ),
+            other => panic!("expected InvalidResults, got {other:?}"),
+        }
     }
 }
 
@@ -576,6 +715,23 @@ mod default_method_tests {
         let sums: Vec<u64> = out.iter().map(|c| c.values().sum()).collect();
         assert_eq!(sums, vec![0, 2, 0, 2, 2, 0]);
         assert!(out[0].is_empty() && out[2].is_empty() && out[5].is_empty());
+    }
+
+    /// A backend that only has bitstrings answers with them, after one
+    /// `run_circuits` call; its error is the same error.
+    #[test]
+    fn run_circuits_compact_defaults_to_the_bitstrings_of_run_circuits() {
+        let backend = MinimalBackend::default();
+        let circuits = [
+            BoundCircuit::Qasm2(String::new()),
+            BoundCircuit::Qasm2(String::new()),
+        ];
+        let one = HashMap::from([("0".to_string(), 1)]);
+        assert_eq!(
+            backend.run_circuits_compact(&circuits, &params()).unwrap(),
+            BatchCounts::Text(vec![one.clone(), one])
+        );
+        assert_eq!(*backend.calls.lock().unwrap(), vec![(2, 1)]);
     }
 
     #[test]

@@ -41,6 +41,7 @@ Everything you implement or name lives in this crate:
 | `BoundCircuit` | a fully bound circuit you receive (`Native`, `Qasm2`, `Foreign`) |
 | `RunParams` | the per-call parameters (`id`, `shots`, `seed`, `opt_level`) |
 | `Counts` | `HashMap<String, u64>` — one bitstring→count map per circuit |
+| `PackedCounts`, `BatchCounts` | a circuit's counts with integer keys, and a batch in either form: for `run_circuits_compact`, which is optional |
 | `BackendError` | how you report failure |
 | `BackendCapabilities` | what a `Planner` may assume about you |
 | `Transpiler` / `OptLevel` / `TranspileOptions` | optional GIL-free circuit rewriting |
@@ -57,14 +58,20 @@ pub trait QuantumBackend: Send + Sync {
     ) -> Result<Vec<HashMap<String, u64>>, BackendError>;
 
     // Everything below has a default — override only what you need.
+    fn run_circuits_compact(&self, qcs: &[BoundCircuit], params: &RunParams)
+        -> Result<BatchCounts, BackendError> { /* run_circuits, as bitstrings */ }
     fn run_shots_distributed(&self, qc: &BoundCircuit, shot_batches: &[u32], params: &RunParams)
         -> Result<Vec<HashMap<String, u64>>, BackendError> { /* replicate + forward */ }
     fn close(&self) {}
     fn cancel(&self) {}
+    fn wants_cancel_watcher(&self) -> bool { false }
+    fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool { false }
     fn capabilities(&self) -> BackendCapabilities { /* unbounded, shot-dist supported */ }
     fn capabilities_for(&self, tasks: &[CircuitTask<'_>])
         -> Result<BackendCapabilities, InfrastructureError> { /* = capabilities() */ }
     fn default_planner(&self) -> Arc<dyn Planner> { /* SequentialPlanner */ }
+    fn replica_count(&self) -> Option<u32> { None }
+    fn walltime(&self) -> Option<Duration> { None }
 }
 ```
 
@@ -76,6 +83,19 @@ A complete, dependency-free example lives in
 [`crates/polypus-backend/tests/third_party_backend.rs`](../crates/polypus-backend/tests/third_party_backend.rs);
 it implements `run_circuits` in a dozen lines and drives it through the shipped
 planners.
+
+**`run_circuits_compact` is an optimization you can skip.** `SequentialPlanner`
+calls this method instead of `run_circuits` from `execute_compact` and
+`evaluate`, which serve a batch that is only going to be reduced to a cost, and
+the native reducers take integer keys as readily as bitstrings. Override it if
+your backend already has its outcomes as integers, so that nobody writes them
+out as text just to parse them back. Return `BatchCounts::Packed` with one
+`PackedCounts::new(width, entries)` per circuit: `width` is the length the
+bitstrings would have, 1 to 64, and bit `i` of a key is the character
+`width - 1 - i` of its bitstring (contract C-3). It must give the counts
+`run_circuits` would, with the same seeds. If some circuit of the batch does not
+fit, answer the whole batch with `BatchCounts::Text`. The shipped
+`validate_batch_counts` checks either form.
 
 ### Circuits you receive: `BoundCircuit`
 
@@ -275,9 +295,9 @@ next ask(), took ... Raise `walltime` or lower the max_evaluations.").
 Four things interact, by design:
 
 1. **Between waves (cooperative).** The `Planner` checks a `CancelToken` and runs
-   a host-interrupt guard *between* waves (a wave is one `run_circuits` or
-   `run_shots_distributed` call), so a Ctrl+C or a cooperative cancel takes effect
-   at the next wave boundary. You get this for free.
+   a host-interrupt guard *between* waves (a wave is one `run_circuits`,
+   `run_circuits_compact` or `run_shots_distributed` call), so a Ctrl+C or a
+   cooperative cancel takes effect at the next wave boundary. You get this for free.
 2. **A call aborted by a signal → `BackendError::Aborted`.** If your backend can
    tell that its in-flight call was interrupted by an external signal — the clearest
    case is a subprocess worker that catches a terminal Ctrl+C delivered to the
@@ -710,7 +730,8 @@ report.assert_conformant(); // panics with the full report if any check FAILED
 **Behaviour** (needs only a healthy backend): results satisfy
 [`validate_run_results`](#reporting-failure-backenderror) over both the native and
 OpenQASM 2.0 representations (count, non-empty, shot conservation C-3, bitstring
-keys); batch order is preserved; an empty batch returns no maps; a batch larger than
+keys); batch order is preserved; `run_circuits_compact`, overridden or not, keeps
+the same contract and order; an empty batch returns no maps; a batch larger than
 `max_concurrency` runs correctly in waves; shot distribution conserves the total,
 including a zero-shot replica; a backend declaring a *finite* `max_concurrency` runs a
 full wave of that size.
@@ -1002,8 +1023,8 @@ third party can build against it. We treat it accordingly.
   make breaking changes to the trait or its types; **patch** bumps (0.9.0 → 0.9.1)
   will not. Pin a minor range (`polypus-backend = "0.9"`) and expect to review the
   changelog when the minor moves. We will keep additive changes additive: new trait
-  methods ship with defaults (as `cancel` and `wants_cancel_watcher` did) rather than
-  as breaking additions. From **0.8.0**, `BackendError` is `#[non_exhaustive]`
+  methods ship with defaults (as `cancel`, `wants_cancel_watcher` and
+  `run_circuits_compact` did) rather than as breaking additions. From **0.8.0**, `BackendError` is `#[non_exhaustive]`
   (#349): a `match` on it outside `polypus-backend` needs a `_` arm, and a new
   variant is an additive change. Making it non-exhaustive was itself the breaking
   change, so code written against 0.7.x that matched it exhaustively must add that

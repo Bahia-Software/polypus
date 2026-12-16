@@ -231,6 +231,7 @@ impl Conformance {
                     &self.representations,
                 ));
                 checks.push(checks::order_preserved(backend.as_ref(), self.shots));
+                checks.push(checks::compact_results(backend.as_ref(), self.shots));
                 checks.push(checks::empty_batch(backend.as_ref(), self.shots));
                 checks.push(checks::multi_wave_batch(backend.as_ref(), self.shots));
                 checks.push(checks::shot_distribution(backend.as_ref(), self.shots));
