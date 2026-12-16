@@ -115,6 +115,9 @@ _DeStrategy = Literal["rand1bin", "shade", "lshade"]
 # `Adam.rule`: how the gradient becomes a step (bindings/adam.rs). Any other
 # name raises `ValueError`.
 _AdamRule = Literal["adam", "momentum"]
+# What `train` and `qml.train` do when the run fails: raise the error, which
+# carries `partial_result`, or return that result.
+_OnFailure = Literal["raise", "return"]
 # `options` of a registry-backed backend: each value a `str` or a list/tuple of
 # `str` (docs/adr/0005-registry-option-values.md).
 _Options = dict[str, Union[str, list[str], tuple[str, ...]]]
@@ -512,6 +515,10 @@ class TrainResult:
     def seed(self) -> int: ...
     @property
     def id(self) -> str: ...
+    @property
+    def interrupted(self) -> bool: ...
+    @property
+    def error(self) -> Optional[BaseException]: ...
 
 # What a training `callback` receives once per iteration; read-only, and
 # `best_params` is a new list on every access.
@@ -663,6 +670,7 @@ def train(
     callback: Optional[_TrainCallback] = None,
     trace: Optional[Union[str, PathLike[str]]] = None,
     target: Optional[_Target] = None,
+    on_failure: _OnFailure = "raise",
 ) -> TrainResult: ...
 def run_quantum_circuit(
     qc: Union[QuantumCircuit, Circuit, str],
