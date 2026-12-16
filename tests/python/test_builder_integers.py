@@ -274,8 +274,17 @@ class TestOptimizerMinimumsStayInTrain:
                 lambda: polypus.DE(population_size=3),
                 "population_size must be at least 4",
             ),
+            (
+                lambda: polypus.PSO(population_size=0),
+                "invalid population_size: must be at least 1",
+            ),
         ],
-        ids=["adam-max_iters", "cmaes-generations", "de-population_size"],
+        ids=[
+            "adam-max_iters",
+            "cmaes-generations",
+            "de-population_size",
+            "pso-population_size",
+        ],
     )
     def test_a_setting_below_its_minimum_is_built_and_refused_by_train(
         self, monkeypatch, method, message
