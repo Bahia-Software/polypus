@@ -238,3 +238,34 @@ fn valid_circuits_are_unaffected() {
         .expect("a valid circuit still runs");
     assert_eq!(sv.num_qubits(), 2);
 }
+
+/// A dynamic circuit with out-of-range qubits, assembled without validation:
+/// sizing its memory (`statevectors_per_circuit`, which plans the branch
+/// tree and runs before the simulator's structural check on the native
+/// backend) does not panic, and the run fails with the typed error.
+#[test]
+fn dynamic_circuit_with_out_of_range_qubit_is_a_typed_error() {
+    let circuit = ConcreteCircuit::new_unchecked(
+        2,
+        vec![
+            GateInstruction::H(0),
+            GateInstruction::Measure { qubit: 0, cbit: 0 },
+            GateInstruction::Measure { qubit: 5, cbit: 1 },
+            GateInstruction::X(6),
+            GateInstruction::Reset(7),
+            GateInstruction::IfBit {
+                cbit: 0,
+                gate: Box::new(GateInstruction::X(8)),
+            },
+            GateInstruction::Measure { qubit: 9, cbit: 2 },
+        ],
+    );
+    assert!(polypus_sim::statevectors_per_circuit(&circuit, 1024) >= 1);
+    let err = StatevectorSimulator::new()
+        .run_and_sample(&circuit, 16, 0)
+        .unwrap_err();
+    assert!(
+        matches!(err, SimError::QubitIndexOutOfRange { num_qubits: 2, .. }),
+        "{err:?}"
+    );
+}

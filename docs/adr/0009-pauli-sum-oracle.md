@@ -1,7 +1,7 @@
 # ADR 0009 — Pauli-sum oracle: one circuit per measurement group, in one planner call per window
 
 - **Status:** Proposed (2026-11)
-- **Contracts:** [C-3 · Measurement counts format](../CONTRACTS.md#c-3--measurement-counts-format), [C-4 · Measurement placement](../CONTRACTS.md#c-4--measurement-placement-terminal-measurements), [C-5 · Optimizer ↔ oracle](../CONTRACTS.md#c-5--optimizer--oracle-contract-polypus-optimizers), [C-7 · Seeding & run manifest](../CONTRACTS.md#c-7--seeding--run-manifest-python-entry-points); C-12 (call trace) is unchanged
+- **Contracts:** [C-3 · Measurement counts format](../CONTRACTS.md#c-3--measurement-counts-format), [C-4 · Dynamic circuits](../CONTRACTS.md#c-4--dynamic-circuits), [C-5 · Optimizer ↔ oracle](../CONTRACTS.md#c-5--optimizer--oracle-contract-polypus-optimizers), [C-7 · Seeding & run manifest](../CONTRACTS.md#c-7--seeding--run-manifest-python-entry-points); C-12 (call trace) is unchanged
 - **Supersedes:** —
 - **Issue / PRs:** #531 (epic #528, step 3 of #424); builds on #529 (multi-qubit `PauliSum`, exact H2) and #530 (qubit-wise grouping and parity reducer)
 - **Amended by:** #667 (2026-11): decision 6 runs the candidates in windows, one call per window; every group's counts must total the shots; zero-coefficient terms are in no group

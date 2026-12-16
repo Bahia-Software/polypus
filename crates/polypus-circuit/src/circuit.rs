@@ -5,7 +5,8 @@ use crate::custom_gate::GateDefinition;
 use crate::error::CircuitError;
 use crate::expr::{evaluate_constant, Classified, ExprArena, ParamExpr};
 use crate::gate::{
-    first_repeated_qubit, qubit_index_violation, GateInstruction, GateParam, MeasuredQubits,
+    first_repeated_qubit, is_dynamic, qubit_index_violation, DynamicCache, GateInstruction,
+    GateParam,
 };
 use crate::limits::MAX_REGISTER_BITS;
 use crate::qasm;
@@ -46,15 +47,15 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct ParameterizedCircuit {
     // The fields are private so the invariants `try_push` establishes (qubits
-    // in range, distinct operands, terminal measurement, `num_params` covering
-    // every `Param`) hold for every circuit built outside this crate.
+    // in range, distinct operands, unitary `IfBit` bodies, `num_params`
+    // covering every `Param`) hold for every circuit built outside this crate.
     /// Number of qubits in the (single) quantum register.
     pub(crate) num_qubits: usize,
     /// Number of free parameters. Kept in sync automatically by the builder:
     /// adding a gate with `Param(i)` grows it to at least `i + 1`.
     pub(crate) num_params: usize,
     /// The instruction sequence, in execution order. Read-only outside this
-    /// crate (through [`gates`](Self::gates)), so the `measured` cache cannot
+    /// crate (through [`gates`](Self::gates)), so the `dynamic` cache cannot
     /// go stale behind `try_push`'s back:
     ///
     /// ```compile_fail,E0616
@@ -62,14 +63,14 @@ pub struct ParameterizedCircuit {
     /// qc.gates.clear();
     /// ```
     pub(crate) gates: Vec<GateInstruction>,
-    /// Push-time cache backing the C-4 check in [`try_push`](Self::try_push).
-    /// Derived from `gates`, never part of the circuit's identity. A circuit
-    /// assembled with a struct literal (the importers, `from_parts_unchecked`)
-    /// starts with `MeasuredQubits::default()`, its "not derived yet" state,
-    /// and the next push rebuilds it from `gates`. Once derived, it is only
-    /// kept in sync by `try_push` itself: in-crate code that changes `gates` of
-    /// an existing circuit any other way must reset it to the default too.
-    pub(crate) measured: MeasuredQubits,
+    /// Push-time cache answering [`is_dynamic`](Self::is_dynamic). Derived
+    /// from `gates`, never part of the circuit's identity. A circuit assembled
+    /// with a struct literal (the importers, `from_parts_unchecked`) starts
+    /// with `DynamicCache::default()`, its "not derived yet" state, and the
+    /// next push rebuilds it from `gates`. Once derived, it is only kept in
+    /// sync by `try_push` itself: in-crate code that changes `gates` of an
+    /// existing circuit any other way must reset it to the default too.
+    pub(crate) dynamic: DynamicCache,
     /// The expressions [`GateParam::Expr`] angles refer to.
     pub(crate) exprs: ExprArena,
     /// The names given to free parameters `0..param_names.len()` (by an
@@ -84,7 +85,7 @@ pub struct ParameterizedCircuit {
     pub(crate) declared_clbits: Option<usize>,
 }
 
-/// Structural equality over the circuit itself. The `measured` cache is derived
+/// Structural equality over the circuit itself. The `dynamic` cache is derived
 /// from `gates`, so two circuits that differ only in whether that cache has been
 /// materialised yet are the same circuit. Expressions compare by content, not
 /// by where they are stored: two circuits whose gates use equal expressions are
@@ -137,27 +138,39 @@ fn same_instruction(
 }
 
 /// The checks [`ParameterizedCircuit::try_push`] makes before it appends
-/// `gate` to a circuit of `num_qubits` qubits whose measured qubits are those
-/// for which `is_measured` holds and whose expressions are `exprs`. The first
-/// that fails is the error. [`ParameterizedCircuit::try_compose`] makes them
-/// for every instruction it appends, before appending any.
+/// `gate` to a circuit of `num_qubits` qubits whose expressions are `exprs`.
+/// The first that fails is the error. [`ParameterizedCircuit::try_compose`]
+/// makes them for every instruction it appends, before appending any.
 fn check_instruction(
     gate: &GateInstruction,
     num_qubits: usize,
-    is_measured: impl Fn(usize) -> bool,
     exprs: &ExprArena,
 ) -> Result<(), CircuitError> {
-    // The first measured operand in operand order, for any arity.
-    if let Some(&qubit) = gate.acts_on().qubits().iter().find(|&&q| is_measured(q)) {
-        return Err(CircuitError::QubitAlreadyMeasured { qubit });
+    // An `IfBit` conditions one unitary; the checks below then apply to it
+    // through delegation (operands, angles), and to the bit it reads.
+    if let GateInstruction::IfBit { gate: inner, .. } = gate {
+        let refused = match **inner {
+            GateInstruction::Measure { .. } => Some("measure"),
+            GateInstruction::MeasureAll => Some("measure_all"),
+            GateInstruction::Reset(_) => Some("reset"),
+            GateInstruction::Barrier(_) => Some("barrier"),
+            GateInstruction::IfBit { .. } => Some("a nested IfBit"),
+            _ => None,
+        };
+        if let Some(what) = refused {
+            return Err(CircuitError::InvalidConditionalGate {
+                reason: format!("it conditions {what}; only a unitary gate may be conditioned"),
+            });
+        }
     }
-    // Every qubit reference in range: unitary operands, a measurement target
-    // and barrier operands (`MeasureAll` spans the register by definition).
+    // Every qubit reference in range: unitary operands, a measurement or reset
+    // target and barrier operands (`MeasureAll` spans the register by definition).
     if let Some(qubit) = qubit_index_violation(std::slice::from_ref(gate), num_qubits) {
         return Err(CircuitError::QubitOutOfRange { qubit, num_qubits });
     }
-    // A measurement target within the classical bound, so `num_clbits` and
-    // every export stay finite and agree with what an importer accepts.
+    // A measurement target or the bit an `IfBit` reads within the classical
+    // bound, so `num_clbits` and every export stay finite and agree with what
+    // an importer accepts.
     if let Some(cbit) = gate.max_cbit().filter(|&c| c >= MAX_REGISTER_BITS) {
         return Err(CircuitError::ClbitOutOfRange {
             cbit,
@@ -195,7 +208,7 @@ impl ParameterizedCircuit {
             num_qubits,
             num_params: 0,
             gates: Vec::new(),
-            measured: MeasuredQubits::default(),
+            dynamic: DynamicCache::default(),
             exprs: ExprArena::default(),
             param_names: Vec::new(),
             declared_clbits: None,
@@ -203,7 +216,7 @@ impl ParameterizedCircuit {
     }
 
     /// A circuit with these raw parts and **no validation**: qubit range,
-    /// distinct operands, terminal measurement and `num_params` are not
+    /// distinct operands, `IfBit` bodies and `num_params` are not
     /// checked. For tests of the consumers' own defensive checks only; build
     /// circuits with the builder or [`try_push`](Self::try_push).
     #[doc(hidden)]
@@ -392,7 +405,7 @@ impl ParameterizedCircuit {
         let mut pending: Vec<&GateDefinition> = self
             .gates
             .iter()
-            .filter_map(|gate| match gate {
+            .filter_map(|gate| match gate.unconditioned() {
                 GateInstruction::Custom(call) => Some(call.definition()),
                 _ => None,
             })
@@ -425,26 +438,34 @@ impl ParameterizedCircuit {
     /// on declared classical bits) and keeping `num_params`
     /// in sync. Use this from host languages (e.g. Python bindings) where
     /// invalid input must surface as a recoverable error, not a panic.
+    ///
+    /// A gate after a measurement of one of its qubits, a
+    /// [`Reset`](GateInstruction::Reset) and an
+    /// [`IfBit`](GateInstruction::IfBit) are accepted and make the circuit
+    /// dynamic ([`is_dynamic`](Self::is_dynamic)); an `IfBit` must condition a
+    /// unitary ([`CircuitError::InvalidConditionalGate`] otherwise).
     pub fn try_push(&mut self, gate: GateInstruction) -> Result<(), CircuitError> {
-        // Terminal-measurement model (contract C-4): a unitary gate may not act
-        // on a qubit that an earlier instruction already measured. The existing
-        // prefix is already valid, so only the new gate can offend. Answered from
-        // the incremental `measured` cache — rescanning `gates` here made building
-        // a circuit quadratic in its gate count. Checked before any mutation
-        // below; the cache itself is only advanced on the success path.
-        self.measured.sync(&self.gates);
-        check_instruction(
-            &gate,
-            self.num_qubits,
-            |q| self.measured.contains(q),
-            &self.exprs,
-        )?;
+        check_instruction(&gate, self.num_qubits, &self.exprs)?;
         for param in gate.params() {
             self.track_param(param);
         }
-        self.measured.record(&gate);
+        // The incremental cache keeps `is_dynamic` O(1) per push; rescanning
+        // `gates` would make building a circuit quadratic in its gate count.
+        self.dynamic.sync(&self.gates);
+        self.dynamic.record(&gate);
         self.gates.push(gate);
         Ok(())
+    }
+
+    /// Whether the circuit is dynamic: it holds a reset, an `IfBit`, or a
+    /// gate after a measurement of one of its qubits (see
+    /// [`is_dynamic`](crate::is_dynamic), ADR 0011).
+    pub fn is_dynamic(&self) -> bool {
+        if self.dynamic.is_derived() {
+            self.dynamic.is_dynamic()
+        } else {
+            is_dynamic(&self.gates)
+        }
     }
 
     /// Append a raw [`GateInstruction`], validating qubit indices and keeping
@@ -473,15 +494,15 @@ impl ParameterizedCircuit {
     ///   larger of the two. Expressions are copied into this circuit, and this
     ///   circuit adopts the names `other` gives to parameters it does not name
     ///   ([`param_names`](Self::param_names)).
-    /// - Classical bits are not renumbered: a measurement keeps its bit, and two
-    ///   measurements into one bit follow the last-write rule of contract C-3.
+    /// - Classical bits are not renumbered: a measurement keeps its bit, and so
+    ///   does an `IfBit`; two measurements into one bit follow the last-write
+    ///   rule of contract C-3.
     /// - [`MeasureAll`](GateInstruction::MeasureAll) and a barrier over all
     ///   qubits stay as they are when both circuits have `n` qubits and
     ///   `qubits` is `0..n`. Otherwise they become a measurement of
     ///   `qubits[i]` into bit `i` for each `i`, and a barrier over `qubits`.
     ///
     /// Every instruction is checked as [`try_push`](Self::try_push) checks it,
-    /// in order and against the same record of measured qubits (contract C-4),
     /// before any is appended: on error the circuit is unchanged. Nothing of
     /// this circuit is copied to achieve that, and a call costs what `other`
     /// holds rather than what this circuit holds, so composing in a loop stays
@@ -507,8 +528,7 @@ impl ParameterizedCircuit {
     ///   differently from this circuit, or gives it a name this circuit gives
     ///   to another parameter.
     /// - Any error [`try_push`](Self::try_push) would return for one of the
-    ///   instructions, such as [`CircuitError::QubitAlreadyMeasured`] for a
-    ///   gate on a qubit this circuit has measured.
+    ///   instructions.
     pub fn try_compose(
         &mut self,
         other: &ParameterizedCircuit,
@@ -561,22 +581,11 @@ impl ParameterizedCircuit {
             }
         }
 
-        // Each instruction passes the checks `try_push` makes, in order, before
-        // any is appended. A qubit counts as measured when this circuit measured
-        // it or an instruction placed before it does: those are recorded apart,
-        // so the circuit's own record is neither changed nor copied. Its
-        // expressions are still `other`'s, so they must resolve there.
-        self.measured.sync(&self.gates);
-        let mut placed_measured = MeasuredQubits::default();
-        placed_measured.sync(&[]);
+        // Each instruction passes the checks `try_push` makes before any is
+        // appended. Its expressions are still `other`'s, so they must resolve
+        // there.
         for gate in &placed {
-            check_instruction(
-                gate,
-                self.num_qubits,
-                |q| self.measured.contains(q) || placed_measured.contains(q),
-                &other.exprs,
-            )?;
-            placed_measured.record(gate);
+            check_instruction(gate, self.num_qubits, &other.exprs)?;
         }
 
         // Nothing below fails: every expression resolves in `other` and every
@@ -975,6 +984,140 @@ impl ParameterizedCircuit {
         self.push(GateInstruction::MeasureAll)
     }
 
+    // ── Dynamic instructions (ADR 0011) ──────────────────────────────────
+
+    /// Reset `qubit` to `|0⟩`. Makes the circuit dynamic.
+    ///
+    /// # Panics
+    ///
+    /// Where [`try_reset`](Self::try_reset) returns an error.
+    pub fn reset(self, qubit: usize) -> Self {
+        self.push(GateInstruction::Reset(qubit))
+    }
+
+    /// Fallible version of [`reset`](Self::reset).
+    ///
+    /// # Errors
+    ///
+    /// [`CircuitError::QubitOutOfRange`] for a qubit outside the register.
+    pub fn try_reset(mut self, qubit: usize) -> Result<Self, CircuitError> {
+        self.try_push(GateInstruction::Reset(qubit))?;
+        Ok(self)
+    }
+
+    /// Apply `gate` when classical bit `cbit` holds 1 (an unwritten bit reads
+    /// 0). Makes the circuit dynamic.
+    ///
+    /// ```
+    /// use polypus_circuit::{GateInstruction, ParameterizedCircuit};
+    ///
+    /// let teleport_fixup = ParameterizedCircuit::new(3)
+    ///     .measure(1, 1)
+    ///     .if_bit(1, GateInstruction::X(2));
+    /// assert!(teleport_fixup.is_dynamic());
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Where [`try_if_bit`](Self::try_if_bit) returns an error.
+    pub fn if_bit(self, cbit: usize, gate: GateInstruction) -> Self {
+        self.push(GateInstruction::IfBit {
+            cbit,
+            gate: Box::new(gate),
+        })
+    }
+
+    /// Fallible version of [`if_bit`](Self::if_bit).
+    ///
+    /// # Errors
+    ///
+    /// - [`CircuitError::InvalidConditionalGate`] if `gate` is not a unitary
+    ///   (a measurement, a reset, a barrier or an `IfBit`);
+    /// - [`CircuitError::ClbitOutOfRange`] for a bit at or above the bound a
+    ///   measurement has;
+    /// - the errors [`try_push`](Self::try_push) returns for `gate` itself.
+    pub fn try_if_bit(mut self, cbit: usize, gate: GateInstruction) -> Result<Self, CircuitError> {
+        self.try_push(GateInstruction::IfBit {
+            cbit,
+            gate: Box::new(gate),
+        })?;
+        Ok(self)
+    }
+
+    /// Apply every gate of `gates`, in order, when classical bit `cbit` holds
+    /// 1: one [`IfBit`](GateInstruction::IfBit) per gate. Exact, because no
+    /// unitary can change the bit.
+    ///
+    /// # Panics
+    ///
+    /// Where [`try_if_bit_block`](Self::try_if_bit_block) returns an error.
+    pub fn if_bit_block(
+        self,
+        cbit: usize,
+        gates: impl IntoIterator<Item = GateInstruction>,
+    ) -> Self {
+        self.try_if_bit_block(cbit, gates)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible version of [`if_bit_block`](Self::if_bit_block). On an error
+    /// no gate of the block is appended.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`try_if_bit`](Self::try_if_bit), for the first gate refused.
+    pub fn try_if_bit_block(
+        mut self,
+        cbit: usize,
+        gates: impl IntoIterator<Item = GateInstruction>,
+    ) -> Result<Self, CircuitError> {
+        self.push_if_bit_block(cbit, gates)?;
+        Ok(self)
+    }
+
+    /// Check that [`try_push`](Self::try_push) would accept
+    /// `IfBit { cbit, gate }`, without appending it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`try_if_bit`](Self::try_if_bit).
+    #[doc(hidden)]
+    pub fn check_if_bit(&self, cbit: usize, gate: &GateInstruction) -> Result<(), CircuitError> {
+        let probe = GateInstruction::IfBit {
+            cbit,
+            gate: Box::new(gate.clone()),
+        };
+        check_instruction(&probe, self.num_qubits, &self.exprs)
+    }
+
+    /// Append the block of [`try_if_bit_block`](Self::try_if_bit_block) in
+    /// place. Every instruction is checked before any is appended, so on an
+    /// error `self` is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`try_if_bit_block`](Self::try_if_bit_block).
+    pub fn push_if_bit_block(
+        &mut self,
+        cbit: usize,
+        gates: impl IntoIterator<Item = GateInstruction>,
+    ) -> Result<(), CircuitError> {
+        let block: Vec<GateInstruction> = gates
+            .into_iter()
+            .map(|gate| GateInstruction::IfBit {
+                cbit,
+                gate: Box::new(gate),
+            })
+            .collect();
+        for gate in &block {
+            check_instruction(gate, self.num_qubits, &self.exprs)?;
+        }
+        for gate in block {
+            self.try_push(gate)?;
+        }
+        Ok(())
+    }
+
     // ── Introspection ────────────────────────────────────────────────────
 
     /// Number of qubits in the (single) quantum register.
@@ -1068,8 +1211,18 @@ impl ParameterizedCircuit {
                 GateInstruction::Custom(call) if call.has_free_angles() => {
                     GateInstruction::Custom(call.bind(&mut resolve)?)
                 }
-                // Exhaustive over the vocabulary (no wildcard arm), so a new
-                // parameterised gate can never slip through unbound.
+                GateInstruction::IfBit { cbit, gate: inner } => match &**inner {
+                    GateInstruction::Custom(call) if call.has_free_angles() => {
+                        GateInstruction::IfBit {
+                            cbit: *cbit,
+                            gate: Box::new(GateInstruction::Custom(call.bind(&mut resolve)?)),
+                        }
+                    }
+                    _ => gate.try_map_params(&mut resolve)?,
+                },
+                // `try_map_params` is exhaustive over the vocabulary (it has no
+                // wildcard arm), so a new parameterised gate can never slip
+                // through unbound.
                 _ => gate.try_map_params(&mut resolve)?,
             };
             gates.push(bound);
@@ -1244,8 +1397,8 @@ impl ConcreteCircuit {
     ///
     /// - [`CircuitError::QubitOutOfRange`] / [`CircuitError::IdenticalQubits`]
     ///   for an operand outside the register or named twice by one gate;
-    /// - [`CircuitError::QubitAlreadyMeasured`] for a gate after a measurement
-    ///   of one of its qubits (contract C-4);
+    /// - [`CircuitError::InvalidConditionalGate`] for an `IfBit` that does not
+    ///   condition a unitary;
     /// - [`CircuitError::ClbitOutOfRange`] for a measurement into a classical
     ///   bit at or above the register bound;
     /// - [`CircuitError::ParamIndexOutOfBounds`] for a free `Param`,
@@ -1304,6 +1457,12 @@ impl ConcreteCircuit {
     /// Number of qubits in the (single) quantum register.
     pub fn num_qubits(&self) -> usize {
         self.num_qubits
+    }
+
+    /// Whether the circuit is dynamic (see
+    /// [`ParameterizedCircuit::is_dynamic`]). O(G) in the gate count.
+    pub fn is_dynamic(&self) -> bool {
+        is_dynamic(&self.gates)
     }
 
     /// The instruction sequence; every angle is a finite `Fixed` value.
@@ -1372,6 +1531,8 @@ impl ConcreteCircuit {
     ///
     /// # Errors
     ///
+    /// - [`CircuitError::DynamicCircuit`] for a dynamic circuit (a reset, an
+    ///   `IfBit` or a gate after a measurement), which has no inverse;
     /// - [`CircuitError::NotInvertible`] for the first measurement (`measure`,
     ///   `measure_all`), which is not unitary, or call of a declared gate,
     ///   whose inverse is not an instruction of the vocabulary;
@@ -1379,6 +1540,11 @@ impl ConcreteCircuit {
     ///   `new_unchecked` that it would reject (a free parameter, an
     ///   expression, an operand out of range).
     pub fn inverse(&self) -> Result<Self, CircuitError> {
+        if self.is_dynamic() {
+            return Err(CircuitError::DynamicCircuit {
+                operation: "inverse",
+            });
+        }
         // Each instruction's inverse, in its own order of application, in
         // circuit order, so an error names the first instruction refused.
         let mut parts = Vec::with_capacity(self.gates.len());
@@ -1464,18 +1630,18 @@ impl ConcreteCircuit {
     ///
     /// Panics if a gate parameter cannot be resolved (an unbound
     /// [`GateParam::Param`] or [`GateParam::Expr`], or a [`GateParam::Fixed`]
-    /// holding a non-finite value), or if the sequence violates the terminal-measurement model (a
-    /// gate acting on an already-measured qubit; contract C-4). None can happen
-    /// for circuits produced by [`ParameterizedCircuit::assign_parameters`];
-    /// all are only possible for a circuit from the hidden `new_unchecked`. For
-    /// a fallible export, use [`try_to_qir`](Self::try_to_qir).
+    /// holding a non-finite value), which is only possible for a circuit from
+    /// the hidden `new_unchecked`, or if the circuit is dynamic (a reset, an
+    /// `IfBit` or a gate after a measurement; ADR 0011), which the Base
+    /// Profile cannot express. For a fallible export, use
+    /// [`try_to_qir`](Self::try_to_qir).
     #[deprecated(
         since = "0.8.0",
         note = "panics on circuits it cannot export; use `try_to_qir`"
     )]
     pub fn to_qir(&self) -> String {
         self.try_to_qir().expect(
-            "ConcreteCircuit is invalid (unbound Param or Expr, non-finite fixed angle, or a gate after a measurement); build it via ParameterizedCircuit",
+            "ConcreteCircuit cannot be exported to QIR (a dynamic circuit, which the Base Profile cannot express, or an unbound Param or Expr or a non-finite fixed angle); use try_to_qir",
         )
     }
 
@@ -1485,12 +1651,9 @@ impl ConcreteCircuit {
     ///
     /// # Errors
     ///
-    /// [`CircuitError::QubitAlreadyMeasured`] for a gate acting on an
-    /// already-measured qubit (contract C-4), and the errors of an unbound or
-    /// non-finite angle. None can happen for circuits produced by
-    /// [`ParameterizedCircuit::assign_parameters`] or
-    /// [`try_new`](Self::try_new); all are only possible for a circuit from
-    /// the hidden `new_unchecked`.
+    /// [`CircuitError::DynamicCircuit`] for a dynamic circuit (ADR 0011), and,
+    /// for a circuit from the hidden `new_unchecked` only, the errors of an
+    /// unbound or non-finite angle.
     pub fn try_to_qir(&self) -> Result<String, CircuitError> {
         qir::write_qir(
             self.num_qubits,
@@ -1558,6 +1721,26 @@ pub(crate) fn num_clbits(num_qubits: usize, gates: &[GateInstruction]) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn if_bit_block_is_atomic() {
+        let mut qc = ParameterizedCircuit::new(2).h(0).measure(0, 0);
+        let gates = qc.gates().to_vec();
+        let dynamic = qc.is_dynamic();
+        let err = qc
+            .push_if_bit_block(0, [GateInstruction::X(1), GateInstruction::X(9)])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CircuitError::QubitOutOfRange { qubit: 9, .. }
+        ));
+        assert_eq!(qc.gates(), gates);
+        assert_eq!(qc.is_dynamic(), dynamic);
+        assert!(!qc.is_dynamic());
+        // The same block without the bad gate lands, and turns it dynamic.
+        qc.push_if_bit_block(0, [GateInstruction::X(1)]).unwrap();
+        assert!(qc.is_dynamic());
+    }
     use crate::Param;
 
     fn named(names: &[&str]) -> ParameterizedCircuit {

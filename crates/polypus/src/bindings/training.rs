@@ -235,7 +235,7 @@ pub fn train<'py>(
     let dimensions = checked_dimensions(&dimensions)?;
     // Native circuits know their parameter count — catch a mismatch with the
     // requested optimisation dimensions before any QPU work starts.
-    let circuit_source = extract_circuit_source(&qc);
+    let circuit_source = extract_circuit_source(&qc)?;
     if let Some(num_params) = circuit_source.num_params() {
         if num_params != dimensions as usize {
             return Err(configuration_error(format!(
@@ -254,6 +254,9 @@ pub fn train<'py>(
         &selection,
         matches!(circuit_source, CircuitSource::Qiskit(_)),
     )?;
+    prepare::reject_dynamic_on_cunqa(&selection, || {
+        super::compatibility::template_is_dynamic(qc.py(), &circuit_source)
+    })?;
     // Rotosolve's step is exact only on single-frequency circuits: checked
     // before any backend, and so any CUNQA allocation, exists.
     if is_rotosolve(&method) {

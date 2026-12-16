@@ -48,6 +48,11 @@ impl QuantumBackend for LocalBackend {
         if qcs.is_empty() {
             return Ok(Vec::new());
         }
+        // A transpiler that does not declare it keeps dynamic instructions is
+        // never handed a dynamic circuit (ADR 0011): `transpiled` would skip it
+        // silently. The native backend's refusal, before any Python work.
+        crate::native::refuse_dynamic_to_transpiler(self.transpiler.as_ref(), qcs)
+            .inspect_err(|e| log::error!("local (Aer) backend refused a circuit: {e}"))?;
         // Native circuits are transpiled in pure Rust and written as OpenQASM
         // 2.0 before attaching, so the export does not hold the GIL (#430);
         // Qiskit circuits pass through untouched (Aer transpiles them). An error
@@ -112,7 +117,7 @@ impl QuantumBackend for LocalBackend {
                 let cores = std::thread::available_parallelism()
                     .map(|c| c.get())
                     .unwrap_or(1);
-                let max_parallel_experiments = max_statevector_concurrency(widest, cores);
+                let max_parallel_experiments = max_statevector_concurrency(widest, cores, 1);
                 kwargs
                     .set_item("max_parallel_experiments", max_parallel_experiments)
                     .map_err(conv)?;
@@ -213,7 +218,7 @@ impl QuantumBackend for LocalBackend {
             },
         )?;
         Ok(BackendCapabilities {
-            max_concurrency: crate::wave_concurrency(widest, cores, tasks.len()),
+            max_concurrency: crate::wave_concurrency(widest, cores, tasks.len(), 1),
             supports_shot_distribution: true,
         })
     }
@@ -690,6 +695,56 @@ mod tests {
                 us(written)
             );
         }
+    }
+
+    struct CountingTranspiler(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Transpiler for CountingTranspiler {
+        fn transpile(
+            &self,
+            circuit: &polypus_circuit::ConcreteCircuit,
+            _opts: &TranspileOptions,
+        ) -> polypus_circuit::ConcreteCircuit {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            circuit.clone()
+        }
+    }
+
+    /// ADR 0011 (carried from Task 4): Aer runs dynamic circuits, but a user
+    /// transpiler that does not declare it keeps dynamic instructions is not
+    /// called with one and the run fails with the native backend's error,
+    /// before any Python work (no interpreter is needed to see it).
+    #[test]
+    fn non_identity_transpiler_rejects_dynamic_before_aer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = LocalBackend::new("statevector".to_string(), None);
+        backend.transpiler = Box::new(CountingTranspiler(Arc::clone(&calls)));
+        let dynamic = BoundCircuit::Native(
+            ParameterizedCircuit::new(2)
+                .h(0)
+                .measure(0, 0)
+                .if_bit(0, polypus_circuit::GateInstruction::X(1))
+                .assign_parameters(&[])
+                .unwrap(),
+        );
+        let params = RunParams {
+            id: "dynamic-transpiler".to_string(),
+            shots: 4,
+            seed: Some(1),
+            opt_level: crate::OptLevel::default(),
+        };
+        match backend.run_circuits(std::slice::from_ref(&dynamic), &params) {
+            Err(BackendError::NativeCircuit(message)) => {
+                assert!(
+                    message.contains("transpiler") && message.contains("dynamic"),
+                    "{message}"
+                )
+            }
+            other => panic!("expected NativeCircuit, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     /// Issue #147 follow-up: a `KeyboardInterrupt` CPython raises while reading a

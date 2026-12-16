@@ -100,19 +100,31 @@ pub fn shot_groups(shot_batches: &[u32]) -> Vec<(usize, u32, usize)> {
 /// Aer efficient.
 ///
 /// The "does it fit" test uses the **pure memory limit**
-/// `max_statevector_concurrency(widest, usize::MAX)` — how many statevectors the
-/// budget holds, with the thread count removed — **not** the thread-capped cap.
+/// `max_statevector_concurrency(widest, usize::MAX, statevectors_per_circuit)` —
+/// how many circuits the budget holds, with the thread count removed — **not**
+/// the thread-capped cap.
 /// That is what makes the decision independent of `cores`: a thread-based gate
 /// (`cap >= cores`) degenerates when `cores == 1`, where the cap always equals
 /// `cores` regardless of qubit count and would wrongly report a single wave for a
 /// memory-heavy batch. When a split *is* needed, the reported cap is the ordinary
-/// thread-and-budget bound `max_statevector_concurrency(widest, cores)`.
-pub fn wave_concurrency(widest_qubits: usize, cores: usize, batch_len: usize) -> usize {
+/// thread-and-budget bound
+/// `max_statevector_concurrency(widest, cores, statevectors_per_circuit)`.
+///
+/// Every circuit of the batch is counted as `statevectors_per_circuit`
+/// statevectors of the widest width: 1 for terminal circuits, more for dynamic
+/// ones (see [`max_statevector_concurrency`]).
+pub fn wave_concurrency(
+    widest_qubits: usize,
+    cores: usize,
+    batch_len: usize,
+    statevectors_per_circuit: usize,
+) -> usize {
     wave_concurrency_for(
         mem_budget::active_budget().bytes,
         widest_qubits,
         cores,
         batch_len,
+        statevectors_per_circuit,
     )
 }
 
@@ -123,17 +135,23 @@ fn wave_concurrency_for(
     widest_qubits: usize,
     cores: usize,
     batch_len: usize,
+    statevectors_per_circuit: usize,
 ) -> usize {
-    // Pure memory limit: how many `widest_qubits` statevectors the budget holds,
+    // Pure memory limit: how many circuits of `widest_qubits` the budget holds,
     // independent of the core count (pass `usize::MAX` as the thread bound).
-    let budget_concurrency = mem_budget::concurrency_for(budget_bytes, widest_qubits, usize::MAX);
+    let budget_concurrency = mem_budget::concurrency_for(
+        budget_bytes,
+        widest_qubits,
+        usize::MAX,
+        statevectors_per_circuit,
+    );
     if budget_concurrency >= batch_len {
         // The whole batch fits under the budget at once — one wave.
         usize::MAX
     } else {
         // The batch cannot all be held at once: expose the real cap so those
         // windows become interruptible planner waves.
-        mem_budget::concurrency_for(budget_bytes, widest_qubits, cores)
+        mem_budget::concurrency_for(budget_bytes, widest_qubits, cores, statevectors_per_circuit)
     }
 }
 
@@ -597,30 +615,42 @@ mod wave_concurrency_tests {
 
     #[test]
     fn single_core_high_qubit_batch_reports_a_finite_cap_not_unbounded() {
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 4), 1);
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 4), 1);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 4, 1), 1);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 4, 1), 1);
     }
 
     #[test]
     fn a_batch_that_fits_the_budget_stays_a_single_wave_on_any_core_count() {
-        assert_eq!(wave_concurrency_for(BUDGET, 2, 1, 200), usize::MAX);
-        assert_eq!(wave_concurrency_for(BUDGET, 2, 32, 200), usize::MAX);
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 1), usize::MAX);
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 2, 1, 200, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 2, 32, 200, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 1, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 1, 1), usize::MAX);
     }
 
     #[test]
     fn split_reports_the_thread_and_budget_bound() {
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 8, 4), 1);
-        assert_eq!(wave_concurrency_for(BUDGET, 28, 8, 10), 4);
-        assert_eq!(wave_concurrency_for(BUDGET, 28, 2, 10), 2);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 8, 4, 1), 1);
+        assert_eq!(wave_concurrency_for(BUDGET, 28, 8, 10, 1), 4);
+        assert_eq!(wave_concurrency_for(BUDGET, 28, 2, 10, 1), 2);
     }
 
     #[test]
     fn a_larger_budget_keeps_a_high_qubit_batch_in_one_wave() {
         // 128 GiB holds 32 four-GiB (28-qubit) vectors: a 10-circuit batch fits.
-        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 10), usize::MAX);
-        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 40), 8);
+        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 10, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 40, 1), 8);
+    }
+
+    #[test]
+    fn the_factor_counts_each_circuit_as_several_statevectors() {
+        // 16 GiB holds 16 one-GiB (26-qubit) statevectors: a batch of 2
+        // terminal circuits is one wave, 2 dynamic circuits of 12 are not.
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 2, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 2, 12), 1);
+        // 4 GiB-sized circuits of 4: 4 at once, then the thread bound.
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 5, 4), 4);
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 2, 5, 4), 2);
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 4, 4), usize::MAX);
     }
 
     #[test]
@@ -632,13 +662,13 @@ mod wave_concurrency_tests {
         let bytes = mem_budget::active_budget().bytes;
         for (qubits, cores, batch) in [(1, 4, 2), (200, 4, 3), (20, 2, 1 << 20)] {
             assert_eq!(
-                wave_concurrency(qubits, cores, batch),
-                wave_concurrency_for(bytes, qubits, cores, batch),
+                wave_concurrency(qubits, cores, batch, 1),
+                wave_concurrency_for(bytes, qubits, cores, batch, 1),
                 "{qubits} qubits, {cores} cores, {batch} circuits"
             );
         }
-        assert_eq!(wave_concurrency(1, 4, 2), usize::MAX);
-        assert_eq!(wave_concurrency(200, 4, 3), 1);
+        assert_eq!(wave_concurrency(1, 4, 2, 1), usize::MAX);
+        assert_eq!(wave_concurrency(200, 4, 3, 1), 1);
     }
 }
 

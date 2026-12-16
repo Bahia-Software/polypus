@@ -180,13 +180,13 @@ fn c2_qir_u3_decomposition_matches_native() {
     }
 }
 
-// ─────────────────────── C-4 · terminal measurement ───────────────────────
+// ─────────────────────── C-4 · dynamic circuits ───────────────────────────
 
 #[test]
-fn c4_simulator_rejects_gate_after_measure() {
-    let cc = ConcreteCircuit::new_unchecked(1, vec![G::Measure { qubit: 0, cbit: 0 }, G::X(0)]);
+fn c4_simulator_rejects_a_dynamic_circuit() {
+    let cc = ConcreteCircuit::new(1, vec![G::Measure { qubit: 0, cbit: 0 }, G::X(0)]);
     let err = StatevectorSimulator::new().run(&cc).unwrap_err();
-    assert_eq!(err, SimError::GateAfterMeasure { qubit: 0 });
+    assert!(matches!(err, SimError::DynamicCircuit { .. }), "{err:?}");
 }
 
 #[test]
@@ -198,10 +198,9 @@ fn c4_simulator_accepts_terminal_measurement() {
 
 #[test]
 fn c4_simulator_rejects_three_qubit_gate_on_measured_operand() {
-    let cc =
-        ConcreteCircuit::new_unchecked(3, vec![G::Measure { qubit: 1, cbit: 0 }, G::Ccx(0, 1, 2)]);
+    let cc = ConcreteCircuit::new(3, vec![G::Measure { qubit: 1, cbit: 0 }, G::Ccx(0, 1, 2)]);
     let err = StatevectorSimulator::new().run(&cc).unwrap_err();
-    assert_eq!(err, SimError::GateAfterMeasure { qubit: 1 });
+    assert!(matches!(err, SimError::DynamicCircuit { .. }), "{err:?}");
 }
 
 // ─────────────────────── C-3 · last measurement wins ───────────────────────
@@ -426,11 +425,11 @@ fn c2_simulator_applies_a_call_as_its_expanded_body() {
         }
     }
 
-    let cc = ConcreteCircuit::new_unchecked(3, vec![G::Measure { qubit: 1, cbit: 0 }, call]);
-    assert_eq!(
+    let cc = ConcreteCircuit::new(3, vec![G::Measure { qubit: 1, cbit: 0 }, call]);
+    assert!(matches!(
         StatevectorSimulator::new().run(&cc).unwrap_err(),
-        SimError::GateAfterMeasure { qubit: 1 }
-    );
+        SimError::DynamicCircuit { .. }
+    ));
 }
 
 #[test]

@@ -19,11 +19,11 @@ use crate::infrastructure::BoundCircuit;
 /// template. A `polypus.Circuit` becomes [`CircuitSource::Native`] (binding
 /// will run GIL-free); any other object is assumed to be a Qiskit
 /// `QuantumCircuit`, preserving the original behaviour.
-pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> CircuitSource {
+pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> PyResult<CircuitSource> {
     if let Ok(native) = qc.extract::<PyRef<'_, Circuit>>() {
-        CircuitSource::Native(native.native().clone())
+        Ok(CircuitSource::Native(native.native()?.clone()))
     } else {
-        CircuitSource::Qiskit(qc.clone().unbind())
+        Ok(CircuitSource::Qiskit(qc.clone().unbind()))
     }
 }
 
@@ -39,7 +39,7 @@ const UNBOUND_PARAMETERS: &str = "circuit has unbound parameters and cannot be e
 ///   no backend binds them, and Aer would fail with its own error, issue #308).
 pub(super) fn extract_bound_circuit(qc: &Bound<'_, PyAny>) -> PyResult<BoundCircuit> {
     if let Ok(native) = qc.extract::<PyRef<'_, Circuit>>() {
-        let concrete = native.native().assign_parameters(&[]).map_err(|e| {
+        let concrete = native.native()?.assign_parameters(&[]).map_err(|e| {
             crate::exceptions::configuration_error(format!(
                 "{UNBOUND_PARAMETERS}: {e}. \
                  Bind values first via to_qasm2(params) or use polypus.train"
@@ -1030,6 +1030,7 @@ mod tests {
                     inner: polypus_circuit::ParameterizedCircuit::new(1)
                         .x(0)
                         .measure_all(),
+                    block: None,
                 },
             )
             .expect("the pyclass instantiates");
@@ -1051,6 +1052,7 @@ mod tests {
                     inner: polypus_circuit::ParameterizedCircuit::new(1)
                         .ry(0, polypus_circuit::GateParam::Param(0))
                         .measure_all(),
+                    block: None,
                 },
             )
             .expect("the pyclass instantiates");
@@ -1496,10 +1498,17 @@ mod tests {
     /// imaginary part. NumPy is not installed where the Rust tests run; the
     /// NumPy types themselves are tested from Python
     /// (`tests/python/test_complex_arguments.py`).
+    ///
+    /// `collections` is imported first because PyO3 looks up
+    /// `collections.abc` to refuse a value that is not a sequence. On Python
+    /// 3.13 that name exists only once `collections` has started to run, so
+    /// the lookup fails while the thread of another test is still importing
+    /// it. The import waits for that thread to finish.
     fn reader_scope(py: Python<'_>) -> Bound<'_, PyDict> {
         let scope = PyDict::new(py);
         py.run(
-            c"import numbers\n\
+            c"import collections\n\
+              import numbers\n\
               class Complex64:\n\
               \x20   def __float__(self):\n\
               \x20       return 1.0\n\

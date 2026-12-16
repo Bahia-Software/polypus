@@ -194,6 +194,47 @@ def _control_flow_outside(qc, supported):
     return None
 
 
+def _has_control_flow(qc):
+    return not CONTROL_FLOW_OP_NAMES.isdisjoint(qc.count_ops())
+
+
+def _failed_to_load(result):
+    return not result.success and "Failed to load circuits" in str(result.status)
+
+
+def _placeholder():
+    """A one-qubit stand-in that keeps the other experiments at their index."""
+    qc = QuantumCircuit(1, 1)
+    qc.measure(0, 0)
+    return qc
+
+
+def _counts_by_index(run, qcs):
+    """The raw counts of each circuit, run as one Aer batch.
+
+    Aer 0.17 truncates the qubits no measured qubit depends on but keeps an
+    ``if_else`` acting on one, and then fails to load the whole batch
+    (``_Map_base::at``). Such a batch is run again in two passes: its terminal
+    circuits truncated and its control-flow circuits untruncated, each pass
+    with a stand-in at the other circuits' places. Aer seeds an experiment from
+    the run seed and its index only, so every circuit keeps the seed it had,
+    and every batch Aer could load gives the counts it always did."""
+    result = run(qcs)
+    flow = [_has_control_flow(qc) for qc in qcs]
+    if not (_failed_to_load(result) and any(flow)):
+        return [result.get_counts(i) for i in range(len(qcs))]
+    counts = [None] * len(qcs)
+    for is_flow, options in ((False, {}), (True, {"enable_truncation": False})):
+        if is_flow not in flow:
+            continue
+        batch = [qc if f == is_flow else _placeholder() for qc, f in zip(qcs, flow)]
+        result = run(batch, **options)
+        for i, f in enumerate(flow):
+            if f == is_flow:
+                counts[i] = result.get_counts(i)
+    return counts
+
+
 class _LoweredQasmCache:
     """The lowered circuits of the last OpenQASM programs that needed lowering,
     keyed by their text. Least recently used first out, bounded both in entries
@@ -429,24 +470,26 @@ class Local(Infraestructure):
         # one circuit at a time under the GIL. The class is read from this
         # module at each call, so a test that replaces it is honoured.
         sim = _SIMULATORS.get(AerSimulator, sim_method, noise_model)
-        if seed is not None:
-            # Aer's `seed_simulator` takes a signed 64-bit int (it rejects
-            # values >= 2**63 with a confusing low-level TypeError). The run's
-            # base seed is already below 2**63: Rust draws it there and
-            # rejects a larger explicit one on Aer (contract C-7, #393). The
-            # mask is for the seeds Rust derives for later calls of a run
-            # (`stream_seed`), which span the full u64 range.
-            result = sim.run(
-                qcs,
-                shots=shots,
-                seed_simulator=seed & 0x7FFFFFFFFFFFFFFF,
-                **run_options,
-            ).result()
-        else:
-            result = sim.run(qcs, shots=shots, **run_options).result()
-        _raise_if_out_of_memory(result, max_memory_mb)
 
-        return [
-            _c3_counts(result.get_counts(i), readout)
-            for i, (_, readout) in enumerate(prepared)
-        ]
+        def run(batch, **options):
+            options = {**run_options, **options}
+            if seed is None:
+                result = sim.run(batch, shots=shots, **options).result()
+            else:
+                # Aer's `seed_simulator` takes a signed 64-bit int (it rejects
+                # values >= 2**63 with a confusing low-level TypeError). The
+                # run's base seed is already below 2**63: Rust draws it there
+                # and rejects a larger explicit one on Aer (contract C-7, #393).
+                # The mask is for the seeds Rust derives for later calls of a
+                # run (`stream_seed`), which span the full u64 range.
+                result = sim.run(
+                    batch,
+                    shots=shots,
+                    seed_simulator=seed & 0x7FFFFFFFFFFFFFFF,
+                    **options,
+                ).result()
+            _raise_if_out_of_memory(result, max_memory_mb)
+            return result
+
+        counts = _counts_by_index(run, qcs)
+        return [_c3_counts(raw, readout) for raw, (_, readout) in zip(counts, prepared)]

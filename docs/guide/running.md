@@ -65,8 +65,8 @@ result = polypus.run_quantum_circuit(
 
 With `infrastructure="local"`, `backend="aer"` (the default) runs Qiskit Aer and `backend="polypus"` runs the native Rust statevector simulator.
 
-- The native backend runs terminal-measurement circuits only: it rejects `reset`, a gate after a measurement and `if` (see [ADR 0001](../adr/0001-terminal-measurements.md)). It cannot run a Qiskit `QuantumCircuit`.
-- Aer runs all of those, but rejects gates outside its basis (such as `ch` or a declared `gate`) unless the circuit is transpiled first.
+- The native backend runs a `polypus.Circuit` with `reset`, gates after a measurement and a single-bit `if` by branch splitting, and OpenQASM 2.0 with `reset` and `if (c == 1) <gate>;` on a one-bit register. It rejects other conditions (`== 0`, a wider register) and cannot run a Qiskit `QuantumCircuit`. OpenQASM 3 input and export still reject dynamic programs (see [ADR 0011](../adr/0011-dynamic-circuits.md)).
+- Aer runs those too, through an OpenQASM 2.0 export, shot by shot, so a dynamic circuit is much slower than on the native backend. It rejects gates outside its basis (such as `ch` or a declared `gate`) unless the circuit is transpiled first.
 - The native backend is a noiseless statevector simulator: it rejects a `noise_model` and a `sim_method` other than `"automatic"` with `ValueError`.
 
 `polypus.backend_compatibility` returns, per backend (`aer`, `polypus`, `cunqa`, `qmio`), the reasons it would reject a circuit. An empty list means the circuit runs. It runs and connects to nothing. By default it is structural; with `resources=True` it also checks the native backend's qubit ceiling and memory budget.

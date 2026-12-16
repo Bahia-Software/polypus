@@ -105,6 +105,13 @@ pub enum PauliSumOracleError {
         /// Position of the first measurement in the template's gates.
         index: usize,
     },
+    /// The template is dynamic without measuring: instruction `index` is a
+    /// `Reset` or an `IfBit`. It has no single final state to rotate and
+    /// measure (contract C-4, ADR 0011).
+    DynamicTemplate {
+        /// Position of the first `Reset` or `IfBit` in the template's gates.
+        index: usize,
+    },
     /// The Hamiltonian has no term besides the identity and zero-coefficient
     /// terms (or no term at all): there is nothing to measure, and its value
     /// would not depend on the candidate.
@@ -129,6 +136,11 @@ impl fmt::Display for PauliSumOracleError {
                 "the template must not measure: instruction {index} is a measurement, and the \
                  oracle appends each group's basis rotations and the measurement itself"
             ),
+            PauliSumOracleError::DynamicTemplate { index } => write!(
+                f,
+                "the template must not be dynamic: instruction {index} is a reset or an IfBit, \
+                 and the oracle measures one final state (docs/adr/0011-dynamic-circuits.md)"
+            ),
             PauliSumOracleError::NothingToMeasure => write!(
                 f,
                 "the Hamiltonian has no term besides the identity and zero-coefficient terms, \
@@ -148,6 +160,7 @@ impl std::error::Error for PauliSumOracleError {
             PauliSumOracleError::Hamiltonian(e) => Some(e),
             PauliSumOracleError::Circuit(e) => Some(e),
             PauliSumOracleError::MeasuringTemplate { .. }
+            | PauliSumOracleError::DynamicTemplate { .. }
             | PauliSumOracleError::NothingToMeasure => None,
         }
     }
@@ -252,6 +265,8 @@ impl PauliSumOracleFactory {
     /// # Errors
     ///
     /// [`PauliSumOracleError::MeasuringTemplate`] if the template measures,
+    /// [`PauliSumOracleError::DynamicTemplate`] if it resets a qubit or
+    /// conditions a gate on a classical bit (ADR 0011),
     /// [`PauliSumOracleError::Hamiltonian`] if [`group_qubit_wise`] rejects
     /// the terms, and [`PauliSumOracleError::NothingToMeasure`] if no term
     /// remains besides the identity and zero-coefficient terms (which
@@ -269,6 +284,16 @@ impl PauliSumOracleFactory {
             )
         }) {
             return Err(PauliSumOracleError::MeasuringTemplate { index });
+        }
+        // Without a measurement, a template is dynamic exactly when it holds a
+        // reset or an `IfBit` (ADR 0011).
+        if let Some(index) = template.gates().iter().position(|gate| {
+            matches!(
+                gate,
+                GateInstruction::Reset(_) | GateInstruction::IfBit { .. }
+            )
+        }) {
+            return Err(PauliSumOracleError::DynamicTemplate { index });
         }
         let grouping = group_qubit_wise(template.num_qubits(), terms)
             .map_err(PauliSumOracleError::Hamiltonian)?;
@@ -1726,6 +1751,28 @@ mod tests {
                 "{error:?}"
             );
             assert!(error.to_string().contains("must not measure"), "{error}");
+        }
+    }
+
+    /// A template with a reset or an `IfBit` measures nothing, so it passes the
+    /// measuring-template check, but it has no single final state to rotate
+    /// and measure (ADR 0011): refused, before any circuit is built.
+    #[test]
+    fn pauli_sum_oracle_rejects_reset_only_template() {
+        for template in [
+            ParameterizedCircuit::new(2)
+                .ry(0, GateParam::Param(0))
+                .reset(1),
+            ParameterizedCircuit::new(2)
+                .ry(0, GateParam::Param(0))
+                .if_bit(0, GateInstruction::X(1)),
+        ] {
+            let error = PauliSumOracleFactory::new(template, &terms()).unwrap_err();
+            assert!(
+                matches!(error, PauliSumOracleError::DynamicTemplate { index: 1 }),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("dynamic"), "{error}");
         }
     }
 
