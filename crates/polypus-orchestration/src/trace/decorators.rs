@@ -1131,6 +1131,79 @@ mod tests {
         }
     }
 
+    /// A traced native run reduces integer keys, as an untraced one does: with
+    /// the trait's defaults in either decorator its counts would be bitstrings,
+    /// and the trace would time a run the user does not have (C-12).
+    #[test]
+    fn a_traced_native_run_keeps_its_packed_counts() {
+        use polypus_infrastructure::NativeStatevectorBackend;
+        use polypus_observable::ObservableError;
+
+        /// A reducer that only takes packed counts: one value per candidate, the
+        /// shots of its largest outcome.
+        struct PackedOnly;
+        impl CostObservable for PackedOnly {
+            fn expectation_batch(
+                &self,
+                _counts: &[HashMap<String, u64>],
+            ) -> Result<Vec<f64>, ObservableError> {
+                Err(ObservableError::Invalid("given bitstrings".to_owned()))
+            }
+            fn expectation_packed(
+                &self,
+                counts: &[PackedCounts],
+            ) -> Result<Vec<f64>, ObservableError> {
+                Ok(counts
+                    .iter()
+                    .map(|c| c.entries().last().map_or(0.0, |&(_, n)| n as f64))
+                    .collect())
+            }
+        }
+        let sink = SharedSink::default();
+        let tracer = sink_tracer(&sink, "native-packed");
+        let traced = TracingPlanner::new(Arc::new(SequentialPlanner), Arc::clone(&tracer));
+        let backend = NativeStatevectorBackend::new(3);
+        let flip = BoundCircuit::Qasm2(
+            "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\nx q[1];\n".to_owned(),
+        );
+        let tasks = [CircuitTask {
+            circuit: &flip,
+            shots: 64,
+        }];
+        let cancel = CancelToken::default();
+        assert_eq!(
+            traced
+                .execute_compact(&backend, &tasks, &params(), &cancel)
+                .unwrap(),
+            BatchCounts::Packed(vec![PackedCounts::new(2, vec![(0b10, 64)]).unwrap()])
+        );
+        assert_eq!(
+            traced
+                .evaluate(&backend, &tasks, &PackedOnly, &params(), &cancel)
+                .unwrap(),
+            [64.0]
+        );
+        tracer.finish(RunStatus::Ok);
+        let ops: Vec<(String, String)> = sink
+            .lines()
+            .iter()
+            .filter(|l| l["ev"] == "batch" || l["ev"] == "wave")
+            .map(|l| {
+                (
+                    l["ev"].as_str().unwrap().to_owned(),
+                    l["op"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let expected = [
+            ("wave", "run_circuits"),
+            ("batch", "execute"),
+            ("wave", "run_circuits"),
+            ("batch", "evaluate"),
+        ];
+        assert_eq!(ops, expected.map(|(e, o)| (e.to_owned(), o.to_owned())));
+    }
+
     #[test]
     fn planner_trace_records_every_batch() {
         let sink = SharedSink::default();
