@@ -57,6 +57,12 @@ WORKER_FLAG = "--worker"
 
 # (regex over the Polypus parse error message, construct label). The first
 # match wins; the label may use the regex's first group.
+#
+# Since ADR 0011 the OpenQASM 2.0 importer reads `reset`, gates after a
+# measurement and `if (c == 1) <gate>;`, so these three labels now come from
+# OpenQASM 3 input, which still rejects dynamic programs; the "(C-4)" in the
+# last label names the contract ADR 0011 superseded. The other `if` forms
+# (`== 0`, a wider register) are reported as "other".
 _CONSTRUCTS = [
     (r"unsupported gate '([^']+)'", "gate `{0}`"),
     (r"'reset' is not supported", "`reset`"),

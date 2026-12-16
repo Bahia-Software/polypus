@@ -1541,6 +1541,52 @@ pub fn shor_order_finding(
     Ok(Circuit { inner, block: None })
 }
 
+/// The order-finding circuit of `shor_order_finding` with a semiclassical
+/// inverse QFT: one counting qubit, measured and recycled once per round, in
+/// place of the counting register.
+///
+/// With `n = modulus.bit_length()` and `t = rounds` (`2n` by default), qubit
+/// 0 is the counting qubit, then come `x` (`n` qubits, set to 1), `b`
+/// (`n + 1` qubits) and one ancilla: `2n + 3` qubits for any `t`. Round `j`
+/// applies `h(0)`, the multiplication of `x` by `a**(2**(t-1-j)) % modulus`
+/// controlled by qubit 0, a phase correction on qubit 0 conditioned on each
+/// earlier bit, `h(0)` and `measure(0, j)`; but for the last round, an `x`
+/// conditioned on bit `j` then returns qubit 0 to `|0>`. Classical bit `j`
+/// holds bit `j` of the phase estimate `y`, least-significant first, so a
+/// counts key read as an integer is `y`, as with the textbook circuit
+/// measured qubit `k` into bit `k`.
+///
+/// The circuit measures its own counting qubit and, from two rounds on, is
+/// dynamic: it runs on the native and Aer backends. It is built without the
+/// GIL. Raises `ValueError` as `shor_order_finding` does, with `rounds` in
+/// place of `counting_qubits`.
+///
+/// ```python
+/// import polypus
+/// from polypus.circuits.templates import shor_order_finding_semiclassical
+///
+/// qc = shor_order_finding_semiclassical(7, 15)  # 8 rounds on 11 qubits
+/// result = polypus.run_quantum_circuit(qc, shots=1024,
+///                                      infrastructure="local", backend="polypus")
+/// counts = result.merged_counts   # peaks at 0, 64, 128 and 192: s * 256 / 4
+/// ```
+#[pyfunction]
+#[pyo3(signature = (a, modulus, rounds = None))]
+pub fn shor_order_finding_semiclassical(
+    py: Python<'_>,
+    a: UnsignedArg<u64>,
+    modulus: UnsignedArg<u64>,
+    rounds: Option<Index>,
+) -> PyResult<Circuit> {
+    let a = builder_integer("a", &a, u64::MAX)?;
+    let modulus = builder_integer("modulus", &modulus, u64::MAX)?;
+    let rounds = rounds.map(|rounds| index("rounds", &rounds)).transpose()?;
+    let inner = py
+        .detach(|| polypus_circuit::templates::shor_order_finding_semiclassical(a, modulus, rounds))
+        .map_err(to_py_err)?;
+    Ok(Circuit { inner, block: None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
