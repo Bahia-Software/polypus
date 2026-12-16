@@ -1498,10 +1498,17 @@ mod tests {
     /// imaginary part. NumPy is not installed where the Rust tests run; the
     /// NumPy types themselves are tested from Python
     /// (`tests/python/test_complex_arguments.py`).
+    ///
+    /// `collections` is imported first because PyO3 looks up
+    /// `collections.abc` to refuse a value that is not a sequence. On Python
+    /// 3.13 that name exists only once `collections` has started to run, so
+    /// the lookup fails while the thread of another test is still importing
+    /// it. The import waits for that thread to finish.
     fn reader_scope(py: Python<'_>) -> Bound<'_, PyDict> {
         let scope = PyDict::new(py);
         py.run(
-            c"import numbers\n\
+            c"import collections\n\
+              import numbers\n\
               class Complex64:\n\
               \x20   def __float__(self):\n\
               \x20       return 1.0\n\

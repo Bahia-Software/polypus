@@ -789,6 +789,7 @@ mod tests {
 
     #[test]
     fn validate_cunqa_allocation_checks_the_walltime_only_for_cunqa() {
+        pyo3::Python::initialize();
         let msg = |r: PyResult<()>| r.expect_err("must be rejected").to_string();
         assert!(
             msg(validate_cunqa_allocation("cunqa", 1, 2, Some("1-00:00:00"))).contains("HH:MM:SS")
