@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::bound::check_weight_bound;
-use crate::{CostObservable, ObservableError};
+use crate::{CostObservable, ObservableError, PackedCounts};
 
 /// A QUBO cost `f(x) = Σ_i linear[i]·x_i + Σ_(i,j) w·x_i·x_j + constant`,
 /// multiplied by `scale`, with `x_i ∈ {0, 1}`.
@@ -205,9 +205,32 @@ impl QuboObservable {
         Ok(acc * self.scale)
     }
 
-    /// Count-weighted mean of `f` over one candidate's counts. Empty counts (or
-    /// counts summing to zero) yield `0.0`, and counts whose total exceeds
-    /// `u64::MAX` are an [`ObservableError::Invalid`].
+    /// [`eval_bits`](Self::eval_bits) for a packed key: the same operations in
+    /// the same order, a bit test standing for the read of a character, so the
+    /// same `f64`. `bits` must come from a key at least `num_vars` wide, which
+    /// also keeps every shift below 64.
+    #[inline]
+    fn eval_packed(&self, bits: u64) -> f64 {
+        let bit = |i: usize| ((bits >> i) & 1) as f64;
+        let mut acc = self.constant;
+        for (i, &coefficient) in self.linear.iter().enumerate() {
+            acc += coefficient * bit(i);
+        }
+        for &(i, j, wq) in &self.quadratic {
+            acc += wq * bit(i as usize) * bit(j as usize);
+        }
+        acc * self.scale
+    }
+
+    /// Count-weighted mean of `f` over one candidate's packed counts.
+    fn expectation_one_packed(&self, counts: &PackedCounts) -> Result<f64, ObservableError> {
+        counts.weighted_mean(self.num_vars, |bits| self.eval_packed(bits))
+    }
+
+    /// Count-weighted mean of `f` over one candidate's counts, for counts
+    /// [`PackedCounts`] cannot hold. Empty counts (or counts summing to zero)
+    /// yield `0.0`, and counts whose total exceeds `u64::MAX` are an
+    /// [`ObservableError::Invalid`].
     ///
     /// Summed in ascending bitstring order so the result does not depend on
     /// `HashMap` iteration order.
@@ -238,13 +261,27 @@ impl CostObservable for QuboObservable {
         // Embarrassingly parallel over candidates; `collect` short-circuits on
         // the first error. The optimizer already runs under `detach`, so
         // this whole path holds no GIL.
-        counts.par_iter().map(|c| self.expectation_one(c)).collect()
+        counts
+            .par_iter()
+            .map(|c| match PackedCounts::from_bitstrings(c) {
+                Some(packed) => self.expectation_one_packed(&packed),
+                None => self.expectation_one(c),
+            })
+            .collect()
+    }
+
+    fn expectation_packed(&self, counts: &[PackedCounts]) -> Result<Vec<f64>, ObservableError> {
+        counts
+            .par_iter()
+            .map(|c| self.expectation_one_packed(c))
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packed::test_support::assert_every_form_agrees;
     use crate::MAX_WEIGHT_BOUND;
 
     fn counts(pairs: &[(&str, u64)]) -> HashMap<String, u64> {
@@ -599,5 +636,76 @@ mod tests {
             .expectation_batch(&[counts(&[(key.as_str(), 1)])])
             .unwrap();
         assert_eq!(ev[0], 1.0);
+    }
+
+    #[test]
+    fn packed_converted_and_text_counts_give_the_same_bits() {
+        // Coefficients that are not dyadic: the sum depends on its order.
+        let obs = QuboObservable::new(
+            5,
+            (0..5).map(|i| (i, 0.1 + 0.37 * i as f64)).collect(),
+            vec![(0, 1, -0.7), (3, 1, 1.3), (2, 4, 0.9), (0, 4, -0.21)],
+            0.3,
+            -1.1,
+        )
+        .unwrap();
+        // As wide as the problem, wider, and as wide as a key can be.
+        for width in [5, 9, 64] {
+            assert_every_form_agrees(&obs, width, |c| obs.expectation_one(c));
+        }
+    }
+
+    #[test]
+    fn the_text_path_still_reads_counts_that_do_not_pack() {
+        // f = 0.1·x0 + 0.2·x1.
+        let obs = QuboObservable::new(2, vec![(0, 0.1), (1, 0.2)], vec![], 0.0, 1.0).unwrap();
+        let one = |pairs: &[(&str, u64)]| obs.expectation_batch(&[counts(pairs)]);
+        // Only the bits the observable reads are validated.
+        assert_eq!(one(&[("x101", 3)]).unwrap(), [0.1 * 3.0 / 3.0]);
+        // Mixed widths: "001" < "10", so 0.1 is added before 0.2.
+        assert_eq!(
+            one(&[("10", 1), ("001", 2)]).unwrap(),
+            [(0.1 * 2.0 + 0.2 * 1.0) / 3.0]
+        );
+        // More than 64 characters.
+        let wide = format!("{}10", "1".repeat(63));
+        assert_eq!(one(&[(&wide, 5)]).unwrap(), [0.2 * 5.0 / 5.0]);
+        // A key too narrow among others wide enough.
+        let mixed = one(&[("01", 1), ("1", 1)]);
+        assert!(
+            matches!(
+                mixed,
+                Err(ObservableError::BitWidthMismatch {
+                    num_vars: 2,
+                    key_len: 1
+                })
+            ),
+            "{mixed:?}"
+        );
+        let invalid = one(&[("0x", 1), ("00", 1)]);
+        assert!(
+            matches!(&invalid, Err(ObservableError::InvalidBitstring(key)) if key == "0x"),
+            "{invalid:?}"
+        );
+    }
+
+    #[test]
+    fn packed_counts_narrower_than_the_problem_are_a_width_mismatch() {
+        let obs = QuboObservable::new(70, vec![(69, 1.0)], vec![], 0.0, 1.0).unwrap();
+        let narrow = PackedCounts::new(64, vec![(1, 0)]).unwrap();
+        let result = obs.expectation_packed(&[narrow]);
+        assert!(
+            matches!(
+                result,
+                Err(ObservableError::BitWidthMismatch {
+                    num_vars: 70,
+                    key_len: 64
+                })
+            ),
+            "{result:?}"
+        );
+        // Without outcomes there is nothing too narrow, as with an empty map.
+        let empty = PackedCounts::new(1, vec![]).unwrap();
+        assert_eq!(obs.expectation_packed(&[empty]).unwrap(), [0.0]);
     }
 }

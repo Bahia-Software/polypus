@@ -68,20 +68,34 @@
 //! the most-significant bit on the **left**, so variable `i` is the character at
 //! position `w - 1 - i` (equivalently `x_i = (state >> i) & 1`). Every evaluator
 //! here honours that convention; see [`QuboObservable`] for details.
+//!
+//! ## Two forms of the same counts
+//!
+//! A candidate's counts come as a `HashMap` from bitstring to count, or as a
+//! [`PackedCounts`], whose keys are integers (issue #429).
+//! [`CostObservable::expectation_batch`] takes the first and
+//! [`CostObservable::expectation_packed`] the second, and for the same counts
+//! they give the same `f64`, bit for bit. The native reducers pack a map of
+//! bitstrings before reading it; one that does not pack (keys of more than 64
+//! bits, of several widths or with other characters) is read as text.
 
 #![warn(missing_docs)]
 
 use std::collections::HashMap;
 
+use rayon::prelude::*;
+
 mod bound;
 mod error;
 mod ising;
+mod packed;
 mod pauli;
 mod qubo;
 
 pub use bound::MAX_WEIGHT_BOUND;
 pub use error::ObservableError;
 pub use ising::IsingObservable;
+pub use packed::{PackedCounts, PackedKey};
 pub use pauli::{
     group_qubit_wise, BasisRotation, Grouping, MeasurementGroup, ParityObservable, Pauli,
     PauliMask, MAX_QUBITS,
@@ -124,6 +138,20 @@ pub trait CostObservable: Send + Sync {
         &self,
         counts: &[HashMap<String, u64>],
     ) -> Result<Vec<f64>, ObservableError>;
+
+    /// Evaluate every candidate's counts, given with integer keys: the same
+    /// counts as [`expectation_batch`](Self::expectation_batch) takes, in
+    /// another form, so under the same contract.
+    ///
+    /// An implementation must give the same values, bit for bit, as
+    /// `expectation_batch` gives for the same counts. The default converts them
+    /// to bitstrings and calls it, so an observable that only reads bitstrings
+    /// needs nothing; the reducers in this crate read the integers directly.
+    fn expectation_packed(&self, counts: &[PackedCounts]) -> Result<Vec<f64>, ObservableError> {
+        let text: Vec<HashMap<String, u64>> =
+            counts.par_iter().map(PackedCounts::to_bitstrings).collect();
+        self.expectation_batch(&text)
+    }
 
     /// Where this reducer may run. Defaults to [`ReducerLocality::Portable`]
     /// (the native `Qubo`/`Ising`/`Parity` evaluators are pure Rust); the Python-callback

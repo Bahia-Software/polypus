@@ -17,8 +17,8 @@
 //! shots (or `final_shots` for the final batch): `G · shots` shots in all.
 //! A batch of `N` candidates is run in windows of `W` whole candidates,
 //! `W` from [`candidate_window_size`] (as the QML oracle sizes its own): each
-//! window is **one** [`Planner::execute`] call with `W · G` tasks,
-//! candidate-major; `execute` returns one counts map per task, in input
+//! window is **one** [`Planner::execute_compact`] call with `W · G` tasks,
+//! candidate-major; it returns one circuit's counts per task, in input
 //! order, however many waves it splits the window into, and the oracle pairs
 //! them with their candidate and group itself (ADR 0009, decision 6, which
 //! also records why this differs from the issue's suggested one call per
@@ -78,7 +78,7 @@ use std::sync::{Arc, Mutex};
 
 use polypus_circuit::{CircuitError, GateInstruction, ParameterizedCircuit, SingleFrequencyError};
 use polypus_infrastructure::{
-    BoundCircuit, CancelToken, CircuitTask, Counts, Planner, QuantumBackend, RunParams,
+    BatchCounts, BoundCircuit, CancelToken, CircuitTask, Planner, QuantumBackend, RunParams,
 };
 use polypus_observable::{
     group_qubit_wise, BasisRotation, Grouping, ObservableError, ParityObservable, PauliMask,
@@ -529,7 +529,7 @@ impl PauliSumOracle {
     /// [`ShotAllocation::Variance`] (ADR 0009, decision 9): allocate the
     /// batch's shots once from the latest estimates ([`allocate`]), then run
     /// it group by group, each group's candidates in windows of at most
-    /// `window`, one [`Planner::execute`] call per window with every task at
+    /// `window`, one [`Planner::execute_compact`] call per window with every task at
     /// the group's shots. The order of the tasks, group-major over the whole
     /// batch, does not depend on the window, so on the native backend a
     /// seeded run gives the same values bit for bit whatever the window.
@@ -579,7 +579,7 @@ impl PauliSumOracle {
                         shots: group_shots,
                     })
                     .collect();
-                let counts = self.planner.execute(
+                let counts = self.planner.execute_compact(
                     self.backend.as_ref(),
                     &tasks,
                     &self.config,
@@ -591,10 +591,10 @@ impl PauliSumOracle {
                         got: counts.len(),
                     });
                 }
-                for (offset, candidate_counts) in counts.iter().enumerate() {
-                    check_shot_total(candidate_counts, group_shots, first + offset, index)?;
+                for offset in 0..counts.len() {
+                    check_shot_total(&counts, offset, group_shots, first + offset, index)?;
                 }
-                let values = group.observable().expectation_batch(&counts)?;
+                let values = counts.expectations(group.observable())?;
                 if values.len() != counts.len() {
                     return Err(EvaluationError::WrongLength {
                         expected: counts.len(),
@@ -605,7 +605,7 @@ impl PauliSumOracle {
                     energies[first + offset] += value;
                 }
                 if group_shots >= 2 {
-                    let squares = square.observable.expectation_batch(&counts)?;
+                    let squares = counts.expectations(&square.observable)?;
                     let n = f64::from(group_shots);
                     for (value, second) in values.iter().zip(&squares) {
                         let mean = value / square.weight;
@@ -635,9 +635,9 @@ impl PauliSumOracle {
 
     /// Score `candidates` in windows of at most `window` whole candidates
     /// (issue #667; ADR 0009, decision 6): bind a window's `W · G` circuits
-    /// candidate-major, run them in one [`Planner::execute`] call, reduce
-    /// each candidate's `G` counts maps with its groups' observables (each
-    /// map first checked to hold exactly `shots` shots, [`check_shot_total`]),
+    /// candidate-major, run them in one [`Planner::execute_compact`] call, reduce
+    /// each candidate's `G` counts with its groups' observables (each
+    /// circuit's first checked to hold exactly `shots` shots, [`check_shot_total`]),
     /// and drop the window's circuits before binding the next. At most
     /// `window · G` bound circuits are alive at once, and a failing window
     /// stops the batch before the next is bound.
@@ -675,11 +675,14 @@ impl PauliSumOracle {
                 .map(|circuit| CircuitTask { circuit, shots })
                 .collect();
 
-            // `execute`, not `evaluate`: it returns one counts map per task,
-            // in input order, whatever waves it runs (ADR 0009, decision 6).
-            let counts =
-                self.planner
-                    .execute(self.backend.as_ref(), &tasks, &self.config, &self.cancel)?;
+            // `execute_compact`, not `evaluate`: it returns one circuit's counts per
+            // task, in input order, whatever waves it runs (ADR 0009, decision 6).
+            let counts = self.planner.execute_compact(
+                self.backend.as_ref(),
+                &tasks,
+                &self.config,
+                &self.cancel,
+            )?;
             if counts.len() != tasks.len() {
                 return Err(EvaluationError::WrongLength {
                     expected: tasks.len(),
@@ -687,22 +690,22 @@ impl PauliSumOracle {
                 });
             }
 
-            for (offset, candidate_counts) in counts.chunks(num_groups).enumerate() {
+            for offset in 0..window_candidates.len() {
                 let candidate = first + offset;
                 // The constant, then the groups in order: a fixed summation
                 // order, so that a seeded run is reproducible bit for bit.
                 let mut energy = self.grouping.constant();
-                for (index, (group, group_counts)) in self
-                    .grouping
-                    .groups()
-                    .iter()
-                    .zip(candidate_counts)
-                    .enumerate()
-                {
-                    check_shot_total(group_counts, shots, candidate, index)?;
-                    let reduced = group
-                        .observable()
-                        .expectation_batch(std::slice::from_ref(group_counts))?;
+                for (index, group) in self.grouping.groups().iter().enumerate() {
+                    let task = offset * num_groups + index;
+                    check_shot_total(&counts, task, shots, candidate, index)?;
+                    let reduced = match &counts {
+                        BatchCounts::Packed(counts) => group
+                            .observable()
+                            .expectation_packed(std::slice::from_ref(&counts[task]))?,
+                        BatchCounts::Text(counts) => group
+                            .observable()
+                            .expectation_batch(std::slice::from_ref(&counts[task]))?,
+                    };
                     match reduced.as_slice() {
                         [value] => energy += value,
                         _ => {
@@ -940,22 +943,26 @@ fn allocate(shots: u32, estimates: &[Option<f64>]) -> Vec<u32> {
         .collect()
 }
 
-/// Contract C-3: a circuit's counts total the shots it asked for. A map with
-/// fewer (empty, say) or more would still reduce, to a value that is wrong
-/// with no sign of it (an empty map reduces to 0), so it fails the
-/// evaluation instead. The built-in planners already reject such a wave
-/// (`validate_run_results`); this holds the oracle to C-3 under any other
-/// [`Planner`] too (a Rust caller's own), which the `execute` contract does
-/// not oblige to check the counts.
+/// Contract C-3: a circuit's counts (entry `task` of `counts`) total the shots
+/// it asked for. Counts with fewer (empty, say) or more would still reduce, to a
+/// value that is wrong with no sign of it (empty counts reduce to 0), so it
+/// fails the evaluation instead. The built-in planners already reject such a
+/// wave (`validate_batch_counts`); this holds the oracle to C-3 under any other
+/// [`Planner`] too (a Rust caller's own), which the `execute_compact` contract
+/// does not oblige to check the counts.
 fn check_shot_total(
-    counts: &Counts,
+    counts: &BatchCounts,
+    task: usize,
     shots: u32,
     candidate: usize,
     group: usize,
 ) -> Result<(), EvaluationError> {
-    let total = counts
-        .values()
-        .try_fold(0u64, |total, &n| total.checked_add(n));
+    let total = match counts {
+        BatchCounts::Packed(counts) => Some(counts[task].total()),
+        BatchCounts::Text(counts) => counts[task]
+            .values()
+            .try_fold(0u64, |total, &n| total.checked_add(n)),
+    };
     if total == Some(u64::from(shots)) {
         return Ok(());
     }
@@ -973,8 +980,8 @@ mod tests {
     use super::*;
     use polypus_circuit::{ConcreteCircuit, GateParam};
     use polypus_infrastructure::{
-        BackendCapabilities, BackendError, InfrastructureError, NativeStatevectorBackend, OptLevel,
-        PlannerRequirements, SequentialPlanner,
+        BackendCapabilities, BackendError, Counts, InfrastructureError, NativeStatevectorBackend,
+        OptLevel, PackedCounts, PlannerRequirements, SequentialPlanner,
     };
     use polypus_observable::{Pauli, MAX_WEIGHT_BOUND};
     use std::collections::HashMap;
@@ -1433,6 +1440,20 @@ mod tests {
                 ref other => panic!("{other:?}"),
             }
         }
+        // Packed counts are held to it as well.
+        let of_shots = |shots| {
+            let counts = PackedCounts::new(2, vec![(0, shots)]).expect("two bits");
+            BatchCounts::Packed(vec![counts])
+        };
+        assert!(check_shot_total(&of_shots(16), 0, 16, 1, 2).is_ok());
+        match check_shot_total(&of_shots(15), 0, 16, 1, 2) {
+            Err(EvaluationError::Observable(ObservableError::Invalid(text))) => assert_eq!(
+                text,
+                "group 2 of candidate 1: its counts total 15 shots, not the 16 requested \
+                 (contract C-3)"
+            ),
+            other => panic!("{other:?}"),
+        }
         // Maps that total the shots, here split over two keys, pass.
         let split = oracle(
             Arc::new(ContentBackend::new(3)),
@@ -1535,6 +1556,93 @@ mod tests {
                 all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "window {window}"
             );
+        }
+    }
+
+    /// A planner that runs like [`SequentialPlanner`] and records the form of
+    /// the counts it returns: the backend's, or bitstrings with `text`.
+    struct FormPlanner {
+        text: bool,
+        forms: Mutex<Vec<&'static str>>,
+    }
+
+    impl Planner for FormPlanner {
+        fn requirements(&self) -> PlannerRequirements {
+            SequentialPlanner.requirements()
+        }
+
+        fn execute(
+            &self,
+            backend: &dyn QuantumBackend,
+            tasks: &[CircuitTask<'_>],
+            params: &RunParams,
+            cancel: &CancelToken,
+        ) -> Result<Vec<Counts>, InfrastructureError> {
+            SequentialPlanner.execute(backend, tasks, params, cancel)
+        }
+
+        fn execute_compact(
+            &self,
+            backend: &dyn QuantumBackend,
+            tasks: &[CircuitTask<'_>],
+            params: &RunParams,
+            cancel: &CancelToken,
+        ) -> Result<BatchCounts, InfrastructureError> {
+            let counts = if self.text {
+                BatchCounts::Text(self.execute(backend, tasks, params, cancel)?)
+            } else {
+                SequentialPlanner.execute_compact(backend, tasks, params, cancel)?
+            };
+            self.forms
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(match counts {
+                    BatchCounts::Packed(_) => "packed",
+                    BatchCounts::Text(_) => "text",
+                });
+            Ok(counts)
+        }
+    }
+
+    /// The native backend's integer keys reach the reducers of both shot
+    /// allocations, and change no value (#429): the same seed gives the same
+    /// energies bit for bit from bitstrings. The second batch of `Variance` has
+    /// the shots the first one's estimates gave it, so those agree too.
+    #[test]
+    fn packed_counts_give_the_energies_of_bitstrings_bit_for_bit() {
+        let candidates: Vec<Vec<f64>> = [0.3, 1.1, 2.0].iter().map(|&t| vec![t]).collect();
+        for allocation in [ShotAllocation::Uniform, ShotAllocation::Variance] {
+            let run = |text: bool| {
+                let planner = Arc::new(FormPlanner {
+                    text,
+                    forms: Mutex::default(),
+                });
+                let oracle = oracle_with(
+                    allocation,
+                    template(),
+                    &terms(),
+                    Arc::new(NativeStatevectorBackend::new(429)),
+                    planner.clone(),
+                );
+                let bits: Vec<u64> = (0..2)
+                    .flat_map(|_| oracle.evaluate_batch(&candidates))
+                    .map(f64::to_bits)
+                    .collect();
+                if let Some(error) = oracle.errors.take() {
+                    panic!("{allocation:?}: {error}");
+                }
+                let forms = planner.forms.lock().unwrap().clone();
+                (bits, forms)
+            };
+            let (packed, packed_forms) = run(false);
+            let (text, text_forms) = run(true);
+            assert!(!packed_forms.is_empty());
+            assert!(
+                packed_forms.iter().all(|&f| f == "packed"),
+                "{packed_forms:?}"
+            );
+            assert_eq!(text_forms, vec!["text"; packed_forms.len()]);
+            assert_eq!(packed, text, "{allocation:?}");
         }
     }
 

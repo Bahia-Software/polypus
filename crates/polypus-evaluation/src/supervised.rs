@@ -12,17 +12,21 @@
 //!   can be expressed.
 //!
 //! Both sum, and build the dicts they pass to Python, in sorted-bitstring order, so
-//! results do not depend on `HashMap` iteration order.
+//! results do not depend on `HashMap` iteration order, and neither they nor the
+//! calls depend on whether the counts came with integer or bitstring keys.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::collections::HashSet;
 
 use polypus_infrastructure::{attach_or, Counts, InterpreterUnavailable};
+use polypus_observable::{PackedCounts, PackedKey};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3::IntoPyObjectExt;
 use rayon::prelude::*;
 
+use crate::py_callback_observable::{
+    pack, sorted_outcomes, values_of, weighted_mean, Memo, MemoKey,
+};
 use crate::EvaluationError;
 
 /// A training sample's label. The edge gives every label of a run the same kind:
@@ -79,6 +83,18 @@ pub trait SupervisedObjective: Send + Sync {
     /// Score every `(counts[i], labels[i])` pair.
     fn score_batch(&self, counts: &[Counts], labels: &[Label])
         -> Result<Vec<f64>, EvaluationError>;
+
+    /// [`score_batch`](Self::score_batch) for the same counts with integer keys:
+    /// the same scores, bit for bit. The default converts them to bitstrings and
+    /// calls it.
+    fn score_packed(
+        &self,
+        counts: &[PackedCounts],
+        labels: &[Label],
+    ) -> Result<Vec<f64>, EvaluationError> {
+        let text: Vec<Counts> = counts.par_iter().map(PackedCounts::to_bitstrings).collect();
+        self.score_batch(&text, labels)
+    }
 }
 
 /// Per-shot score `f(bitstring, label) -> float`: a sample scores the
@@ -87,16 +103,38 @@ pub struct PyLabelledCost {
     cost_fn: Py<PyAny>,
     /// Cross-generation memo keyed by `(label, bitstring)`, for
     /// `polypus.CachedCost`. Sound only for a pure `f`.
-    cache: Option<RwLock<HashMap<(LabelKey, String), f64>>>,
+    cache: Option<Memo<(LabelKey, MemoKey)>>,
 }
 
 impl PyLabelledCost {
-    /// Wrap `cost_fn`; `cache` enables the cross-generation memo.
+    /// Wrap `cost_fn`; `cache` enables the cross-generation memo, which holds at
+    /// most 2^20 values: full, it is emptied and filled again.
     pub fn new(cost_fn: Py<PyAny>, cache: bool) -> Self {
         Self {
             cost_fn,
-            cache: cache.then(|| RwLock::new(HashMap::new())),
+            cache: cache.then(Memo::new),
         }
+    }
+
+    /// `f`'s value for each `(bitstring, label)` pair, called in order in one
+    /// GIL section. A Python exception is kept as is, so the entry point
+    /// re-raises its original type. This runs while the run is detached, so the
+    /// attach is fallible (docs/ENGINEERING.md §9).
+    fn call<S: AsRef<str>>(&self, pairs: &[(LabelKey, S)]) -> Result<Vec<f64>, EvaluationError> {
+        attach_or(
+            || Err(InterpreterUnavailable.into()),
+            |py| {
+                let f = self.cost_fn.bind(py);
+                pairs
+                    .iter()
+                    .map(|(key, bitstring)| {
+                        f.call1((bitstring.as_ref(), key.label().to_object(py)?))?
+                            .extract::<f64>()
+                    })
+                    .collect::<PyResult<Vec<f64>>>()
+                    .map_err(|e| EvaluationError::Python(e.into()))
+            },
+        )
     }
 }
 
@@ -106,96 +144,80 @@ impl SupervisedObjective for PyLabelledCost {
         counts: &[Counts],
         labels: &[Label],
     ) -> Result<Vec<f64>, EvaluationError> {
+        if let Some(packed) = pack(counts) {
+            return self.score_packed(&packed, labels);
+        }
         // Unique (label, bitstring) pairs of the whole batch.
-        let mut unique: HashSet<(LabelKey, &str)> = HashSet::new();
-        for (sample_counts, &label) in counts.iter().zip(labels) {
-            let key = label.key();
-            for bitstring in sample_counts.keys() {
-                unique.insert((key, bitstring.as_str()));
-            }
-        }
-
-        // Reuse memoised values and collect the pairs still to evaluate.
-        let mut lookup: HashMap<(LabelKey, &str), f64> = HashMap::with_capacity(unique.len());
-        let mut missing: Vec<(LabelKey, &str)> = Vec::new();
-        match &self.cache {
-            Some(cache) => {
-                let memo = cache.read().unwrap_or_else(|p| p.into_inner());
-                for &(key, bitstring) in &unique {
-                    match memo.get(&(key, bitstring.to_string())) {
-                        Some(&value) => {
-                            lookup.insert((key, bitstring), value);
-                        }
-                        None => missing.push((key, bitstring)),
-                    }
-                }
-            }
-            None => missing.extend(unique.iter().copied()),
-        }
-        // A fixed call order, so a callback with side effects sees the same
-        // sequence on every run.
-        missing.sort_unstable();
-
-        // One GIL section for all of them. A Python exception is kept as is, so
-        // the entry point re-raises its original type. This runs while the run
-        // is detached, so the attach is fallible (docs/ENGINEERING.md §9).
-        if !missing.is_empty() {
-            let computed: Vec<f64> = attach_or(
-                || Err(InterpreterUnavailable.into()),
-                |py| {
-                    let f = self.cost_fn.bind(py);
-                    missing
-                        .iter()
-                        .map(|&(key, bitstring)| {
-                            f.call1((bitstring, key.label().to_object(py)?))?
-                                .extract::<f64>()
-                        })
-                        .collect::<PyResult<Vec<f64>>>()
-                        .map_err(|e| EvaluationError::Python(e.into()))
-                },
-            )?;
-
-            if let Some(cache) = &self.cache {
-                let mut memo = cache.write().unwrap_or_else(|p| p.into_inner());
-                for (&(key, bitstring), &value) in missing.iter().zip(&computed) {
-                    memo.insert((key, bitstring.to_string()), value);
-                }
-            }
-            lookup.extend(missing.into_iter().zip(computed));
-        }
-
-        // Count-weighted mean per sample, GIL released, summed in sorted order.
-        let scores = counts
-            .par_iter()
+        let unique: HashSet<(LabelKey, &str)> = counts
+            .iter()
             .zip(labels)
-            .map(|(sample_counts, &label)| {
+            .flat_map(|(sample, label)| {
                 let key = label.key();
-                let mut outcomes: Vec<(&str, u64)> = sample_counts
-                    .iter()
-                    .map(|(bitstring, &n)| (bitstring.as_str(), n))
-                    .collect();
-                outcomes.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                let mut weighted = 0.0f64;
-                let mut shots = 0u64;
-                for (bitstring, n) in outcomes {
-                    weighted += lookup[&(key, bitstring)] * n as f64;
-                    shots += n;
-                }
-                // An empty map scores 0.0, as in `CostObservable`.
-                if shots == 0 {
-                    0.0
-                } else {
-                    weighted / shots as f64
-                }
+                sample
+                    .keys()
+                    .map(move |bitstring| (key, bitstring.as_str()))
             })
             .collect();
-        Ok(scores)
+        let memo_key = |(key, bitstring): (LabelKey, &str)| (key, MemoKey::from(bitstring));
+        let lookup = values_of(unique, self.cache.as_ref(), memo_key, |missing| {
+            self.call(missing)
+        })?;
+        // Count-weighted mean per sample, GIL released.
+        Ok(counts
+            .par_iter()
+            .zip(labels)
+            .map(|(sample, &label)| {
+                let key = label.key();
+                weighted_mean(
+                    sorted_outcomes(sample)
+                        .into_iter()
+                        .map(|(bitstring, n)| (lookup[&(key, bitstring)], n)),
+                )
+            })
+            .collect())
+    }
+
+    fn score_packed(
+        &self,
+        counts: &[PackedCounts],
+        labels: &[Label],
+    ) -> Result<Vec<f64>, EvaluationError> {
+        let unique: HashSet<(LabelKey, PackedKey)> = counts
+            .iter()
+            .zip(labels)
+            .flat_map(|(sample, label)| {
+                let key = label.key();
+                sample.outcomes().map(move |(outcome, _)| (key, outcome))
+            })
+            .collect();
+        let memo_key = |(key, outcome): (LabelKey, PackedKey)| (key, MemoKey::from(outcome));
+        let lookup = values_of(unique, self.cache.as_ref(), memo_key, |missing| {
+            // Written out before attaching, so the GIL is held for the calls only.
+            let pairs: Vec<(LabelKey, String)> = missing
+                .iter()
+                .map(|&(key, outcome)| (key, outcome.to_string()))
+                .collect();
+            self.call(&pairs)
+        })?;
+        Ok(counts
+            .par_iter()
+            .zip(labels)
+            .map(|(sample, &label)| {
+                let key = label.key();
+                weighted_mean(
+                    sample
+                        .outcomes()
+                        .map(|(outcome, n)| (lookup[&(key, outcome)], n)),
+                )
+            })
+            .collect())
     }
 }
 
 /// Per-sample score `g(counts, label) -> float` (`polypus.SampleCost`), where
 /// `counts` is the sample's whole distribution as a `dict` with sorted keys. One
-/// call per `(candidate, sample)`, one GIL section per batch.
+/// call per `(candidate, sample)`, one GIL section per batch. It needs the whole
+/// distribution as bitstrings, so integer keys are converted.
 pub struct PySampleCost {
     cost_fn: Py<PyAny>,
 }
@@ -222,10 +244,8 @@ impl SupervisedObjective for PySampleCost {
                     .iter()
                     .zip(labels)
                     .map(|(sample_counts, &label)| {
-                        let mut outcomes: Vec<(&String, &u64)> = sample_counts.iter().collect();
-                        outcomes.sort_unstable_by(|a, b| a.0.cmp(b.0));
                         let dict = PyDict::new(py);
-                        for (bitstring, n) in outcomes {
+                        for (bitstring, n) in sorted_outcomes(sample_counts) {
                             dict.set_item(bitstring, n)?;
                         }
                         g.call1((dict, label.to_object(py)?))?.extract::<f64>()
@@ -550,6 +570,114 @@ def raises(*_args):
         Python::attach(|py| {
             let recorded: Vec<Call<String>> = calls(module.bind(py));
             assert!(recorded.is_empty(), "no callback may run: {recorded:?}");
+        });
+    }
+
+    /// Both objectives call the user's function with the same arguments, in the
+    /// same order, and give the same scores whichever form the counts have:
+    /// registers of two widths, class and real labels, and a pair shared by two
+    /// samples.
+    #[test]
+    fn both_forms_of_counts_make_the_same_calls_and_the_same_scores() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let batch = [
+                counts(&[("110", 1), ("001", 2)]),
+                counts(&[("1", 4), ("0", 3)]),
+                counts(&[("001", 5), ("111", 1)]),
+                counts(&[("01", 2), ("10", 6)]),
+            ];
+            let labels = [
+                Label::Class(2),
+                Label::Class(1),
+                Label::Class(2),
+                Label::Real(0.5),
+            ];
+            let packed: Vec<PackedCounts> = batch
+                .iter()
+                .map(|c| PackedCounts::from_bitstrings(c).expect("they pack"))
+                .collect();
+
+            let module = recorders(py);
+            let expected = [
+                sorted_weighted_mean(&[("001", 2), ("110", 1)], |b| per_shot(b, 2.0)),
+                sorted_weighted_mean(&[("0", 3), ("1", 4)], |b| per_shot(b, 1.0)),
+                sorted_weighted_mean(&[("001", 5), ("111", 1)], |b| per_shot(b, 2.0)),
+                sorted_weighted_mean(&[("01", 2), ("10", 6)], |b| per_shot(b, 0.5)),
+            ];
+            for cache in [false, true] {
+                let mut recorded = Vec::new();
+                for packed_form in [false, true] {
+                    let cost = PyLabelledCost::new(callback(&module, "per_shot"), cache);
+                    let scores = if packed_form {
+                        cost.score_packed(&packed, &labels)
+                    } else {
+                        cost.score_batch(&batch, &labels)
+                    };
+                    assert_eq!(scores.expect("a healthy batch"), expected);
+                    let seen: Vec<Call<String>> = calls(&module);
+                    module
+                        .getattr("calls")
+                        .and_then(|calls| calls.call_method0("clear"))
+                        .expect("the list clears");
+                    recorded.push(seen);
+                }
+                assert_eq!(recorded[0].len(), 7, "{:?}", recorded[0]);
+                assert_eq!(recorded[0], recorded[1]);
+                // By label, then bitstring.
+                let of_class_two: Vec<&str> = recorded[1]
+                    .iter()
+                    .filter(|call| call.1 == 2.0)
+                    .map(|call| call.0.as_str())
+                    .collect();
+                assert_eq!(of_class_two, ["001", "110", "111"]);
+            }
+
+            let module = recorders(py);
+            let cost = PySampleCost::new(callback(&module, "whole_sample"));
+            let from_text = cost.score_batch(&batch[..3], &labels[..3]).unwrap();
+            let from_packed = cost.score_packed(&packed[..3], &labels[..3]).unwrap();
+            assert_eq!(from_text, from_packed);
+            let seen: Vec<Call<Vec<(String, u64)>>> = calls(&module);
+            assert_eq!(seen.len(), 6);
+            assert_eq!(seen[..3], seen[3..]);
+            assert_eq!(seen[3].0, [("001".to_string(), 2), ("110".to_string(), 1)]);
+        });
+    }
+
+    /// The value of the recorder's `per_shot`.
+    fn per_shot(bitstring: &str, label: f64) -> f64 {
+        i64::from_str_radix(bitstring, 2).unwrap() as f64 + 10.0 * label + 0.1
+    }
+
+    /// The memo is one for both forms, keeps a pair per label, and is emptied
+    /// when it is full.
+    #[test]
+    fn the_labelled_memo_is_shared_by_both_forms_and_bounded() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let module = recorders(py);
+            let cost = PyLabelledCost {
+                cost_fn: callback(&module, "per_shot"),
+                cache: Some(Memo::with_capacity(3)),
+            };
+            let made = || calls::<String>(&module).len();
+            let text = [counts(&[("0", 1), ("1", 2)])];
+            let packed = [PackedCounts::from_bitstrings(&text[0]).unwrap()];
+            let first = cost.score_packed(&packed, &[Label::Class(0)]).unwrap();
+            assert_eq!(made(), 2);
+            assert_eq!(cost.score_batch(&text, &[Label::Class(0)]).unwrap(), first);
+            assert_eq!(made(), 2, "the bitstrings were known as integers");
+            // Another label is another pair: the second of its two finds the memo
+            // full and empties it.
+            cost.score_packed(&packed, &[Label::Class(1)]).unwrap();
+            assert_eq!(made(), 4);
+            assert_eq!(cost.cache.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                cost.score_packed(&packed, &[Label::Class(0)]).unwrap(),
+                first
+            );
+            assert_eq!(made(), 6, "dropped, so asked for again");
         });
     }
 }

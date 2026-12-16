@@ -10,8 +10,9 @@ use std::time::Duration;
 use polypus_circuit::CircuitError;
 
 use polypus_backend::{
-    validate_run_results, BackendError, BoundCircuit, CancelToken, CircuitTask, Counts, OptLevel,
-    Planner, QuantumBackend, RunParams, SequentialPlanner,
+    validate_batch_counts, validate_run_results, BackendError, BatchCounts, BoundCircuit,
+    CancelToken, CircuitTask, Counts, OptLevel, Planner, QuantumBackend, RunParams,
+    SequentialPlanner,
 };
 
 use crate::circuits::{alien_foreign, as_qasm2, bell, ones, zeros};
@@ -127,6 +128,47 @@ pub(crate) fn order_preserved(backend: &dyn QuantumBackend, shots: u32) -> Check
     }
     for (i, expected) in [1usize, 3].into_iter().enumerate() {
         match uniform_key_width(&out[i]) {
+            Ok(w) if w == expected => {}
+            Ok(w) => {
+                return Check::failed(
+                    NAME,
+                    DESC,
+                    format!("circuit {i} is {expected} qubits but its counts have width {w} — results are out of order or mis-shaped"),
+                )
+            }
+            Err(e) => return Check::failed(NAME, DESC, format!("circuit {i}: {e}")),
+        }
+    }
+    Check::passed(NAME, DESC)
+}
+
+/// [`run_circuits_compact`](QuantumBackend::run_circuits_compact), which
+/// [`SequentialPlanner`] calls from `execute_compact` and `evaluate`, answers like
+/// `run_circuits` whatever the form of its counts: one result per circuit holding
+/// the requested shots, in submission order. The order is checked as in
+/// [`order_preserved`], by the width of each result's outcomes. A backend that
+/// keeps the default method is checked too: it answers with its `run_circuits`.
+pub(crate) fn compact_results(backend: &dyn QuantumBackend, shots: u32) -> Check {
+    const NAME: &str = "compact_run_satisfies_result_contract";
+    const DESC: &str = "run_circuits_compact returns one valid result per circuit, in submission order (count, non-empty, shot conservation C-3)";
+    let batch = [zeros(1), zeros(3)];
+    let out = match backend.run_circuits_compact(&batch, &params(shots)) {
+        Ok(out) => out,
+        Err(e) => return Check::failed(NAME, DESC, format!("run_circuits_compact errored: {e}")),
+    };
+    if let Err(e) = validate_batch_counts(&out, batch.len(), shots) {
+        return Check::failed(
+            NAME,
+            DESC,
+            format!("results for a healthy batch violate the contract: {e}"),
+        );
+    }
+    let widths: Vec<Result<usize, String>> = match &out {
+        BatchCounts::Packed(counts) => counts.iter().map(|c| Ok(c.width())).collect(),
+        BatchCounts::Text(counts) => counts.iter().map(uniform_key_width).collect(),
+    };
+    for (i, (width, expected)) in widths.into_iter().zip([1usize, 3]).enumerate() {
+        match width {
             Ok(w) if w == expected => {}
             Ok(w) => {
                 return Check::failed(

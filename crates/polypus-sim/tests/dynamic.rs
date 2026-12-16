@@ -499,3 +499,47 @@ fn run_and_sample_within_counts_do_not_depend_on_max_live() {
         counts(&bell, SHOTS, 4)
     );
 }
+
+/// The branches of a dynamic circuit reach the register values in any order:
+/// the runs still hold each value once, in strictly ascending order, with the
+/// counts of the map (#429), however many branches are stored.
+#[test]
+fn runs_of_a_dynamic_circuit_are_the_map_in_ascending_order() {
+    let mut gates = Vec::new();
+    for round in 0..4 {
+        gates.extend([
+            ry(0, 0.9 + 0.4 * round as f64),
+            m(0, 3 - round),
+            if_bit(3 - round, G::X(1)),
+            G::H(2),
+        ]);
+    }
+    // Sampled at each leaf, into bits on both sides of the recorded ones.
+    gates.extend([m(1, 5), m(2, 4)]);
+    let c = circuit(3, gates);
+    assert!(c.is_dynamic());
+    let map = counts(&c, SHOTS, 29);
+    assert!(map.len() > 8, "{map:?}");
+    for max_live in [1, 2, usize::MAX] {
+        let runs = sim()
+            .run_and_sample_runs_within(&c, SHOTS, 29, None, max_live)
+            .unwrap();
+        assert!(
+            runs.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "max_live {max_live}, not strictly ascending: {runs:?}"
+        );
+        assert_eq!(
+            runs.into_iter().collect::<HashMap<_, _>>(),
+            map,
+            "max_live {max_live}"
+        );
+    }
+    assert_eq!(
+        sim()
+            .run_and_sample_runs(&c, SHOTS, 29)
+            .unwrap()
+            .into_iter()
+            .collect::<HashMap<_, _>>(),
+        map
+    );
+}

@@ -1,6 +1,15 @@
 //! What the `String`-keyed counts cost on the native training path (issue
 //! #429), measured phase by phase beside an integer-keyed prototype.
 //!
+//! It was written as the "before" of that issue, and describes the path as it
+//! was then. Since the change, the native backend keeps integer keys,
+//! `Statevector::sample` counts by runs and `expectation_batch` packs a map
+//! before reading it. So here the real generation is the integer path, (b) is
+//! close to (g), and (f) includes the packing. The string copy is not the old
+//! path either: it writes and reads bitstrings around the new sampler and
+//! reducer. To time the old path, run this program on a commit before the
+//! change.
+//!
 //! ```text
 //! cargo run --release -p polypus-evaluation --example counts_overhead
 //! cargo run --release -p polypus-evaluation --example counts_overhead -- --quick
@@ -12,10 +21,10 @@
 //! (Like the crate's tests, it links libpython: run it with the conda
 //! environment's `lib` on `LD_LIBRARY_PATH`.)
 //!
-//! A training generation on the native backend with a `polypus.Qubo` cost runs
-//! `SequentialPlanner::evaluate`: the backend evolves each candidate's circuit,
-//! samples it, keys the outcomes as bitstrings, the planner validates the
-//! maps, and the observable reduces each map to a fitness. The issue was found
+//! A training generation on the native backend with a `polypus.Qubo` cost ran
+//! `SequentialPlanner::evaluate`: the backend evolved each candidate's circuit,
+//! sampled it, keyed the outcomes as bitstrings, the planner validated the
+//! maps, and the observable reduced each map to a fitness. The issue was found
 //! by review, not measured; this program times each step apart, per circuit,
 //! over a population of candidates (one circuit each, `h` on every qubit, a
 //! chain of `rzz`, `rx` on every qubit, `measure_all`, angles drawn with a
@@ -322,9 +331,9 @@ fn format_counts(circuit: &ConcreteCircuit, raw: HashMap<usize, u64>) -> HashMap
 /// basis states with their counts, in ascending order.
 ///
 /// The draws, the cumulative sums and the index each draw lands on are
-/// `sample`'s own (`sample_with_cdf` at or above `2^n` shots, `sample_sorted`
-/// below, `measure.rs`); only the counting differs: a dense tally over the
-/// `2^n` states (the same size as the CDF already held) or, over the sorted
+/// `sample`'s own (`runs_with_cdf` at or above `2^n` shots, `runs_sorted`
+/// below, `measure.rs`), and so is the counting since #429: a dense tally over
+/// the `2^n` states (the same size as the CDF already held) or, over the sorted
 /// draws, one push per run of equal indices.
 fn sample_runs(amplitudes: &[C64], shots: usize, rng: &mut SplitMix64) -> Vec<(usize, u64)> {
     if shots == 0 || amplitudes.is_empty() {
@@ -365,7 +374,7 @@ fn sample_runs(amplitudes: &[C64], shots: usize, rng: &mut SplitMix64) -> Vec<(u
         Some(first) => 0.0 + first.norm_sqr(),
         None => return runs,
     };
-    // `sample_sorted` sends a NaN draw to state 0.
+    // `runs_sorted` sends a NaN draw to state 0.
     let mut nan = 0u64;
     let mut run = (0usize, 0u64);
     for r in draws {

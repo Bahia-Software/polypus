@@ -162,6 +162,7 @@ fn local_aer_backend_conformance() {
     for name in [
         "healthy_run_satisfies_result_contract",
         "batch_order_is_preserved",
+        "compact_run_satisfies_result_contract",
         "sequential_planner_runs_a_multi_wave_batch",
         "shot_distribution_conserves_shots",
         "zero_shot_replica_contributes_nothing",

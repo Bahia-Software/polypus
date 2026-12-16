@@ -214,19 +214,21 @@ impl Ising {
 /// Opt-in wrapper that enables **cross-generation** memoisation of a Python cost
 /// callable.
 ///
-/// Passing `expectation_function=polypus.CachedCost(fn)` evaluates each distinct
-/// bitstring at most once across the *whole* optimization, not just once per
+/// Passing `expectation_function=polypus.CachedCost(fn)` keeps each distinct
+/// bitstring's value across the *whole* optimization, not just within its
 /// batch — worth it when the population concentrates on a shrinking set of
 /// bitstrings near convergence, driving the number of Python calls per
 /// generation toward zero. A bare callable (`expectation_function=fn`) still
 /// deduplicates within each batch but re-evaluates across generations.
 ///
 /// Soundness: `fn` **must be pure** — a given bitstring must always map to the
-/// same value, since a cached value is reused forever. Memory grows with the
-/// number of distinct bitstrings ever seen (bounded by `2**num_qubits`).
+/// same value, since a cached value is reused in later generations. The memo
+/// holds at most `2**20` (1,048,576) values: when it is full it is emptied and
+/// filled again, so in a run that measures more distinct bitstrings than that,
+/// `fn` may be called again for one it has already seen.
 ///
 /// With `qml.train(..., y_train=...)`, `fn` takes `(bitstring, label)` and the
-/// memo is keyed by both.
+/// memo is keyed by both, so the limit counts `(bitstring, label)` pairs.
 #[pyclass(module = "polypus", name = "CachedCost", frozen)]
 pub struct CachedCost {
     pub(crate) cost_fn: Py<PyAny>,

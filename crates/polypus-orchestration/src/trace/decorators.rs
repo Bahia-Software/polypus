@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use polypus_infrastructure::{
-    BackendCapabilities, BackendError, BoundCircuit, CancelToken, CircuitTask, Counts,
+    BackendCapabilities, BackendError, BatchCounts, BoundCircuit, CancelToken, CircuitTask, Counts,
     InfrastructureError, Planner, PlannerRequirements, QuantumBackend, RunParams,
 };
 use polypus_observable::CostObservable;
@@ -31,15 +31,17 @@ use crate::progress::{TrainObserver, TrainProgress};
 ///
 /// It forwards every method of the trait to the backend it wraps, with the
 /// same arguments, and returns what that backend returns, error included. A
-/// call to [`run_circuits`](QuantumBackend::run_circuits) or
+/// call to [`run_circuits`](QuantumBackend::run_circuits),
+/// [`run_circuits_compact`](QuantumBackend::run_circuits_compact) or
 /// [`run_shots_distributed`](QuantumBackend::run_shots_distributed) is recorded
 /// once it returns, with the batch it ran in (`k`), its index among this
 /// wrapper's calls that run circuits (`w`, from 0), the circuits and shots it
 /// asked for, when it started, how long it took and whether it succeeded. For
 /// `run_circuits`, `n` is the number of circuits and `shots` the shots each
 /// runs; for `run_shots_distributed`, `n` is the number of replicas, `shots`
-/// their total and `replicas` the shots of each. The other methods are
-/// forwarded without a record.
+/// their total and `replicas` the shots of each. `run_circuits_compact` is
+/// recorded as `run_circuits`: the trace does not tell the form of the counts.
+/// The other methods are forwarded without a record.
 ///
 /// `B` is whatever dereferences to the backend: `&dyn QuantumBackend`,
 /// `Arc<dyn QuantumBackend>`, a reference to a concrete backend.
@@ -169,6 +171,16 @@ where
         })
     }
 
+    fn run_circuits_compact(
+        &self,
+        qcs: &[BoundCircuit],
+        params: &RunParams,
+    ) -> Result<BatchCounts, BackendError> {
+        self.wave(WaveOp::RunCircuits, qcs.len(), params.shots, None, || {
+            self.inner.run_circuits_compact(qcs, params)
+        })
+    }
+
     fn run_shots_distributed(
         &self,
         qc: &BoundCircuit,
@@ -243,8 +255,9 @@ impl<B> fmt::Debug for TracingBackend<B> {
 ///
 /// It forwards every method of the trait to the planner it wraps, with the same
 /// arguments, and returns what that planner returns, error included. A call to
-/// [`execute`](Planner::execute), [`execute_replicas`](Planner::execute_replicas)
-/// or [`evaluate`](Planner::evaluate) is a batch: it takes the trace's next
+/// [`execute`](Planner::execute), [`execute_compact`](Planner::execute_compact)
+/// (recorded as `execute`), [`execute_replicas`](Planner::execute_replicas) or
+/// [`evaluate`](Planner::evaluate) is a batch: it takes the trace's next
 /// batch index `k`, hands the wrapped planner its backend wrapped in a
 /// [`TracingBackend`] for batch `k`, and once the planner returns records the
 /// batch, with its number of tasks, the shots of its first task (the run's
@@ -377,6 +390,18 @@ impl Planner for TracingPlanner {
     ) -> Result<Vec<Counts>, InfrastructureError> {
         self.batch(BatchOp::Execute, backend, tasks, params, |traced| {
             self.inner.execute(traced, tasks, params, cancel)
+        })
+    }
+
+    fn execute_compact(
+        &self,
+        backend: &dyn QuantumBackend,
+        tasks: &[CircuitTask<'_>],
+        params: &RunParams,
+        cancel: &CancelToken,
+    ) -> Result<BatchCounts, InfrastructureError> {
+        self.batch(BatchOp::Execute, backend, tasks, params, |traced| {
+            self.inner.execute_compact(traced, tasks, params, cancel)
         })
     }
 
@@ -627,7 +652,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
 
-    use polypus_infrastructure::{Interrupt, SequentialPlanner, ShotDistributingPlanner};
+    use polypus_infrastructure::{
+        Interrupt, PackedCounts, SequentialPlanner, ShotDistributingPlanner,
+    };
     use serde_json::{json, Value};
 
     use super::*;
@@ -636,6 +663,11 @@ mod tests {
 
     fn counts(key: &str, value: u64) -> Counts {
         HashMap::from([(key.to_string(), value)])
+    }
+
+    /// The same packed counts for each of `n` circuits: one shot on `"10"`.
+    fn packed(n: usize) -> BatchCounts {
+        BatchCounts::Packed(vec![PackedCounts::new(2, vec![(2, 1)]).unwrap(); n])
     }
 
     /// A backend that notes the name of every method called on it and answers
@@ -672,6 +704,15 @@ mod tests {
         ) -> Result<Vec<Counts>, BackendError> {
             self.note("run_circuits");
             Ok(vec![counts("rc", 1); qcs.len()])
+        }
+
+        fn run_circuits_compact(
+            &self,
+            qcs: &[BoundCircuit],
+            _params: &RunParams,
+        ) -> Result<BatchCounts, BackendError> {
+            self.note("run_circuits_compact");
+            Ok(packed(qcs.len()))
         }
 
         fn run_shots_distributed(
@@ -780,6 +821,17 @@ mod tests {
             Ok(vec![counts("ex", 1)])
         }
 
+        fn execute_compact(
+            &self,
+            backend: &dyn QuantumBackend,
+            tasks: &[CircuitTask<'_>],
+            params: &RunParams,
+            _cancel: &CancelToken,
+        ) -> Result<BatchCounts, InfrastructureError> {
+            self.note("execute_compact");
+            Ok(backend.run_circuits_compact(&[tasks[0].circuit.duplicate()], params)?)
+        }
+
         fn execute_replicas(
             &self,
             backend: &dyn QuantumBackend,
@@ -879,6 +931,12 @@ mod tests {
                 .unwrap(),
             [counts("sd", 4), counts("sd", 3), counts("sd", 3)]
         );
+        assert_eq!(
+            traced
+                .run_circuits_compact(&[qc.duplicate(), qc.duplicate()], &params())
+                .unwrap(),
+            packed(2)
+        );
         traced.close();
         traced.cancel();
         assert!(traced.wants_cancel_watcher());
@@ -902,6 +960,7 @@ mod tests {
             [
                 "run_circuits",
                 "run_shots_distributed",
+                "run_circuits_compact",
                 "close",
                 "cancel",
                 "wants_cancel_watcher",
@@ -916,7 +975,7 @@ mod tests {
         tracer.finish(RunStatus::Ok);
         let lines = sink.lines();
         let waves: Vec<&Value> = lines.iter().filter(|l| l["ev"] == "wave").collect();
-        assert_eq!(waves.len(), 2);
+        assert_eq!(waves.len(), 3);
         assert_eq!(
             [
                 &waves[0]["k"],
@@ -950,6 +1009,17 @@ mod tests {
                 &json!([4, 3, 3])
             ]
         );
+        // A compact wave is written as a `run_circuits` one.
+        assert_eq!(
+            [
+                &waves[2]["w"],
+                &waves[2]["op"],
+                &waves[2]["n"],
+                &waves[2]["shots"]
+            ],
+            [&json!(2), &json!("run_circuits"), &json!(2), &json!(500)]
+        );
+        assert!(waves[2].get("replicas").is_none());
     }
 
     #[test]
@@ -996,18 +1066,30 @@ mod tests {
             [0.25, 0.75]
         );
         assert_eq!(
+            traced
+                .execute_compact(&backend, &tasks, &params(), &cancel)
+                .unwrap(),
+            packed(1)
+        );
+        assert_eq!(
             spy.calls(),
             [
                 "requirements",
                 "required_replicas",
                 "execute",
                 "execute_replicas",
-                "evaluate"
+                "evaluate",
+                "execute_compact",
             ]
         );
         assert_eq!(
             backend.calls(),
-            ["run_circuits", "run_shots_distributed", "run_circuits"]
+            [
+                "run_circuits",
+                "run_shots_distributed",
+                "run_circuits",
+                "run_circuits_compact",
+            ]
         );
         tracer.finish(RunStatus::Ok);
         let seen: Vec<(String, u64, String)> = sink
@@ -1029,6 +1111,9 @@ mod tests {
             ("batch", 1, "execute_replicas"),
             ("wave", 2, "run_circuits"),
             ("batch", 2, "evaluate"),
+            // The compact calls, under the names of the ones they stand for.
+            ("wave", 3, "run_circuits"),
+            ("batch", 3, "execute"),
         ];
         assert_eq!(
             seen,
@@ -1044,6 +1129,79 @@ mod tests {
                 (Some(2), Some(64), Some(true))
             );
         }
+    }
+
+    /// A traced native run reduces integer keys, as an untraced one does: with
+    /// the trait's defaults in either decorator its counts would be bitstrings,
+    /// and the trace would time a run the user does not have (C-12).
+    #[test]
+    fn a_traced_native_run_keeps_its_packed_counts() {
+        use polypus_infrastructure::NativeStatevectorBackend;
+        use polypus_observable::ObservableError;
+
+        /// A reducer that only takes packed counts: one value per candidate, the
+        /// shots of its largest outcome.
+        struct PackedOnly;
+        impl CostObservable for PackedOnly {
+            fn expectation_batch(
+                &self,
+                _counts: &[HashMap<String, u64>],
+            ) -> Result<Vec<f64>, ObservableError> {
+                Err(ObservableError::Invalid("given bitstrings".to_owned()))
+            }
+            fn expectation_packed(
+                &self,
+                counts: &[PackedCounts],
+            ) -> Result<Vec<f64>, ObservableError> {
+                Ok(counts
+                    .iter()
+                    .map(|c| c.entries().last().map_or(0.0, |&(_, n)| n as f64))
+                    .collect())
+            }
+        }
+        let sink = SharedSink::default();
+        let tracer = sink_tracer(&sink, "native-packed");
+        let traced = TracingPlanner::new(Arc::new(SequentialPlanner), Arc::clone(&tracer));
+        let backend = NativeStatevectorBackend::new(3);
+        let flip = BoundCircuit::Qasm2(
+            "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\nx q[1];\n".to_owned(),
+        );
+        let tasks = [CircuitTask {
+            circuit: &flip,
+            shots: 64,
+        }];
+        let cancel = CancelToken::default();
+        assert_eq!(
+            traced
+                .execute_compact(&backend, &tasks, &params(), &cancel)
+                .unwrap(),
+            BatchCounts::Packed(vec![PackedCounts::new(2, vec![(0b10, 64)]).unwrap()])
+        );
+        assert_eq!(
+            traced
+                .evaluate(&backend, &tasks, &PackedOnly, &params(), &cancel)
+                .unwrap(),
+            [64.0]
+        );
+        tracer.finish(RunStatus::Ok);
+        let ops: Vec<(String, String)> = sink
+            .lines()
+            .iter()
+            .filter(|l| l["ev"] == "batch" || l["ev"] == "wave")
+            .map(|l| {
+                (
+                    l["ev"].as_str().unwrap().to_owned(),
+                    l["op"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let expected = [
+            ("wave", "run_circuits"),
+            ("batch", "execute"),
+            ("wave", "run_circuits"),
+            ("batch", "evaluate"),
+        ];
+        assert_eq!(ops, expected.map(|(e, o)| (e.to_owned(), o.to_owned())));
     }
 
     #[test]

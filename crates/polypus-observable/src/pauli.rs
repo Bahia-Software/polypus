@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::bound::check_weight_bound;
-use crate::{CostObservable, ObservableError};
+use crate::{CostObservable, ObservableError, PackedCounts};
 
 /// The largest number of qubits a [`PauliMask`] or [`ParityObservable`] can
 /// address: one bit of a `u64` per qubit.
@@ -267,10 +267,16 @@ impl ParityObservable {
         Ok(state)
     }
 
-    /// Count-weighted mean over one candidate's counts, in ascending bitstring
-    /// order so the result does not depend on `HashMap` iteration order.
-    /// Empty counts (or counts summing to zero) yield `0.0`; counts whose total
-    /// exceeds `u64::MAX` are an [`ObservableError::Invalid`].
+    /// Count-weighted mean over one candidate's packed counts.
+    fn expectation_one_packed(&self, counts: &PackedCounts) -> Result<f64, ObservableError> {
+        counts.weighted_mean(self.num_qubits, |bits| self.value(bits))
+    }
+
+    /// Count-weighted mean over one candidate's counts, for counts
+    /// [`PackedCounts`] cannot hold, in ascending bitstring order so the result
+    /// does not depend on `HashMap` iteration order. Empty counts (or counts
+    /// summing to zero) yield `0.0`; counts whose total exceeds `u64::MAX` are
+    /// an [`ObservableError::Invalid`].
     fn expectation_one(&self, counts: &HashMap<String, u64>) -> Result<f64, ObservableError> {
         let mut outcomes: Vec<(&str, u64)> =
             counts.iter().map(|(key, &n)| (key.as_str(), n)).collect();
@@ -294,7 +300,20 @@ impl CostObservable for ParityObservable {
         &self,
         counts: &[HashMap<String, u64>],
     ) -> Result<Vec<f64>, ObservableError> {
-        counts.par_iter().map(|c| self.expectation_one(c)).collect()
+        counts
+            .par_iter()
+            .map(|c| match PackedCounts::from_bitstrings(c) {
+                Some(packed) => self.expectation_one_packed(&packed),
+                None => self.expectation_one(c),
+            })
+            .collect()
+    }
+
+    fn expectation_packed(&self, counts: &[PackedCounts]) -> Result<Vec<f64>, ObservableError> {
+        counts
+            .par_iter()
+            .map(|c| self.expectation_one_packed(c))
+            .collect()
     }
 }
 
@@ -464,6 +483,7 @@ fn low_bits(n: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packed::test_support::assert_every_form_agrees;
     use crate::MAX_WEIGHT_BOUND;
 
     fn counts(pairs: &[(&str, u64)]) -> HashMap<String, u64> {
@@ -785,5 +805,54 @@ mod tests {
         assert!(only_constant.groups().is_empty());
         // Exact: 0 + 1.5.
         assert_eq!(only_constant.constant(), 1.5);
+    }
+
+    #[test]
+    fn packed_converted_and_text_counts_give_the_same_bits() {
+        let obs = ParityObservable::new(
+            5,
+            vec![(0.1, 0b1), (-0.7, 0b11), (1.3, 0b10110), (0.2, 0)],
+            -1.1,
+        )
+        .unwrap();
+        for width in [5, 9, 64] {
+            assert_every_form_agrees(&obs, width, |c| obs.expectation_one(c));
+        }
+    }
+
+    #[test]
+    fn the_text_path_still_reads_counts_that_do_not_pack() {
+        // f = 0.1·Z0, so +0.1 when the right-most character is 0.
+        let obs = ParityObservable::new(1, vec![(0.1, 0b1)], 1.0).unwrap();
+        let one = |pairs: &[(&str, u64)]| obs.expectation_batch(&[counts(pairs)]);
+        assert_eq!(
+            one(&[("1", 1), ("000", 2)]).unwrap(),
+            [(0.1 * 2.0 - 0.1 * 1.0) / 3.0]
+        );
+        let wide = format!("{}1", "0".repeat(64));
+        assert_eq!(one(&[(&wide, 7)]).unwrap(), [-0.1 * 7.0 / 7.0]);
+        let overflow = one(&[("0", u64::MAX), ("1", 1)]);
+        assert!(
+            matches!(&overflow, Err(ObservableError::Invalid(m))
+                if m == "the total of the counts overflows u64"),
+            "{overflow:?}"
+        );
+    }
+
+    #[test]
+    fn packed_counts_narrower_than_the_observable_are_a_width_mismatch() {
+        let obs = ParityObservable::new(3, vec![(1.0, 0b100)], 1.0).unwrap();
+        let narrow = PackedCounts::new(2, vec![(1, 4)]).unwrap();
+        let result = obs.expectation_packed(&[narrow]);
+        assert!(
+            matches!(
+                result,
+                Err(ObservableError::BitWidthMismatch {
+                    num_vars: 3,
+                    key_len: 2
+                })
+            ),
+            "{result:?}"
+        );
     }
 }
