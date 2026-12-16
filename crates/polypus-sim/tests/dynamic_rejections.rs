@@ -54,7 +54,7 @@ fn statevector_rejects_dynamic() {
 }
 
 #[test]
-fn run_and_run_cancellable_reject_dynamic() {
+fn run_cancellable_rejects_dynamic() {
     let simulator = StatevectorSimulator::new();
     for circuit in dynamic_circuits(MAX_QUBITS) {
         let mut polled = false;
@@ -67,11 +67,6 @@ fn run_and_run_cancellable_reject_dynamic() {
             &circuit,
         );
         assert!(!polled, "no gate ran, so the hook was never polled");
-        assert_dynamic(simulator.run_and_sample(&circuit, 8, 1), &circuit);
-        assert_dynamic(
-            simulator.run_and_sample_cancellable(&circuit, 8, 1, None),
-            &circuit,
-        );
     }
 }
 

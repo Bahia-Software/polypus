@@ -1,11 +1,10 @@
 **BREAKING:** circuits may be dynamic (ADR 0011, which supersedes ADR 0001;
 contract C-4): the builder, and so `polypus.Circuit`, now accepts a gate after
 a measurement instead of raising, and adds `reset` and single-bit `IfBit`
-instructions in Rust. Until the native branch engine and the OpenQASM 2.0
-export land, every consumer that needs one final state rejects such a circuit
-with a typed error before any backend work: `polypus.statevector` (a
-`ValueError`), the native backend's `run_circuits`, exact, fidelity and adjoint
-paths and its `check_circuit` (`polypus.NativeCircuitError`), the OpenQASM 2.0
+instructions in Rust. Every consumer that needs one final state, or cannot
+run dynamic instructions yet, rejects such a circuit with a typed error before
+any backend work: `polypus.statevector` (a `ValueError`), the native backend's
+exact, fidelity and adjoint paths (`polypus.NativeCircuitError`), the OpenQASM 2.0
 and 3, QIR and `inverse` exports (`CircuitError::DynamicCircuit`, whose
 `operation` is the method's name: `to_qasm2`, `to_qasm3`, `to_qir` or
 `inverse`), `PauliSumOracleFactory::new`, QMIO before it serializes anything (a
@@ -16,3 +15,5 @@ classical control included, until its real test passes) and a native backend
 whose `Transpiler` does not declare `preserves_dynamic_instructions`.
 `polypus.backend_compatibility` reports each of these reasons instead of
 raising on a dynamic `polypus.Circuit`.
+**BREAKING (Rust):** `max_statevector_concurrency` and `wave_concurrency` take
+a `statevectors_per_circuit` argument (1 for terminal circuits).

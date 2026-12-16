@@ -325,7 +325,7 @@ fn zeroed_amplitudes(num_qubits: usize, dim: usize) -> Result<Vec<C64>, SimError
 }
 
 /// The [`SimError::AllocationFailed`] for `dim` amplitudes.
-fn allocation_failed(num_qubits: usize, dim: usize) -> SimError {
+pub(crate) fn allocation_failed(num_qubits: usize, dim: usize) -> SimError {
     SimError::AllocationFailed {
         num_qubits,
         bytes: (dim as u64).saturating_mul(std::mem::size_of::<C64>() as u64),
