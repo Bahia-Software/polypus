@@ -140,6 +140,8 @@ polypus.PSO(
 )
 ```
 
+The run stops early when the swarm has gathered: the standard deviation of the particles' positions is below `tolerance` in every dimension. `population_size` is at least 1: `train` raises `ValueError` for 0 before anything runs. A single particle has no spread, so with any positive `tolerance` its run stops after the first generation; use more particles, or `tolerance=0` to run every generation.
+
 ### Quantum Natural Gradient
 
 ```python

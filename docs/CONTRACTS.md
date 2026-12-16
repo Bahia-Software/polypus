@@ -948,11 +948,13 @@ planned: they land with the code.
   `candidates.len()` finite `f64` values**, in order; higher is better.
   Python-backed oracles must validate length before returning across the FFI.
 - Preconditions validated with an error (not a panic): DE `population_size >= 4`
-  (with every `strategy`); PSO/QNG `bounds.0 < bounds.1`; `dimensions >= 1`;
-  `initial_point` as below. In Python, an integer setting of an optimizer
-  object is first checked against its type (`u32`, `u64` for `seed`) when it is
-  passed or assigned, with `polypus.ConfigurationError` (C-11, **Builder
-  integers**); these minimums are checked when the run starts.
+  (with every `strategy`); PSO `population_size >= 1`; PSO/QNG/Adam
+  `bounds.0 < bounds.1`; `dimensions >= 1` for CMA-ES, Adam, SPSA, Rotosolve
+  and External (DE, PSO and QNG do not check it); `initial_point` as below.
+  In Python, an integer setting of an optimizer object is first checked against
+  its type (`u32`, `u64` for `seed`) when it is passed or assigned, with
+  `polypus.ConfigurationError` (C-11, **Builder integers**); these minimums are
+  checked when the run starts.
 - **Real settings (Python).** Every real argument of an optimizer's
   constructor (`learning_rate`, `bounds`, `tolerance`, `mutation_factor`, …)
   and every real attribute Python can assign on one (the same names) is a real
@@ -1867,6 +1869,13 @@ short return list and a non-finite value through `polypus.train` and asserts eac
 surfaces as a typed `polypus.EvaluationError` (naming both lengths, or the
 offending index/value), never a `pyo3_runtime.PanicException` and never a
 silently-poisoned result.
+
+PSO's minimum `population_size` is enforced by
+`pso_rejects_an_empty_swarm_before_any_oracle_call` and
+`pso_checks_the_population_first` in
+`crates/polypus-optimizers/tests/optimizers.rs`, and in Python by
+`TestOptimizerMinimumsStayInTrain` in `tests/python/test_builder_integers.py`:
+the object is built, and `train` refuses it before any CUNQA call.
 
 The DE strategies have their own suite,
 `crates/polypus-optimizers/tests/de_strategies.rs`: the pinned `"rand1bin"`

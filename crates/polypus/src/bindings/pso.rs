@@ -16,7 +16,8 @@ pub struct PSO {
     /// Generations to run, an integer from 0 to 2³² − 1.
     #[pyo3(get)]
     pub generations: u32,
-    /// Particles in the swarm, an integer up to 2³² − 1.
+    /// Particles in the swarm, an integer up to 2³² − 1; at least 1, checked
+    /// when `train` starts.
     #[pyo3(get)]
     pub population_size: u32,
     #[pyo3(get)]
