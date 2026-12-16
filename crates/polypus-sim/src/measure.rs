@@ -53,6 +53,16 @@ impl Statevector {
     /// state to how many times it was observed. Deterministic for a given
     /// `rng` seed.
     ///
+    /// [`sample_runs`](Self::sample_runs) collected into a map: the same draws
+    /// and the same counts.
+    pub fn sample(&self, shots: usize, rng: &mut SplitMix64) -> HashMap<usize, u64> {
+        self.sample_runs(shots, rng).into_iter().collect()
+    }
+
+    /// Draw `shots` measurements of all qubits, returning each observed basis
+    /// state once with how many times it was observed, in ascending order of
+    /// basis state. Deterministic for a given `rng` seed.
+    ///
     /// Sampling is inverse-CDF: shot `k` draws `r_k = rng.next_f64() · total`
     /// (with `total` the summed probability, absorbing normalization drift) and
     /// lands on the first basis state whose cumulative probability is `≥ r_k`.
@@ -63,22 +73,27 @@ impl Statevector {
     ///   and matched against the cumulative sum in a second sequential sweep of
     ///   the amplitudes — `O(shots)` extra memory, instead of a `2^n`-element CDF
     ///   that, at 30 qubits, was 8 GiB next to the 16 GiB statevector.
-    /// - `shots ≥ 2^n`: the classical prefix-sum CDF plus a binary search per shot,
-    ///   whose `2^n`-element buffer is then the smaller one.
+    /// - `shots ≥ 2^n`: the classical prefix-sum CDF plus a binary search per shot
+    ///   and one counter per basis state, two `2^n`-element buffers that the
+    ///   shots bound.
+    ///
+    /// Neither strategy updates a map per shot: the first counts the runs of
+    /// equal indices the sorted draws make, the second adds to the state's
+    /// counter (issue #429).
     ///
     /// Both yield **identical counts** for the same `rng` state: the cumulative
     /// sums are accumulated in the same sequential order (so they are the same
     /// `f64`s), the `r_k` are drawn in the same order (the RNG stream is unchanged,
     /// contract C-7), and each `r_k` gets the same index. `rng` is advanced by
     /// exactly `shots` draws either way.
-    pub fn sample(&self, shots: usize, rng: &mut SplitMix64) -> HashMap<usize, u64> {
+    pub fn sample_runs(&self, shots: usize, rng: &mut SplitMix64) -> Vec<(usize, u64)> {
         if shots == 0 || self.data.is_empty() {
-            return HashMap::new();
+            return Vec::new();
         }
         if shots >= self.data.len() {
-            self.sample_with_cdf(shots, rng)
+            self.runs_with_cdf(shots, rng)
         } else {
-            self.sample_sorted(shots, rng)
+            self.runs_sorted(shots, rng)
         }
     }
 
@@ -92,9 +107,10 @@ impl Statevector {
         acc
     }
 
-    /// [`sample`](Self::sample)'s `shots ≥ 2^n` strategy: materialise the CDF and
-    /// binary-search it once per shot. Extra memory: `8 · 2^n` bytes.
-    fn sample_with_cdf(&self, shots: usize, rng: &mut SplitMix64) -> HashMap<usize, u64> {
+    /// [`sample_runs`](Self::sample_runs)' `shots ≥ 2^n` strategy: materialise
+    /// the CDF, binary-search it once per shot and count in one slot per basis
+    /// state. Extra memory: `16 · 2^n` bytes, at most `16 · shots`.
+    fn runs_with_cdf(&self, shots: usize, rng: &mut SplitMix64) -> Vec<(usize, u64)> {
         let mut cdf = Vec::with_capacity(self.data.len());
         let mut acc = 0.0;
         for amp in &self.data {
@@ -104,48 +120,57 @@ impl Statevector {
         let total = acc;
         let last = self.data.len() - 1;
 
-        let mut counts = HashMap::new();
+        let mut tally = vec![0u64; self.data.len()];
         for _ in 0..shots {
             let r = rng.next_f64() * total;
             // First index whose cumulative probability is ≥ r.
-            let idx = cdf.partition_point(|&c| c < r).min(last);
-            *counts.entry(idx).or_insert(0) += 1;
+            tally[cdf.partition_point(|&c| c < r).min(last)] += 1;
         }
-        counts
+        tally
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, count)| count != 0)
+            .collect()
     }
 
-    /// [`sample`](Self::sample)'s `shots < 2^n` strategy: draw every `r` first, in
-    /// shot order, sort them, and assign them in one forward sweep that rebuilds
-    /// each cumulative sum on the fly. Extra memory: `8 · shots` bytes.
+    /// [`sample_runs`](Self::sample_runs)' `shots < 2^n` strategy: draw every `r`
+    /// first, in shot order, sort them, and assign them in one forward sweep that
+    /// rebuilds each cumulative sum on the fly. Extra memory: `8 · shots` bytes
+    /// for the draws, besides the result.
     ///
-    /// Equivalent to [`sample_with_cdf`](Self::sample_with_cdf) because the
+    /// Equivalent to [`runs_with_cdf`](Self::runs_with_cdf) because the
     /// cumulative sums `c_0 ≤ c_1 ≤ …` are the very same `f64`s (same sequential
     /// accumulation), and `partition_point(|c| c < r)` on that monotone sequence is
     /// the number of leading `c_i < r` — a count that only grows with `r`. So one
     /// cursor walking the sums while `c_i < r`, over the `r` in ascending order,
     /// lands every `r` on the index the binary search would; an `r` past the end
-    /// (rounding drift) is clamped to the last index, as there.
-    fn sample_sorted(&self, shots: usize, rng: &mut SplitMix64) -> HashMap<usize, u64> {
+    /// (rounding drift) is clamped to the last index, as there. The cursor never
+    /// goes back, so equal indices are consecutive and each makes one run.
+    fn runs_sorted(&self, shots: usize, rng: &mut SplitMix64) -> Vec<(usize, u64)> {
         let total = self.total_probability();
         let last = self.data.len() - 1;
 
         let mut draws: Vec<f64> = (0..shots).map(|_| rng.next_f64() * total).collect();
-        // A NaN draw (a NaN or infinite `total`) fails `c < r` for every `c`, so
-        // the binary search puts it at index 0; `total_cmp` sorts NaN to the end,
-        // where the sweep below routes it the same way.
         draws.sort_unstable_by(f64::total_cmp);
 
-        let mut counts = HashMap::new();
+        let mut runs: Vec<(usize, u64)> = Vec::new();
+        // A NaN draw (a NaN or infinite `total`) fails `c < r` for every `c`, so
+        // the binary search puts it at index 0. `total_cmp` sorts a NaN to an
+        // end, so they are counted first, as the run that opens the result.
+        let nan = draws.iter().filter(|r| r.is_nan()).count() as u64;
+        if nan > 0 {
+            runs.push((0, nan));
+        }
+
         let mut amps = self.data.iter();
         let mut idx = 0usize;
         // Cumulative probability through index `idx`, once `idx` has been reached.
         let mut acc = match amps.next() {
             Some(first) => 0.0 + first.norm_sqr(),
-            None => return counts,
+            None => return runs,
         };
         for r in draws {
             if r.is_nan() {
-                *counts.entry(0).or_insert(0) += 1;
                 continue;
             }
             while acc < r && idx < last {
@@ -158,9 +183,12 @@ impl Statevector {
                 }
             }
             // `acc ≥ r`, or `idx == last` (every sum < r: clamped as in the CDF path).
-            *counts.entry(idx).or_insert(0) += 1;
+            match runs.last_mut() {
+                Some((state, count)) if *state == idx => *count += 1,
+                _ => runs.push((idx, 1)),
+            }
         }
-        counts
+        runs
     }
 }
 
@@ -168,6 +196,18 @@ impl Statevector {
 mod tests {
     use super::*;
     use crate::C64;
+
+    /// Each strategy of `sample_runs`, forced and collected as `sample` collects
+    /// the one it picks.
+    impl Statevector {
+        fn sample_with_cdf(&self, shots: usize, rng: &mut SplitMix64) -> HashMap<usize, u64> {
+            self.runs_with_cdf(shots, rng).into_iter().collect()
+        }
+
+        fn sample_sorted(&self, shots: usize, rng: &mut SplitMix64) -> HashMap<usize, u64> {
+            self.runs_sorted(shots, rng).into_iter().collect()
+        }
+    }
 
     /// The pre-#215 implementation, kept verbatim as the oracle: a `2^n`-element
     /// CDF and a binary search per shot.
@@ -410,6 +450,84 @@ mod tests {
             for seed in SEEDS {
                 assert_equivalent(&sv, shots, seed, "large random");
             }
+        }
+    }
+
+    /// Every strategy's runs: the oracle's counts, each state once, in strictly
+    /// ascending order and with no zero count, and the RNG where the oracle
+    /// leaves it.
+    fn assert_runs_match(sv: &Statevector, shots: usize, seed: u64, label: &str) {
+        let mut oracle_rng = SplitMix64::new(seed);
+        let mut expected: Vec<(usize, u64)> = reference_sample(sv, shots, &mut oracle_rng)
+            .into_iter()
+            .collect();
+        expected.sort_unstable();
+        let next_after = oracle_rng.next_u64();
+
+        type Strategy = fn(&Statevector, usize, &mut SplitMix64) -> Vec<(usize, u64)>;
+        let mut strategies: Vec<(&str, Strategy)> =
+            vec![("sample_runs", |sv, s, r| sv.sample_runs(s, r))];
+        if shots > 0 {
+            strategies.push(("cdf", |sv, s, r| sv.runs_with_cdf(s, r)));
+            strategies.push(("sorted", |sv, s, r| sv.runs_sorted(s, r)));
+        }
+        for (name, strategy) in strategies {
+            let mut rng = SplitMix64::new(seed);
+            // Equal to a sorted list of distinct keys: the order is checked too.
+            assert_eq!(
+                strategy(sv, shots, &mut rng),
+                expected,
+                "{label}: {name} differs (shots={shots}, seed={seed})"
+            );
+            assert_eq!(
+                rng.next_u64(),
+                next_after,
+                "{label}: {name} consumed a different number of draws"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_match_the_oracle_below_at_and_above_the_dimension() {
+        let drifting: Vec<f64> = (0..32).map(|i| ((i * 37) % 11) as f64 * 0.1).collect();
+        let states = [
+            ("drifting", state(real(&drifting))),
+            (
+                "trailing zeros",
+                state(real(&[0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])),
+            ),
+            ("zero state", state(vec![C64::new(0.0, 0.0); 8])),
+            ("no qubits", state(real(&[1.0]))),
+        ];
+        for (label, sv) in &states {
+            for shots in shot_sweep(sv.dim()) {
+                for seed in SEEDS {
+                    assert_runs_match(sv, shots, seed, label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn runs_of_non_finite_states_match_the_oracle() {
+        // A NaN draw belongs to state 0, which must stay one run and the first.
+        let nan = state(real(&[0.5, f64::NAN, 0.5, 0.5]));
+        let inf = state(real(&[0.5, f64::INFINITY, 0.5, 0.5]));
+        for shots in [0, 1, 3, 4, 9] {
+            for seed in SEEDS {
+                assert_runs_match(&nan, shots, seed, "nan");
+                assert_runs_match(&inf, shots, seed, "inf");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_checked_draw_gives_these_runs() {
+        // |1⟩ and |3⟩ only: whatever the draws, states 0 and 2 have no run.
+        let sv = state(real(&[0.0, 1.0, 0.0, 0.0]));
+        for shots in [1, 3, 4, 50] {
+            let runs = sv.sample_runs(shots, &mut SplitMix64::new(3));
+            assert_eq!(runs, [(1, shots as u64)]);
         }
     }
 }

@@ -321,6 +321,22 @@ impl StatevectorSimulator {
         self.run_and_sample_cancellable(circuit, shots, seed, None)
     }
 
+    /// [`run_and_sample`](Self::run_and_sample), returning each observed
+    /// classical-register value once with its count, in ascending order of
+    /// value, instead of a map. The counts are the same.
+    ///
+    /// # Errors
+    ///
+    /// Those of `run_and_sample`.
+    pub fn run_and_sample_runs(
+        &self,
+        circuit: &ConcreteCircuit,
+        shots: usize,
+        seed: u64,
+    ) -> Result<Vec<(usize, u64)>, SimError> {
+        self.run_and_sample_runs_cancellable(circuit, shots, seed, None)
+    }
+
     /// [`run_and_sample`](Self::run_and_sample), with the option to stop the
     /// simulation part-way: `should_cancel` is the hook of
     /// [`Simulator::run_cancellable`], under the same "periodically" contract.
@@ -339,9 +355,27 @@ impl StatevectorSimulator {
         seed: u64,
         should_cancel: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<HashMap<usize, u64>, SimError> {
+        let runs = self.run_and_sample_runs_cancellable(circuit, shots, seed, should_cancel)?;
+        Ok(runs.into_iter().collect())
+    }
+
+    /// [`run_and_sample_runs`](Self::run_and_sample_runs) with the cancellation
+    /// hook of [`run_and_sample_cancellable`](Self::run_and_sample_cancellable),
+    /// under the same rules. Passing `None` is exactly `run_and_sample_runs`.
+    ///
+    /// # Errors
+    ///
+    /// Those of `run_and_sample_cancellable`, in the same order.
+    pub fn run_and_sample_runs_cancellable(
+        &self,
+        circuit: &ConcreteCircuit,
+        shots: usize,
+        seed: u64,
+        should_cancel: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<Vec<(usize, u64)>, SimError> {
         check_clbits(circuit)?;
         let sv = self.run_cancellable(circuit, should_cancel)?;
-        sample_projected(circuit, &sv, shots, seed)
+        sample_projected_runs(circuit, &sv, shots, seed)
     }
 }
 
@@ -372,9 +406,27 @@ pub fn sample_projected(
     shots: usize,
     seed: u64,
 ) -> Result<HashMap<usize, u64>, SimError> {
+    Ok(sample_projected_runs(circuit, sv, shots, seed)?
+        .into_iter()
+        .collect())
+}
+
+/// [`sample_projected`], returning each observed classical-register value once
+/// with its count, in ascending order of value, instead of a map. The counts
+/// are the same.
+///
+/// # Errors
+///
+/// Those of `sample_projected`.
+pub fn sample_projected_runs(
+    circuit: &ConcreteCircuit,
+    sv: &Statevector,
+    shots: usize,
+    seed: u64,
+) -> Result<Vec<(usize, u64)>, SimError> {
     check_clbits(circuit)?;
     let mut rng = SplitMix64::new(seed);
-    let raw = sv.sample(shots, &mut rng);
+    let mut runs = sv.sample_runs(shots, &mut rng);
 
     // Collect the qubit → classical-bit writes declared by the circuit, in
     // program order: `MeasureAll` is expanded where it appears, so it orders
@@ -390,23 +442,31 @@ pub fn sample_projected(
 
     // No measurements: report the full basis state directly.
     if measured.is_empty() {
-        return Ok(raw);
+        return Ok(runs);
     }
 
     // Project each sampled basis state onto the classical register. When
     // several writes target the same classical bit the last one wins (C-3,
     // OpenQASM 2.0 register semantics): each write overwrites the bit rather
     // than OR-ing into it.
-    let mut counts = HashMap::new();
-    for (state, c) in raw {
+    for (state, _) in &mut runs {
         let mut key = 0usize;
         for &(qubit, cbit) in &measured {
-            let bit = (state >> qubit) & 1;
+            let bit = (*state >> qubit) & 1;
             key = (key & !(1usize << cbit)) | (bit << cbit);
         }
-        *counts.entry(key).or_insert(0) += c;
+        *state = key;
     }
-    Ok(counts)
+    // The projection can reorder the states and send several to one value.
+    runs.sort_unstable_by_key(|&(key, _)| key);
+    runs.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            kept.1 += later.1;
+        }
+        same
+    });
+    Ok(runs)
 }
 
 /// Reject a measurement into a classical bit the `usize` counts key cannot
