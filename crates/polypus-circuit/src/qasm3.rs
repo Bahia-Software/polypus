@@ -294,7 +294,12 @@ fn spelling(gate: &GateInstruction) -> Option<Spelling> {
         G::C3x(..) => Defined(Helper::C3x),
         G::C3sqrtx(..) => Defined(Helper::C3sqrtx),
         G::C4x(..) => Defined(Helper::C4x),
-        G::Custom(_) | G::Barrier(_) | G::Measure { .. } | G::MeasureAll => return None,
+        G::Custom(_)
+        | G::Barrier(_)
+        | G::Measure { .. }
+        | G::MeasureAll
+        | G::Reset(_)
+        | G::IfBit { .. } => return None,
     })
 }
 
@@ -475,6 +480,10 @@ pub(crate) fn write_qasm3(
     circuit: &ParameterizedCircuit,
     bound: Option<&[f64]>,
 ) -> Result<String, CircuitError> {
+    // The profile is straight-line and terminal (ADR 0011).
+    if circuit.is_dynamic() {
+        return Err(DYNAMIC);
+    }
     let concrete;
     let no_exprs = ExprArena::default();
     let (gates, exprs, params) = match bound {
@@ -556,6 +565,11 @@ pub(crate) fn write_qasm3(
     }
     Ok(out)
 }
+
+/// What the OpenQASM 3 export returns for a dynamic circuit.
+const DYNAMIC: CircuitError = CircuitError::DynamicCircuit {
+    operation: "to_qasm3",
+};
 
 fn check_size(out: &str) -> Result<(), CircuitError> {
     if out.len() > MAX_SOURCE_BYTES {
@@ -688,6 +702,7 @@ fn write_statement(
             call.params().iter().collect(),
             call.qubits().to_vec(),
         ),
+        GateInstruction::Reset(_) | GateInstruction::IfBit { .. } => return Err(DYNAMIC),
         other => {
             let name = match spelling(other) {
                 Some(Spelling::Std(name)) => name,

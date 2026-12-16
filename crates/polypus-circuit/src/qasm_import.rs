@@ -28,8 +28,8 @@
 //! Unsupported statements (`opaque`, `if`, `reset`) and gates that are neither
 //! built in nor declared are rejected with a [`CircuitError::Parse`] carrying
 //! the 1-based line number and naming the construct — never silently dropped.
-//! A gate acting on an already-measured qubit is likewise rejected
-//! (terminal-measurement model, contract C-4).
+//! A gate acting on an already-measured qubit is likewise rejected: dynamic
+//! circuits are not importable yet (ADR 0011).
 //!
 //! This is an **untrusted input surface**, so resource limits guard against
 //! denial-of-service inputs, each surfaced as a [`CircuitError::Parse`]. The
@@ -78,6 +78,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 /// Shorthand for building a [`CircuitError::Parse`].
+/// How the importers' refusals of a dynamic program (ADR 0011: not importable
+/// yet) begin or read, for [`CircuitError::is_dynamic_program`].
+pub(crate) const IF_UNSUPPORTED: &str = "'if' statements are not supported";
+pub(crate) const RESET_UNSUPPORTED: &str = "'reset' is not supported";
+pub(crate) const GATE_AFTER_MEASURE: &str =
+    "after it was measured: dynamic circuits are not yet importable";
+
 pub(crate) fn err(line: usize, message: impl Into<String>) -> CircuitError {
     CircuitError::Parse {
         line,
@@ -634,9 +641,9 @@ pub(crate) fn check_distinct(qubits: &[usize], line: usize) -> Result<(), Circui
     Parser::check_distinct(qubits, line)
 }
 
-/// The terminal-measurement check (contract C-4) of an importer about to
-/// append `gate`, given the qubits already `measured`: a unitary on one of
-/// them is rejected with the offending line.
+/// The importers' terminal check: a unitary on one of the qubits already
+/// `measured` makes a dynamic program, which neither importer reads yet
+/// (ADR 0011), so it is rejected with the offending line.
 pub(crate) fn check_terminal(
     measured: &BTreeSet<usize>,
     gate: &GateInstruction,
@@ -653,7 +660,7 @@ pub(crate) fn check_terminal(
         Some(q) => Err(err(
             line,
             format!(
-                "gate acts on qubit {q} after it was measured; Polypus circuits use terminal measurement (contract C-4)"
+                "gate acts on qubit {q} {GATE_AFTER_MEASURE} (docs/adr/0011-dynamic-circuits.md)"
             ),
         )),
         None => Ok(()),
@@ -785,8 +792,8 @@ struct Parser<'src> {
     num_qubits: usize,
     num_cbits: usize,
     gates: Vec<GateInstruction>,
-    /// Qubits already measured, for the terminal-measurement check (C-4). The
-    /// parser emits per-qubit `Measure`s (never `MeasureAll`, which `finish`
+    /// Qubits already measured, for the dynamic-program check. The parser
+    /// emits per-qubit `Measure`s (never `MeasureAll`, which `finish`
     /// synthesizes later), so tracking a qubit set is sufficient.
     measured: BTreeSet<usize>,
     /// Gates declared so far with `gate` blocks, by name.
@@ -956,11 +963,11 @@ impl Parser<'_> {
             "opaque" => self.opaque_decl(line),
             "if" => Err(err(
                 line,
-                "'if' statements are not supported: classical control (`if (creg==n) …`) makes a dynamic circuit, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation",
+                format!("{IF_UNSUPPORTED}: classical control (`if (creg==n) …`) makes a dynamic circuit, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation"),
             )),
             "reset" => Err(err(
                 line,
-                "'reset' is not supported: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation",
+                format!("{RESET_UNSUPPORTED}: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md) — a known limitation"),
             )),
             _ => self.gate_stmt(name, line),
         }
@@ -1123,7 +1130,6 @@ impl Parser<'_> {
                 }
             }
         }
-        // Barriers are always allowed, even on measured qubits (C-4).
         self.push_validated(GateInstruction::Barrier(indices), line)
     }
 
@@ -1574,10 +1580,10 @@ impl Parser<'_> {
         ))
     }
 
-    /// Append a fully-resolved instruction, enforcing the terminal-measurement
-    /// model (contract C-4): a unitary gate acting on an already-measured qubit
-    /// is rejected with the offending line, rather than silently accepted. This
-    /// is the single push point for every statement handler.
+    /// Append a fully-resolved instruction within the instruction budget,
+    /// rejecting a unitary on an already-measured qubit with the offending
+    /// line: the program would be dynamic, and the export cannot write one yet
+    /// (ADR 0011). The single push point for every statement handler.
     fn push_validated(&mut self, gate: GateInstruction, line: usize) -> Result<(), CircuitError> {
         check_instructions(self.gates.len(), 1, line)?;
         check_terminal(&self.measured, &gate, line)?;
@@ -1759,11 +1765,9 @@ impl Parser<'_> {
             num_qubits: n,
             num_params: 0,
             gates,
-            // Left un-derived on purpose: the parser's own `measured` set covers
-            // the per-qubit `Measure`s it validated, but `finish` also synthesises
-            // `MeasureAll`, so the builder's cache is rebuilt from `gates` on the
-            // first push into the imported circuit.
-            measured: Default::default(),
+            // Left un-derived: the builder's cache is rebuilt from `gates` on
+            // the first push into the imported circuit.
+            dynamic: Default::default(),
             exprs: Default::default(),
             param_names: Vec::new(),
             // `num_cbits` is the running sum of every `creg`, capped by

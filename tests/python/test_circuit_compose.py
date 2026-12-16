@@ -43,8 +43,10 @@ class TestCompose:
     def test_failed_compose_leaves_the_circuit_unchanged(self):
         qc = polypus.Circuit(2).h(0).measure(1, 0)
         before = qc.to_qasm2()
-        with pytest.raises(ValueError, match="measured"):
-            qc.compose(polypus.Circuit(2).x(0).x(1), qubits=[0, 1])
+        # The first gate fits and the second does not: neither is kept. (A gate
+        # after a measurement is no longer a failure; ADR 0011.)
+        with pytest.raises(ValueError, match="out of range"):
+            qc.compose(polypus.Circuit(2).x(0).x(1), qubits=[0, 2])
         assert qc.to_qasm2() == before
 
     def test_composing_a_circuit_mid_call_raises_runtime_error(self):

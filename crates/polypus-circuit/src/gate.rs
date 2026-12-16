@@ -273,6 +273,19 @@ pub enum GateInstruction {
     Measure { qubit: usize, cbit: usize },
     /// Measure every qubit `i` into classical bit `i` (`measure q -> c;`).
     MeasureAll,
+    /// Reset a qubit to `|0⟩` (`reset q[k];`), at any point of the circuit.
+    /// Makes the circuit dynamic (see [`is_dynamic`], ADR 0011).
+    Reset(usize),
+    /// Apply `gate` when classical bit `cbit` holds 1 (`if (c == 1) g;`); a
+    /// bit no measurement has written reads 0. `gate` is a unitary
+    /// instruction (a call of a declared gate included), never a measurement,
+    /// a reset, a barrier or another `IfBit`: the builder rejects those with
+    /// [`CircuitError::InvalidConditionalGate`]. Makes the circuit dynamic
+    /// (see [`is_dynamic`], ADR 0011).
+    IfBit {
+        cbit: usize,
+        gate: Box<GateInstruction>,
+    },
 }
 
 /// The most qubits a built-in instruction acts on. Sized for the four- and
@@ -332,13 +345,14 @@ impl Operands<'_> {
 
 /// The qubits an instruction evolves *unitarily*.
 ///
-/// Used by the terminal-measurement check (contract C-4): only unitary
-/// operations are forbidden on an already-measured qubit. `Barrier`,
-/// `Measure` and `MeasureAll` do not evolve the state and therefore report
-/// [`ActsOn::None`].
+/// Used by the dynamic-circuit classifier ([`is_dynamic`]): only a unitary on
+/// an already-measured qubit makes a circuit dynamic. `Barrier`, `Measure`,
+/// `MeasureAll` and `Reset` are not unitaries and report [`ActsOn::None`]
+/// (a `Reset` makes a circuit dynamic on its own). An `IfBit` reports its
+/// inner gate's operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActsOn<'a> {
-    /// A non-unitary instruction (barrier / measure / measure_all).
+    /// A non-unitary instruction (barrier / measure / measure_all / reset).
     None,
     /// A unitary on these qubits, of any arity.
     Unitary(Operands<'a>),
@@ -427,17 +441,40 @@ macro_rules! angle_fields {
             | G::Custom(_)
             | G::Barrier(_)
             | G::Measure { .. }
-            | G::MeasureAll => [None, None, None, None],
+            | G::MeasureAll
+            | G::Reset(_) => [None, None, None, None],
+            // Callers pass `unconditioned()`, which never is an `IfBit`.
+            G::IfBit { .. } => [None, None, None, None],
         }
     }};
 }
 
 impl GateInstruction {
-    /// Largest classical-bit index used by this instruction, if any.
-    /// `MeasureAll` is handled separately by the circuit (it needs `num_qubits`).
+    /// The gate an [`IfBit`](GateInstruction::IfBit) conditions (through any
+    /// nesting an unchecked circuit may hold), or this instruction itself.
+    pub(crate) fn unconditioned(&self) -> &GateInstruction {
+        match self {
+            GateInstruction::IfBit { gate, .. } => gate.unconditioned(),
+            other => other,
+        }
+    }
+
+    /// [`Self::unconditioned`], mutably.
+    fn unconditioned_mut(&mut self) -> &mut GateInstruction {
+        match self {
+            GateInstruction::IfBit { gate, .. } => gate.unconditioned_mut(),
+            other => other,
+        }
+    }
+
+    /// Largest classical-bit index used by this instruction, if any: a
+    /// measurement's target or the bit an `IfBit` reads. `MeasureAll` is
+    /// handled separately by the circuit (it needs `num_qubits`).
     pub(crate) fn max_cbit(&self) -> Option<usize> {
         match self {
-            GateInstruction::Measure { cbit, .. } => Some(*cbit),
+            GateInstruction::Measure { cbit, .. } | GateInstruction::IfBit { cbit, .. } => {
+                Some(*cbit)
+            }
             _ => None,
         }
     }
@@ -469,7 +506,7 @@ impl GateInstruction {
     /// assert_eq!(GateInstruction::H(0).angles().count(), 0);
     /// ```
     pub fn angles(&self) -> impl Iterator<Item = &GateParam> + '_ {
-        let fields: [Option<&GateParam>; MAX_GATE_PARAMS] = angle_fields!(self);
+        let fields: [Option<&GateParam>; MAX_GATE_PARAMS] = angle_fields!(self.unconditioned());
         fields.into_iter().flatten()
     }
 
@@ -502,7 +539,8 @@ impl GateInstruction {
     /// );
     /// ```
     pub fn angles_mut(&mut self) -> impl Iterator<Item = &mut GateParam> + '_ {
-        let fields: [Option<&mut GateParam>; MAX_GATE_PARAMS] = angle_fields!(self);
+        let fields: [Option<&mut GateParam>; MAX_GATE_PARAMS] =
+            angle_fields!(self.unconditioned_mut());
         fields.into_iter().flatten()
     }
 
@@ -515,7 +553,7 @@ impl GateInstruction {
     /// parameterised gate.
     pub(crate) fn params(&self) -> impl Iterator<Item = &GateParam> + '_ {
         // A call of a declared gate takes any number of arguments.
-        let call_params: &[GateParam] = match self {
+        let call_params: &[GateParam] = match self.unconditioned() {
             GateInstruction::Custom(call) => call.params(),
             _ => &[],
         };
@@ -534,10 +572,30 @@ impl GateInstruction {
         &self,
         mut f: impl FnMut(&GateParam) -> Result<GateParam, E>,
     ) -> Result<GateInstruction, E> {
+        self.try_map_params_dyn(&mut f)
+    }
+
+    /// [`Self::try_map_params`] through a trait object, so that recursing
+    /// into an `IfBit` does not instantiate a new closure type per level.
+    fn try_map_params_dyn<E>(
+        &self,
+        f: &mut dyn FnMut(&GateParam) -> Result<GateParam, E>,
+    ) -> Result<GateInstruction, E> {
+        if let GateInstruction::IfBit { cbit, gate } = self {
+            return Ok(GateInstruction::IfBit {
+                cbit: *cbit,
+                gate: Box::new(gate.try_map_params_dyn(f)?),
+            });
+        }
         if let GateInstruction::Custom(call) = self {
-            return Ok(GateInstruction::Custom(call.with_params(
-                call.params().iter().map(&mut f).collect::<Result<_, E>>()?,
-            )));
+            return Ok(GateInstruction::Custom(
+                call.with_params(
+                    call.params()
+                        .iter()
+                        .map(&mut *f)
+                        .collect::<Result<_, E>>()?,
+                ),
+            ));
         }
         let mut gate = self.clone();
         for angle in gate.angles_mut() {
@@ -556,6 +614,12 @@ impl GateInstruction {
     ///
     /// Exhaustive over the vocabulary, for the same reason as [`Self::params`].
     pub(crate) fn map_qubits(&self, map: impl Fn(usize) -> usize) -> GateInstruction {
+        self.map_qubits_dyn(&map)
+    }
+
+    /// [`Self::map_qubits`] through a trait object, for the same reason as
+    /// [`Self::try_map_params_dyn`].
+    fn map_qubits_dyn(&self, map: &dyn Fn(usize) -> usize) -> GateInstruction {
         use GateInstruction as G;
         match self {
             G::H(q) => G::H(map(*q)),
@@ -717,6 +781,12 @@ impl GateInstruction {
                 cbit: *cbit,
             },
             G::MeasureAll => G::MeasureAll,
+            G::Reset(q) => G::Reset(map(*q)),
+            // The classical bit is not a qubit: it keeps its index.
+            G::IfBit { cbit, gate } => G::IfBit {
+                cbit: *cbit,
+                gate: Box::new(gate.map_qubits_dyn(map)),
+            },
         }
     }
 
@@ -765,6 +835,7 @@ impl GateInstruction {
     /// - [`CircuitError::NotInvertible`] for a measurement (`measure`,
     ///   `measure_all`) or a call of a declared gate, whose inverse is not an
     ///   instruction of the vocabulary;
+    /// - [`CircuitError::DynamicCircuit`] for a `reset` or an `IfBit`;
     /// - [`CircuitError::ParamIndexOutOfBounds`] / [`CircuitError::UnknownExpression`]
     ///   for an angle that is a free parameter or an expression, which a
     ///   concrete circuit cannot hold and which cannot be negated.
@@ -956,6 +1027,11 @@ impl GateInstruction {
             G::Custom(_) => return Err(not_invertible("a call of a declared gate")),
             G::Measure { .. } => return Err(not_invertible("measure")),
             G::MeasureAll => return Err(not_invertible("measure_all")),
+            G::Reset(_) | G::IfBit { .. } => {
+                return Err(CircuitError::DynamicCircuit {
+                    operation: "inverse",
+                })
+            }
         };
         out.push(inverse);
         Ok(())
@@ -965,7 +1041,8 @@ impl GateInstruction {
     /// `cswap`, `rccx`, `rc3x`, `c3x`, `c3sqrtx`, `c4x` — into simpler
     /// instructions: the gate's own definition in `qelib1.inc` (with `u1`/`u2`
     /// written as the equal `t`/`tdg`/`h` and `p` as the equal `u3(0,0,λ)`),
-    /// exact including the global phase. `None` for every other instruction.
+    /// exact including the global phase. An `IfBit` on one of them lowers to
+    /// one `IfBit` per part. `None` for every other instruction.
     ///
     /// This is for backends with no native implementation of these gates (the
     /// native simulator, the QIR exporter) to *lower* them. It is never applied
@@ -975,6 +1052,19 @@ impl GateInstruction {
     pub fn lowering(&self) -> Option<Vec<GateInstruction>> {
         use std::f64::consts::{FRAC_PI_2, FRAC_PI_8};
         use GateInstruction as G;
+        // Each part of the inner gate's lowering under the same condition: no
+        // part can write the bit, so this is exact.
+        if let G::IfBit { cbit, gate } = self {
+            return gate.lowering().map(|parts| {
+                parts
+                    .into_iter()
+                    .map(|part| G::IfBit {
+                        cbit: *cbit,
+                        gate: Box::new(part),
+                    })
+                    .collect()
+            });
+        }
         let phase = |qubit: usize, lam: f64| G::U {
             qubit,
             theta: GateParam::Fixed(0.0),
@@ -1181,52 +1271,46 @@ impl GateInstruction {
             GateInstruction::Ccx(a, b, c) | GateInstruction::Cswap(a, b, c) => {
                 ActsOn::Unitary(Operands::new(&[*a, *b, *c]))
             }
+            GateInstruction::IfBit { gate, .. } => gate.acts_on(),
             GateInstruction::Barrier(_)
             | GateInstruction::Measure { .. }
-            | GateInstruction::MeasureAll => ActsOn::None,
+            | GateInstruction::MeasureAll
+            | GateInstruction::Reset(_) => ActsOn::None,
         }
     }
 }
 
-/// Incremental record of which qubits a circuit has already measured, used for
-/// the push-time C-4 check in
-/// [`ParameterizedCircuit::try_push`](crate::ParameterizedCircuit::try_push).
+/// Incremental answer to [`is_dynamic`] for a circuit being built, used by
+/// [`ParameterizedCircuit::try_push`](crate::ParameterizedCircuit::try_push)
+/// and [`ParameterizedCircuit::is_dynamic`](crate::ParameterizedCircuit::is_dynamic).
 ///
-/// Rescanning the whole instruction list on every push made building a circuit
-/// of `G` gates cost O(G²); this cache makes each push O(log G) in the number of
-/// *distinct measured qubits* (O(1) amortized in the gate count). It mirrors the
-/// `measured: BTreeSet<usize>` the QASM importer's parser already carries, plus
-/// an `all` flag, because unlike the importer the builder is handed
-/// [`GateInstruction::MeasureAll`] directly by user code.
+/// Rescanning the whole instruction list on every push would make building a
+/// circuit of `G` gates cost O(G²); this cache makes each push O(log G) in the
+/// number of *distinct measured qubits* while the circuit is terminal, and O(1)
+/// once it is dynamic (it stays dynamic).
 ///
 /// The cache is derived state: it is *not* part of a circuit's identity (see the
 /// `PartialEq` impl for [`ParameterizedCircuit`](crate::ParameterizedCircuit)),
-/// and a default value means "not derived yet" rather than "nothing measured",
-/// so a circuit assembled field-by-field — bypassing `try_push` entirely, as the
-/// QASM importer and several tests do — still gets the exact same answers as the
-/// old full rescan on its first push.
+/// and a default value means "not derived yet", so a circuit assembled
+/// field-by-field — bypassing `try_push`, as the QASM importers and several
+/// tests do — gets the same answer as a full scan.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MeasuredQubits {
+pub(crate) struct DynamicCache {
     /// `false` in a freshly built value: [`Self::sync`] has not yet reconstructed
     /// the cache from the circuit's instruction list.
     derived: bool,
     /// Qubits covered by an explicit [`GateInstruction::Measure`].
     qubits: BTreeSet<usize>,
-    /// Set by [`GateInstruction::MeasureAll`], which measures *every* qubit. Kept
-    /// as a flag rather than expanded into `qubits` so that, exactly as before,
-    /// an out-of-range qubit index after a `MeasureAll` is reported as
-    /// already-measured rather than out-of-range.
+    /// Set by [`GateInstruction::MeasureAll`], which measures *every* qubit.
     all: bool,
+    /// Whether the instructions recorded so far make a dynamic circuit.
+    dynamic: bool,
 }
 
-impl MeasuredQubits {
+impl DynamicCache {
     /// Reconstruct the cache from `gates` unless it is already up to date. O(G)
     /// once per circuit that was assembled without going through `try_push`,
     /// O(1) on every subsequent push.
-    ///
-    /// This deliberately does not validate `gates`: hand-assembled sequences may
-    /// violate C-4, and the builder's job is only to answer "was this qubit
-    /// measured in the prefix", which is what the old rescan did too.
     pub(crate) fn sync(&mut self, gates: &[GateInstruction]) {
         if self.derived {
             return;
@@ -1237,77 +1321,80 @@ impl MeasuredQubits {
         self.derived = true;
     }
 
-    /// Whether `qubit` has already been measured. Only meaningful after
-    /// [`Self::sync`].
-    pub(crate) fn contains(&self, qubit: usize) -> bool {
-        self.all || self.qubits.contains(&qubit)
+    /// Whether the circuit is dynamic. Only meaningful after [`Self::sync`].
+    pub(crate) fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    /// Whether the cache was derived from the circuit's instructions.
+    pub(crate) fn is_derived(&self) -> bool {
+        self.derived
     }
 
     /// Fold one instruction into the cache. Called for every gate the builder
-    /// accepts, on the success path only; non-measurement instructions
-    /// (including `Barrier`, which C-4 always allows) are inert.
+    /// accepts, on the success path only.
     pub(crate) fn record(&mut self, gate: &GateInstruction) {
+        if self.dynamic {
+            return;
+        }
         match gate {
             GateInstruction::Measure { qubit, .. } => {
                 self.qubits.insert(*qubit);
             }
             GateInstruction::MeasureAll => self.all = true,
-            _ => {}
+            GateInstruction::Reset(_) | GateInstruction::IfBit { .. } => self.dynamic = true,
+            _ => {
+                self.dynamic = gate
+                    .acts_on()
+                    .qubits()
+                    .iter()
+                    .any(|q| self.all || self.qubits.contains(q));
+            }
         }
     }
 }
 
-/// Scan a full instruction sequence for a violation of the terminal-measurement
-/// model (contract C-4): a **unitary** gate acting on a qubit that an earlier
-/// instruction already measured. Returns the offending qubit, or `None` when
-/// the sequence is terminal.
+/// Whether `gates` make a *dynamic* circuit (ADR 0011): one that holds a
+/// [`Reset`](GateInstruction::Reset), an [`IfBit`](GateInstruction::IfBit), or
+/// a **unitary** on a qubit after a measurement of that qubit. Re-measuring a
+/// qubit, a `Barrier` after a measurement and `MeasureAll` after `Measure`s
+/// keep a circuit terminal.
 ///
-/// Semantics (see `docs/adr/0001-terminal-measurements.md`):
-/// - a unitary on a measured qubit is a violation;
-/// - `Barrier` is always allowed (a scheduling hint, it touches no state);
-/// - re-measuring an already-measured qubit is allowed (idempotent).
+/// The one classifier every consumer that needs a single final state (the
+/// statevector, exact expectation values, adjoint gradients, the QIR and
+/// OpenQASM 3 exporters, …) uses to reject a dynamic circuit.
 ///
-/// This is the shared reference used by the builder, the QASM importer, the QIR
-/// exporter and the native simulator so all four reject identically.
-pub fn terminal_measurement_violation(gates: &[GateInstruction]) -> Option<usize> {
-    let mut measure_all = false;
-    let mut measured: Vec<usize> = Vec::new();
+/// ```
+/// use polypus_circuit::{is_dynamic, ParameterizedCircuit};
+///
+/// let terminal = ParameterizedCircuit::new(1).h(0).measure(0, 0).barrier();
+/// assert!(!is_dynamic(terminal.gates()));
+/// let dynamic = ParameterizedCircuit::new(1).measure(0, 0).x(0);
+/// assert!(is_dynamic(dynamic.gates()));
+/// ```
+pub fn is_dynamic(gates: &[GateInstruction]) -> bool {
+    let mut cache = DynamicCache::default();
     for gate in gates {
-        // The first measured operand in operand order, for any arity.
-        let offending = gate
-            .acts_on()
-            .qubits()
-            .iter()
-            .copied()
-            .find(|q| measure_all || measured.contains(q));
-        if offending.is_some() {
-            return offending;
-        }
-        match gate {
-            GateInstruction::Measure { qubit, .. } => {
-                if !measured.contains(qubit) {
-                    measured.push(*qubit);
-                }
-            }
-            GateInstruction::MeasureAll => measure_all = true,
-            _ => {}
+        cache.record(gate);
+        if cache.dynamic {
+            return true;
         }
     }
-    None
+    false
 }
 
 /// The first qubit index in `gates` that is out of range for a register of
 /// `num_qubits` qubits (i.e. `>= num_qubits`), if any.
 ///
-/// Every qubit *reference* is checked — unitary operands, [`Measure`] targets
-/// and [`Barrier`] operands. ([`MeasureAll`] spans `0..num_qubits` by definition
+/// Every qubit *reference* is checked — unitary operands (an `IfBit`'s inner
+/// gate's included), [`Measure`] and `Reset` targets and [`Barrier`] operands. ([`MeasureAll`] spans `0..num_qubits` by definition
 /// and is always in range; classical-bit indices are a separate concern.) The
 /// fluent builder already rejects an out-of-range qubit at push time
 /// ([`CircuitError::QubitOutOfRange`](crate::CircuitError::QubitOutOfRange)), as
 /// does [`ConcreteCircuit::try_new`](crate::ConcreteCircuit::try_new), but a lone
 /// gate handed to a simulator, or a circuit from the hidden
 /// `ConcreteCircuit::new_unchecked`, bypasses that. This is the shared
-/// reference — the sibling of [`terminal_measurement_violation`] — that the
+/// reference — the sibling of [`is_dynamic`] — that the
 /// builder-free consumers (notably the native simulator) use to reject such a
 /// circuit *before it reaches a kernel*, where an out-of-range index maps to an
 /// out-of-bounds amplitude (`1 << qubit`) and is undefined behaviour in release.
@@ -1324,8 +1411,13 @@ pub fn qubit_index_violation(gates: &[GateInstruction], num_qubits: usize) -> Op
                 .iter()
                 .copied()
                 .find(|&q| q >= num_qubits),
-            ActsOn::None => match gate {
-                GateInstruction::Measure { qubit, .. } => (*qubit >= num_qubits).then_some(*qubit),
+            // Whatever an `IfBit` conditions is range-checked like the bare
+            // instruction, including a non-unitary one only a hand-assembled
+            // circuit can hold.
+            ActsOn::None => match gate.unconditioned() {
+                GateInstruction::Measure { qubit, .. } | GateInstruction::Reset(qubit) => {
+                    (*qubit >= num_qubits).then_some(*qubit)
+                }
                 GateInstruction::Barrier(qubits) => {
                     qubits.iter().copied().find(|&q| q >= num_qubits)
                 }
@@ -1359,7 +1451,7 @@ pub fn repeated_qubit_violation(gates: &[GateInstruction]) -> Option<usize> {
 impl GateInstruction {
     /// Number of instruction kinds (variants) in [`GateInstruction`].
     #[doc(hidden)]
-    pub const KINDS: usize = 46;
+    pub const KINDS: usize = 48;
 
     /// This instruction's kind, numbered `0..KINDS`. The match is exhaustive
     /// (`#[non_exhaustive]` does not apply inside this crate), so adding a
@@ -1415,6 +1507,8 @@ impl GateInstruction {
             G::U1 { .. } => 43,
             G::U2 { .. } => 44,
             G::UGate { .. } => 45,
+            G::Reset(_) => 46,
+            G::IfBit { .. } => 47,
         }
     }
 }
@@ -1631,79 +1725,69 @@ mod tests {
         assert_eq!(result, None);
     }
 
-    // ── MeasuredQubits (push-time C-4 cache) ─────────────────────────────
+    // ── DynamicCache (push-time is_dynamic cache) ────────────────────────
 
     #[test]
-    fn measured_qubits_records_only_measurements() {
-        let mut measured = MeasuredQubits::default();
-        measured.sync(&[]);
-
-        measured.record(&GateInstruction::H(0));
-        measured.record(&GateInstruction::Cx(0, 1));
-        measured.record(&GateInstruction::Barrier(vec![0, 1]));
-        assert!(!measured.contains(0));
-        assert!(!measured.contains(1));
-
-        measured.record(&GateInstruction::Measure { qubit: 1, cbit: 0 });
-        assert!(!measured.contains(0));
-        assert!(measured.contains(1));
-
-        // Re-measuring is idempotent, and a barrier on a measured qubit is inert.
-        measured.record(&GateInstruction::Measure { qubit: 1, cbit: 1 });
-        measured.record(&GateInstruction::Barrier(vec![1]));
-        assert!(measured.contains(1));
-        assert!(!measured.contains(0));
+    fn dynamic_cache_turns_dynamic_on_a_unitary_after_measure() {
+        let mut cache = DynamicCache::default();
+        cache.sync(&[]);
+        cache.record(&GateInstruction::H(0));
+        cache.record(&GateInstruction::Measure { qubit: 1, cbit: 0 });
+        // Re-measuring and a barrier on a measured qubit keep it terminal.
+        cache.record(&GateInstruction::Measure { qubit: 1, cbit: 1 });
+        cache.record(&GateInstruction::Barrier(vec![1]));
+        cache.record(&GateInstruction::X(0));
+        assert!(!cache.is_dynamic());
+        cache.record(&GateInstruction::Cx(0, 1));
+        assert!(cache.is_dynamic());
+        // Once dynamic, it stays dynamic.
+        cache.record(&GateInstruction::H(5));
+        assert!(cache.is_dynamic());
     }
 
     #[test]
-    fn measured_qubits_measure_all_covers_every_index() {
-        let mut measured = MeasuredQubits::default();
-        measured.sync(&[]);
-
-        measured.record(&GateInstruction::MeasureAll);
-
-        assert!(measured.contains(0));
-        assert!(measured.contains(7));
-        // Deliberately beyond any plausible register: `MeasureAll` answers for
-        // out-of-range indices too, so `try_push` reports them as
-        // already-measured rather than out-of-range, exactly as the old rescan did.
-        assert!(measured.contains(usize::MAX));
+    fn dynamic_cache_measure_all_covers_every_index() {
+        let mut cache = DynamicCache::default();
+        cache.sync(&[GateInstruction::MeasureAll]);
+        cache.record(&GateInstruction::MeasureAll);
+        assert!(!cache.is_dynamic());
+        cache.record(&GateInstruction::H(7));
+        assert!(cache.is_dynamic());
     }
 
     #[test]
-    fn measured_qubits_sync_derives_from_an_existing_gate_list_once() {
-        let gates = vec![
-            GateInstruction::H(0),
+    fn dynamic_cache_reset_and_ifbit_are_dynamic_alone() {
+        for gate in [
+            GateInstruction::Reset(0),
+            GateInstruction::IfBit {
+                cbit: 0,
+                gate: Box::new(GateInstruction::X(0)),
+            },
+        ] {
+            let mut cache = DynamicCache::default();
+            cache.sync(&[]);
+            cache.record(&gate);
+            assert!(cache.is_dynamic(), "{gate:?}");
+        }
+    }
+
+    #[test]
+    fn dynamic_cache_sync_derives_from_an_existing_gate_list_once() {
+        let mut cache = DynamicCache::default();
+        assert!(!cache.is_derived());
+        cache.sync(&[
             GateInstruction::Measure { qubit: 0, cbit: 0 },
-            GateInstruction::Measure { qubit: 2, cbit: 1 },
-        ];
-
-        let mut measured = MeasuredQubits::default();
-        measured.sync(&gates);
-
-        assert!(measured.contains(0));
-        assert!(!measured.contains(1));
-        assert!(measured.contains(2));
+            GateInstruction::X(0),
+        ]);
+        assert!(cache.is_derived());
+        assert!(cache.is_dynamic());
 
         // A second sync is a no-op: once derived, the cache is maintained by
         // `record` alone and must not re-fold the (now stale) prefix.
-        measured.sync(&[GateInstruction::Measure { qubit: 1, cbit: 2 }]);
-        assert!(!measured.contains(1));
-    }
-
-    #[test]
-    fn measured_qubits_sync_does_not_validate() {
-        // A hand-assembled sequence that violates C-4 still yields the plain
-        // "was this qubit measured in the prefix" answer.
-        let gates = vec![
-            GateInstruction::Measure { qubit: 0, cbit: 0 },
-            GateInstruction::X(0),
-        ];
-
-        let mut measured = MeasuredQubits::default();
-        measured.sync(&gates);
-
-        assert!(measured.contains(0));
+        let mut cache = DynamicCache::default();
+        cache.sync(&[]);
+        cache.sync(&[GateInstruction::Reset(0)]);
+        assert!(!cache.is_dynamic());
     }
 
     #[test]
@@ -1949,6 +2033,22 @@ mod tests {
             (G::Barrier(vec![0, 1]), 0),
             (G::Measure { qubit: 0, cbit: 0 }, 0),
             (G::MeasureAll, 0),
+            (G::Reset(0), 0),
+            // An `IfBit` has its inner gate's angles.
+            (
+                G::IfBit {
+                    cbit: 0,
+                    gate: Box::new(G::Cu {
+                        control: 0,
+                        target: 1,
+                        theta: a,
+                        phi: a,
+                        lam: a,
+                        gamma: a,
+                    }),
+                },
+                4,
+            ),
             (declared_call(), 0),
             (G::U0 { qubit: 0, gamma: a }, 1),
             (G::Rccx(0, 1, 2), 0),
@@ -1991,7 +2091,7 @@ mod tests {
     fn assert_named_fields_in_order(gate: &GateInstruction) {
         use GateInstruction as G;
         let p = GateParam::Param;
-        match gate {
+        match gate.unconditioned() {
             G::U {
                 theta, phi, lam, ..
             }
@@ -2116,6 +2216,7 @@ mod tests {
             GateInstruction::Barrier(vec![0, 1]),
             GateInstruction::Measure { qubit: 0, cbit: 0 },
             GateInstruction::MeasureAll,
+            GateInstruction::Reset(0),
         ] {
             assert_eq!(gate.acts_on(), ActsOn::None);
             assert!(gate.acts_on().qubits().is_empty());
@@ -2123,23 +2224,67 @@ mod tests {
     }
 
     #[test]
-    fn terminal_measurement_violation_reports_first_measured_operand() {
-        // Only the target is measured: the target is reported.
+    fn is_dynamic_matches_the_cache_at_every_arity() {
+        // Only the target is measured.
         let gates = [
             GateInstruction::Measure { qubit: 1, cbit: 0 },
             GateInstruction::Cx(0, 1),
         ];
-        assert_eq!(terminal_measurement_violation(&gates), Some(1));
-        // Both measured: the first operand in operand order wins.
-        let gates = [
-            GateInstruction::Measure { qubit: 0, cbit: 0 },
-            GateInstruction::Measure { qubit: 1, cbit: 1 },
-            GateInstruction::Cx(1, 0),
-        ];
-        assert_eq!(terminal_measurement_violation(&gates), Some(1));
+        assert!(is_dynamic(&gates));
+        assert!(!is_dynamic(&gates[..1]));
         // After MeasureAll every operand is measured.
         let gates = [GateInstruction::MeasureAll, GateInstruction::Cz(2, 3)];
-        assert_eq!(terminal_measurement_violation(&gates), Some(2));
+        assert!(is_dynamic(&gates));
+        // An `IfBit` is dynamic whatever it conditions.
+        let gates = [GateInstruction::IfBit {
+            cbit: 3,
+            gate: Box::new(GateInstruction::H(0)),
+        }];
+        assert!(is_dynamic(&gates));
+        assert!(!is_dynamic(&[]));
+    }
+
+    #[test]
+    fn ifbit_delegates_qubits_lowering_and_cbit_to_its_gate() {
+        let ccx = GateInstruction::IfBit {
+            cbit: 4,
+            gate: Box::new(GateInstruction::Ccx(0, 1, 2)),
+        };
+        assert_eq!(ccx.acts_on().qubits(), &[0, 1, 2]);
+        assert_eq!(ccx.max_cbit(), Some(4));
+        let parts = ccx.lowering().unwrap();
+        assert_eq!(
+            parts.len(),
+            GateInstruction::Ccx(0, 1, 2).lowering().unwrap().len()
+        );
+        for (part, plain) in parts
+            .iter()
+            .zip(GateInstruction::Ccx(0, 1, 2).lowering().unwrap())
+        {
+            assert_eq!(
+                part,
+                &GateInstruction::IfBit {
+                    cbit: 4,
+                    gate: Box::new(plain)
+                }
+            );
+        }
+        assert_eq!(
+            ccx.map_qubits(|q| q + 3),
+            GateInstruction::IfBit {
+                cbit: 4,
+                gate: Box::new(GateInstruction::Ccx(3, 4, 5)),
+            }
+        );
+        assert_eq!(
+            qubit_index_violation(std::slice::from_ref(&ccx), 2),
+            Some(2),
+            "an IfBit's operands are range-checked"
+        );
+        assert_eq!(
+            qubit_index_violation(&[GateInstruction::Reset(3)], 2),
+            Some(3)
+        );
     }
 
     #[test]

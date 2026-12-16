@@ -134,11 +134,12 @@ fn every_invertible_instruction_kind_is_undone_by_its_inverse() {
         apply_all(&mut sv, circuit.gates());
         assert_same_state(&sv, &start, &format!("U†·U for {gate:?}"));
     }
-    // Everything but `measure`, `measure_all` and a call of a declared gate.
+    // Everything but `measure`, `measure_all`, a call of a declared gate and
+    // the two dynamic kinds (`reset`, `IfBit`), which `inverse` refuses.
     let missing = (0..GateInstruction::KINDS).filter(|&k| !seen[k]).count();
     assert_eq!(
-        missing, 3,
-        "every invertible kind must be exercised; only the three refused ones may be missing"
+        missing, 5,
+        "every invertible kind must be exercised; only the five refused ones may be missing"
     );
 }
 

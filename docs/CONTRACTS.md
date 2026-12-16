@@ -23,7 +23,7 @@ Rules of the road:
 | C-1 | Rust → Python execution | `tests/python/test_seam_contract.py` (+ `test_memory_budget.py`, `test_cunqa_contract.py`) | ✅ present | the CUNQA seal sent `cores` to `qraise`, which CUNQA renamed `cores_per_qpu` in 2.4.0, so every reservation raised `TypeError` on CUNQA ≥ 2.4 (#204, fixed: `cores_per_qpu` goes through unchanged; **CUNQA 2.3 is no longer supported**); `disconnect` now forwards `family` to `qdrop` (C1 fixed); local `run_qcs` received `backend` and `id` and CUNQA `run_qcs` received `backend`, none of them read (LOCAL-2, #230, fixed: Rust no longer sends them); Qiskit exceptions escaped the `polypus` hierarchy, now `polypus.BackendError` on the seam and `polypus.EvaluationError` when preparing/binding Qiskit circuits, with `__cause__` (#218, fixed); a statevector too large for the memory limit was started and OOM-killed with no Python exception (#215, fixed: `InsufficientMemoryError`) |
 | C-2 | Gate vocabulary symmetry | `polypus-circuit` + `polypus-sim` `tests/contracts.rs` (+ both crates' `tests/inverse.rs` for `ConcreteCircuit::inverse`; `tests/python/test_local_aer_lowering.py` and `test_cunqa_lowering.py` for the Aer and CUNQA lowerings; `polypus-qml`'s `every_instruction_kind_is_classified` in `src/problem.rs` for the gradient's gate classification; `polypus-sim`'s `apply_inverse_undoes_every_instruction_kind` in `src/statevector.rs`, `every_generator_is_the_derivative_of_the_simulated_matrix` in `src/adjoint.rs` (the table of generators) and `every_instruction_kind_is_differentiated_through` in `tests/adjoint.rs` for the adjoint gradient) | ✅ present | the OpenQASM 2.0 export rounded angles to 12 decimals, so a Clifford circuit stopped being Clifford to Aer, which simulated it with a statevector instead of the stabilizer method (fixed: shortest round-trip angles); the Aer lowering ran the full `transpile` against Aer's target, whose layout stage rejected circuits wider than the target's qubit count (derived from the host memory) even on the stabilizer method (fixed: synthesis and translation only, same circuit) |
 | C-3 | Measurement counts format | shot-conservation + key order + last-write-wins | ✅ present | shots dropped on uneven distribution (C6); the native `polypus` backend OR-ed repeated writes to one classical bit instead of letting the last win (#205, fixed); `RunResult.counts` was a `list[dict]` for one QPU but a merged `dict` for `n_qpus > 1`, so `result.counts[0]` raised `KeyError` (#211, fixed); Aer raised `QiskitError: No counts` for a circuit without measurements instead of the full-register read-out (#218, fixed); CUNQA 3.0.0 failed such a job (`key 'counts' not found`) and split the key of a circuit with several classical registers with spaces (#253, #304, fixed in the seal); a **measured** OpenQASM program whose `creg` is wider than its highest written bit got keys as wide as the declared clbits on Aer but `max(cbit)+1` on native (#251, fixed: the declared width on both); the same program imported as a `polypus.Circuit` lost the declared width at parameter binding and at export, so it got `max(cbit)+1` on both (fixed: kept through both) |
-| C-4 | Dynamic circuits (measurement placement, reset, single-bit feedforward) | `polypus-circuit` + `polypus-sim` `tests/contracts.rs` for the terminal rules; the dynamic rules (classifier, rejections, branch engine) are planned | ⏳ planned | the text is the decision of ADR 0011; until the code lands the terminal rule of ADR 0001 is what is enforced |
+| C-4 | Dynamic circuits (measurement placement, reset, single-bit feedforward) | `polypus-circuit` `tests/dynamic.rs` + `tests/contracts.rs` (classifier, exports, `inverse`); `polypus-sim` `tests/dynamic_rejections.rs` + `tests/contracts.rs`; `polypus-infrastructure` `tests/dynamic_rejections.rs` + `src/native.rs` `check_circuit_matches_execution` + `src/cunqa.rs` `cunqa_rejects_dynamic_before_qraise`; `polypus-backend` `src/transpiler.rs`, `src/circuit.rs`; `polypus-evaluation` `src/pauli_sum_oracle.rs`; `polypus` `src/bindings/entry_tests.rs`; `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py`, `test_statevector.py` (one test per rejection row) | ✅ present | the native branch engine and the OpenQASM 2.0 export of dynamic circuits are planned: until they land, the native backend and Aer reject a dynamic `polypus.Circuit` too |
 | C-5 | Optimizer ↔ oracle | invariant test, multi-seed + `tests/python/test_oracle_contract.py` (+ `crates/polypus-optimizers/tests/initial_point.rs` and `tests/python/test_initial_point.py` for `initial_point`, `tests/python/test_final_shots.py` for `final_shots`, and `tests/python/test_qml_native_initial_point_final_shots.py` for both through `qml.Model.fit`; `tests/python/test_complex_arguments.py` and the `a_named_reader_*` tests of `crates/polypus/src/bindings/extract.rs` for a complex setting or point; `crates/polypus-optimizers/tests/observer.rs` and `tests/python/test_callback.py` for `callback`; the gradient tests of `crates/polypus-evaluation/src/pauli_sum_oracle.rs` and `tests/pauli_sum_h2.rs` for `PauliSumOracle`'s parameter shift, and its `Variance` tests there for its shot allocation; `tests/python/test_builder_integers.py` for the integer settings' type bound, the minimums left to `train`) | ✅ present | DE `best_fitness` mismatch (C4) |
 | C-6 | Version coherence | `release.yml` gate (tag, internal pins, CHANGELOG.md, CITATION.cff ↔ Cargo.toml) + `hygiene.yml` (Cargo.toml ↔ CITATION.cff, pins) + `tests/python/test_version_coherence.py` (`polypus.__version__` ↔ Cargo.toml ↔ installed distribution) | ✅ present | tag/Cargo diverged at 0.6.0 |
 | C-7 | Seeding & run manifest | `tests/python/test_seed_reproducibility.py` (+ `test_qml_predict.py`, `test_seed_range.py`, `test_qiskit_execution_ints.py`) + bindings/native Rust tests | ✅ present | repeated runs byte-identical / `train` seed hardcoded `None` (#34); an unreadable OS entropy source panicked while drawing a default seed (#249) or the run `id`'s UUID (#264); both fixed: `polypus.BackendError`; on Aer about half of the drawn seeds, and any explicit one, of `2**63` or more reached Aer masked to 63 bits, so the reported seed was not the one Aer used (#393, fixed: drawn below `2**63`, an explicit one raises `polypus.ConfigurationError`) |
@@ -871,10 +871,11 @@ issues #253 and #304).
 
 ## C-4 · Dynamic circuits
 
-*Status: decided in ADR 0011; the code lands in later pull requests. Until it
-does, the terminal rule of ADR 0001 is what the layers enforce (the four
-enforcement points and `terminal_measurement_violation`), and this section
-describes the target.*
+*Status: ADR 0011. The classifier, `is_dynamic()`, is the single gate, and
+every rejection below is enforced. The native branch engine and the OpenQASM
+2.0 import and export of dynamic circuits are planned: until they land, the
+native backend and Aer reject a dynamic `polypus.Circuit` as well, with the
+same typed errors.*
 
 Polypus circuits may contain mid-circuit measurement, `reset` and a single
 classically controlled gate. Two `GateInstruction` variants carry them:
@@ -897,12 +898,13 @@ their indices, so the `cbit` of an `IfBit` is not remapped.
 `IfBit`, or a unitary on a qubit after that qubit's measurement. Re-measuring a
 qubit, a `Barrier` after a measurement and `MeasureAll` after `Measure`s stay
 terminal. `ParameterizedCircuit::is_dynamic()` and
-`ConcreteCircuit::is_dynamic()` are the reference definition, and they replace
-`terminal_measurement_violation`. The four enforcement points of the terminal
-rule (builder, importer, simulator, QIR exporter) and the Qiskit-side copy in
-`backend_compatibility` become one gate: a consumer that needs one final state
-or cannot run dynamic instructions calls `is_dynamic()` and rejects, with a
-typed error and before any backend work. A consumer never silently reorders,
+`ConcreteCircuit::is_dynamic()` (and the free function `is_dynamic` over a
+gate list) are the reference definition; the Qiskit-side copy is
+`dynamic_features` in `backend_compatibility`. They are the single gate: a
+consumer that needs one final state or cannot run dynamic instructions calls
+`is_dynamic()` and rejects, with a typed error and before any backend work. In
+the simulator that gate is `run_cancellable` (`polypus_sim::reject_dynamic`),
+which every evolve-once consumer goes through. A consumer never silently reorders,
 drops or no-ops a measurement, a reset or a condition, and never runs a
 conditional gate unconditionally. The builder no longer rejects a gate after a
 measurement; it classifies the circuit instead.
@@ -915,17 +917,17 @@ barrier, `MeasureAll` after `Measure`s) keep their counts.
 
 | Consumer | Behaviour for a dynamic circuit |
 |---|---|
-| `polypus.statevector()`; `Simulator::run`, `run_cancellable` | `SimError::DynamicCircuit` |
-| `run_circuits_exact` and its `_with`, `_on_states` variants; `fidelity_matrix`, `simulate_states`; `qml.kernel_matrix` | Error |
+| `polypus.statevector()`; `Simulator::run`, `run_cancellable` | `SimError::DynamicCircuit` (`ValueError` in Python, like every circuit error there) |
+| `run_circuits_exact` and its `_with`, `_on_states` variants; `fidelity_matrix`, `simulate_states`; `qml.kernel_matrix` | Error (`polypus.NativeCircuitError` in Python) |
 | `run_adjoint`, `polypus_sim::adjoint_gradient`, `qml.vjp`, `qml.jacobian` (adjoint path) | Error |
 | `PauliSumOracleFactory::new` | Error (a template with `Reset` or `IfBit`) |
 | `ConcreteCircuit::inverse` | Error |
 | `to_qir`, `to_qir_bitcode`, `to_qir_with_params` | Error (Base Profile) |
-| `to_qasm3` | `CircuitError::DynamicCircuit`, naming the OpenQASM 2.0 path |
-| QMIO | Error before submission |
+| `to_qasm3` | `CircuitError::DynamicCircuit`, naming the OpenQASM 2.0 path (`ValueError` in Python) |
+| QMIO | Error before submission (`polypus.QmioError`) |
 | CUNQA | Error (`CunqaError`, before `qraise`) until the opt-in real test passes; foreign Qiskit dynamic circuits get the same rejection |
 | Native backend with a non-identity `Transpiler` | Error, unless the transpiler declares that it preserves dynamic instructions |
-| `polypus.backend_compatibility` | Reports all of the above |
+| `polypus.backend_compatibility` | Reports all of the above, never raises for a dynamic circuit |
 
 **Supported.** The native backend (branch splitting, see C-7) and Aer
 (OpenQASM 2.0, see C-2). `polypus.train` with a counts-based cost works on
@@ -934,11 +936,16 @@ dynamic circuits as it does on terminal ones.
 Rationale and alternatives considered: see `docs/adr/0011-dynamic-circuits.md`,
 which supersedes `docs/adr/0001-terminal-measurements.md`.
 
-**Enforcing test:** the terminal rules by the rejection tests in
-`crates/polypus-circuit/tests/contracts.rs` and
-`crates/polypus-sim/tests/contracts.rs`. The dynamic rules (the classifier, one
-test per rejection row, and the native-against-Aer distribution tests) are
-planned: they land with the code.
+**Enforcing test:** the classifier and the exports by
+`crates/polypus-circuit/tests/dynamic.rs` and `tests/contracts.rs`; one test
+per rejection row in `crates/polypus-sim/tests/dynamic_rejections.rs`,
+`crates/polypus-infrastructure/tests/dynamic_rejections.rs` (exact, fidelity,
+adjoint, `check_circuit`, transpiler, QMIO with `--features qmio`), `cunqa.rs`
+and `native.rs` in the same crate, `pauli_sum_oracle.rs` in
+`polypus-evaluation`, `entry_tests.rs` in `polypus` (CUNQA before `qraise`),
+and `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py` and
+`test_statevector.py`. The native-against-Aer distribution tests are planned:
+they land with the branch engine.
 
 ---
 
@@ -2483,7 +2490,7 @@ calls only); `barrier`; measurements `c[i] = measure q[j];`, `c = measure q;`,
 than unary minus), and `sin cos tan arcsin arccos arctan exp log sqrt`;
 Unicode identifiers; `//` and `/* */` comments.
 
-**Dynamic circuits (ADR 0011, planned).** The profile is unchanged: it keeps
+**Dynamic circuits (ADR 0011).** The profile is unchanged: it keeps
 rejecting `if` and `reset`, and `to_qasm3` rejects a dynamic circuit with
 `CircuitError::DynamicCircuit`, whose message names the OpenQASM 2.0 path, so
 import and export stay symmetric.

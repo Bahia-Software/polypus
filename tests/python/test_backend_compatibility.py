@@ -42,6 +42,25 @@ AER_ONLY = {
 }
 
 
+# The reason the CUNQA entry gives, and its run raises, for a dynamic circuit
+# until the opt-in real test opens the gate (ADR 0011).
+CUNQA_REJECTS_DYNAMIC = (
+    'infrastructure="cunqa" does not run dynamic circuits (a mid-circuit '
+    "measurement, a reset or a classically controlled gate) yet: CUNQA's dynamic "
+    "executor drops conditions and resets without an error; see "
+    "docs/adr/0011-dynamic-circuits.md"
+)
+
+
+# The reason QMIO's run raises for a dynamic circuit, in every program format
+# (ADR 0011; `QMIO_REJECTS_DYNAMIC` in polypus-infrastructure).
+QMIO_REJECTS_DYNAMIC = (
+    "QMIO runs terminal circuits only (no mid-circuit measurement, reset or "
+    "classically controlled gate; QIR Base Profile), and this circuit is dynamic; "
+    "see docs/adr/0011-dynamic-circuits.md"
+)
+
+
 # How each entry's backend is run.
 _RUN = {
     "aer": dict(infrastructure="local", backend="aer", seed=5),
@@ -260,6 +279,22 @@ class TestNativeCircuits:
             assert _local(report) == {"aer": [], "polypus": []}
             _assert_coherent(given, report)
 
+    def test_dynamic_native_circuit_is_reported_not_raised(self):
+        """A builder-made dynamic circuit (contract C-4, ADR 0011) gets a
+        report, not an exception: every backend rejects it with the reason
+        its run raises."""
+        import polypus
+
+        qc = polypus.Circuit(1).measure(0, 0).x(0)
+        report = _report(qc)
+        assert len(report["polypus"]) == 1
+        assert "does not support dynamic circuits" in report["polypus"][0]
+        assert len(report["aer"]) == 1
+        assert "cannot be written in it" in report["aer"][0]
+        assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
+        assert report["qmio"]
+        _assert_coherent(qc, report)
+
 
 class TestQiskitCircuits:
     def _bell(self):
@@ -319,6 +354,37 @@ class TestQiskitCircuits:
         assert "reset" in joined
         assert "qubit 0" in joined and "after it was measured" in joined
         assert "if_else" in joined
+        _assert_coherent(qc, report)
+
+    @pytest.mark.parametrize("case", ["reset", "if_test", "if_reset", "if_measure"])
+    def test_reset_or_if_test_is_aer_only(self, case):
+        """Aer runs a dynamic Qiskit circuit; every other backend rejects it,
+        each with its reasons, and CUNQA with the one reason its run raises
+        (contract C-4: CUNQA's dynamic executor drops conditions silently)."""
+        from qiskit import QuantumCircuit
+
+        qc = QuantumCircuit(2, 2)
+        qc.h(0)
+        qc.measure(0, 0)
+        if case == "reset":
+            qc.reset(1)
+        else:
+            with qc.if_test((qc.clbits[0], 1)):
+                if case == "if_test":
+                    qc.x(1)
+                elif case == "if_reset":
+                    qc.reset(1)
+                else:
+                    qc.measure(1, 1)
+        qc.measure(1, 1)
+        report = _report(qc)
+        assert report["aer"] == []
+        native = report["polypus"]
+        assert "cannot execute a Qiskit QuantumCircuit" in native[0]
+        assert len(native) == 2, native
+        assert ("reset" if case == "reset" else "if_else") in native[1]
+        assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
+        assert report["qmio"]
         _assert_coherent(qc, report)
 
     def test_barrier_and_remeasure_after_measure_are_not_dynamic(self):
@@ -651,11 +717,17 @@ def _if_else():
 
 
 class TestCunqa:
-    def test_valid_and_dynamic_circuits_are_accepted(self):
-        for circuit in (VALID, IF, RESET):
-            report = _report(circuit)
-            assert report["cunqa"] == []
-            _assert_coherent(circuit, report)
+    def test_valid_circuit_is_accepted(self):
+        report = _report(VALID)
+        assert report["cunqa"] == []
+        _assert_coherent(VALID, report)
+
+    @pytest.mark.parametrize("case", sorted(AER_ONLY))
+    def test_dynamic_circuit_is_rejected_before_any_qpu(self, case):
+        circuit, _ = AER_ONLY[case]
+        report = _report(circuit)
+        assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
+        _assert_coherent(circuit, report)
 
     def test_circuit_without_measurements_is_accepted(self):
         """The seal reads it out in full (#253), so CUNQA runs it."""
@@ -669,22 +741,28 @@ class TestCunqa:
             assert report["cunqa"] == []
             assert _run(circuit, "cunqa").merged_counts == {"01": 32}
 
+    def test_the_seal_gives_the_entry_points_reason(self):
+        """The seal refuses a dynamic circuit it is handed with the reason the
+        entry points give, so the two cannot drift apart."""
+        from polypus_python import cunqa
+
+        assert cunqa._REJECTS_DYNAMIC == CUNQA_REJECTS_DYNAMIC
+
     @pytest.mark.parametrize("case", sorted(CUNQA_OUTSIDE_ITS_RULES))
-    def test_what_its_converter_rejects_is_the_reason(self, case):
-        circuit, fragment = CUNQA_OUTSIDE_ITS_RULES[case]
+    def test_a_dynamic_circuit_its_converter_rejects_is_rejected_first(self, case):
+        """CUNQA's converter takes an ``if`` on value 1 only, but every dynamic
+        circuit is refused before it is converted (ADR 0011)."""
+        circuit, _ = CUNQA_OUTSIDE_ITS_RULES[case]
         report = _report(circuit)
         assert report["aer"] == []
-        assert len(report["cunqa"]) == 1 and fragment in report["cunqa"][0]
+        assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
         _assert_coherent(circuit, report)
 
     def test_an_else_body_is_rejected(self):
         qc = _if_else()
         report = _report(qc)
         assert report["aer"] == []
-        assert report["cunqa"] == [
-            "if_else instruction with 'else' case is not supported for the current "
-            "version."
-        ]
+        assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
         _assert_coherent(qc, report)
 
     def test_the_converter_sees_the_prepared_circuit(self, cunqa_sdk, monkeypatch):
@@ -744,6 +822,22 @@ class TestQmio:
             assert report["qmio"] == [self.NOT_COMPILED]
             _assert_coherent(circuit, report)
 
+    @pytest.mark.parametrize(
+        "program, dynamic",
+        [(RESET, True), (MID_MEASURE, True), (IF, True), (VALID, False)],
+        ids=["reset", "measure_then_x", "if", "terminal"],
+    )
+    def test_a_dynamic_program_gets_the_reason_the_run_raises(self, program, dynamic):
+        """Every QMIO format, the OpenQASM one that forwards text included,
+        refuses a dynamic program before sending it, with this reason (the
+        qmio-feature tests compare it with the run's error)."""
+        report = _report(program)
+        reason = f"could not build a circuit for QMIO: {QMIO_REJECTS_DYNAMIC}"
+        if dynamic:
+            assert report["qmio"] == [self.NOT_COMPILED, reason]
+        else:
+            assert report["qmio"] == [self.NOT_COMPILED]
+
     def test_a_quantum_circuit_is_rejected(self):
         from qiskit import QuantumCircuit
 
@@ -770,15 +864,6 @@ class TestQmio:
                 qc, shots=32, infrastructure="qmio", backend="polypus"
             )
         assert str(info.value) == report["qmio"][1]
-
-    @pytest.mark.parametrize("case", sorted(AER_ONLY))
-    def test_a_dynamic_program_is_rejected(self, case):
-        circuit, fragment = AER_ONLY[case]
-        report = _report(circuit)
-        assert report["qmio"][0] == self.NOT_COMPILED
-        (reason,) = report["qmio"][1:]
-        assert reason.startswith("could not build a circuit for QMIO: ")
-        assert fragment in reason
 
 
 class TestResources:

@@ -288,6 +288,37 @@ impl Clone for BackendConfig {
     }
 }
 
+/// Why the QMIO path refuses a dynamic circuit (a mid-circuit measurement, a
+/// reset or an `IfBit`), before it serializes or sends anything: the QPU takes
+/// QIR Base Profile programs and terminal OpenQASM (ADR 0011). Defined outside
+/// the `qmio` module so `polypus.backend_compatibility` reports it in every
+/// build.
+pub const QMIO_REJECTS_DYNAMIC: &str =
+    "QMIO runs terminal circuits only (no mid-circuit measurement, reset or classically \
+     controlled gate; QIR Base Profile), and this circuit is dynamic; see \
+     docs/adr/0011-dynamic-circuits.md";
+
+/// Whether QMIO refuses `circuit` as dynamic, with [`QMIO_REJECTS_DYNAMIC`],
+/// before any program format serializes it: a dynamic `polypus.Circuit`, or
+/// OpenQASM 2.0 text the native importer refuses as a dynamic program (a
+/// `reset`, an `if`, a gate after a measurement). Text that fails to parse for
+/// another reason is not refused here: the OpenQASM format forwards it unread,
+/// as it always has. The QMIO run and `polypus.backend_compatibility` both
+/// decide with this, so the check and the run agree.
+pub fn qmio_rejects_as_dynamic(circuit: &polypus_backend::BoundCircuit) -> bool {
+    use polypus_backend::BoundCircuit;
+    match circuit {
+        BoundCircuit::Native(cc) => cc.is_dynamic(),
+        BoundCircuit::Qasm2(qasm) => {
+            match polypus_circuit::ParameterizedCircuit::from_qasm2(qasm) {
+                Ok(pc) => pc.is_dynamic(),
+                Err(err) => err.is_dynamic_program(),
+            }
+        }
+        BoundCircuit::Foreign(_) => false,
+    }
+}
+
 /// Representation of the program sent to the QMIO QPU.
 ///
 /// The legible/compiled axis applies to QIR (a `.ll` text module vs assembled

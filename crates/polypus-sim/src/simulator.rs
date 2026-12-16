@@ -310,7 +310,7 @@ impl StatevectorSimulator {
     ///
     /// Propagates any [`SimError`] from [`run`](Self::run), and returns
     /// [`SimError::ClbitOutOfRange`] — before simulating — for a measurement
-    /// into a classical bit the counts key cannot hold (see
+    /// into, or an `IfBit` on, a classical bit the counts key cannot hold (see
     /// [`MAX_CLBITS`](crate::MAX_CLBITS)).
     pub fn run_and_sample(
         &self,
@@ -409,12 +409,17 @@ pub fn sample_projected(
     Ok(counts)
 }
 
-/// Reject a measurement into a classical bit the `usize` counts key cannot
-/// hold. `MeasureAll` writes bit `q` for every qubit `q`, which the qubit
-/// ceiling keeps far below [`MAX_CLBITS`](crate::MAX_CLBITS).
+/// Reject a measurement into, or an `IfBit` reading, a classical bit the
+/// `usize` counts key cannot hold. `MeasureAll` writes bit `q` for every qubit
+/// `q`, which the qubit ceiling keeps far below
+/// [`MAX_CLBITS`](crate::MAX_CLBITS).
 fn check_clbits(circuit: &ConcreteCircuit) -> Result<(), SimError> {
     let offending = circuit.gates().iter().find_map(|gate| match gate {
-        GateInstruction::Measure { cbit, .. } if *cbit >= crate::MAX_CLBITS => Some(*cbit),
+        GateInstruction::Measure { cbit, .. } | GateInstruction::IfBit { cbit, .. }
+            if *cbit >= crate::MAX_CLBITS =>
+        {
+            Some(*cbit)
+        }
         _ => None,
     });
     match offending {
@@ -424,6 +429,22 @@ fn check_clbits(circuit: &ConcreteCircuit) -> Result<(), SimError> {
         }),
         None => Ok(()),
     }
+}
+
+/// [`SimError::DynamicCircuit`] if `circuit` is dynamic (a reset, an `IfBit`,
+/// or a gate after a measurement of its qubit; see
+/// [`polypus_circuit::is_dynamic`]): the check
+/// [`run_cancellable`](Simulator::run_cancellable) makes before allocating, the
+/// one gate every evolve-once consumer goes through. Public so a caller that
+/// must refuse such a circuit without running it (a backend's pre-check) gives
+/// the same error.
+pub fn reject_dynamic(circuit: &ConcreteCircuit) -> Result<(), SimError> {
+    if polypus_circuit::is_dynamic(circuit.gates()) {
+        return Err(SimError::DynamicCircuit {
+            operation: "the statevector simulator",
+        });
+    }
+    Ok(())
 }
 
 impl Simulator for StatevectorSimulator {
@@ -463,13 +484,10 @@ impl Simulator for StatevectorSimulator {
         if let Some(qubit) = polypus_circuit::repeated_qubit_violation(circuit.gates()) {
             return Err(SimError::RepeatedQubit { qubit });
         }
-        // Contract C-4: reject a gate acting on an already-measured qubit
-        // (defense in depth for hand-assembled circuits). `apply` treats
-        // measurements as no-ops, so without this the violation would be
-        // silently simulated as if the measurement were terminal.
-        if let Some(qubit) = polypus_circuit::terminal_measurement_violation(circuit.gates()) {
-            return Err(SimError::GateAfterMeasure { qubit });
-        }
+        // A dynamic circuit has no single final state. `apply` treats
+        // measurements as no-ops, so without this a gate after a measurement
+        // would be silently simulated as if the measurement were terminal.
+        reject_dynamic(circuit)?;
         // Orchestration-level diagnostic, emitted once per run *outside* the
         // per-gate loop (never inside the hot kernels): which kernel path this
         // circuit takes. Mirrors `Statevector::use_parallel`; side-effect only,
