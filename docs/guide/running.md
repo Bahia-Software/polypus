@@ -49,6 +49,8 @@ With `infrastructure="cunqa"`, three keyword arguments size the SLURM allocation
 
 `walltime` accepts only `HH:MM:SS`: hours are one or more digits (so `"48:00:00"` is valid), minutes and seconds are two digits below 60, and the total must be above zero. SLURM's `D-HH:MM:SS` form is rejected. Anything else raises `ValueError` before any QPU is requested. The QPUs are released when the walltime runs out, so set it above the expected duration of a long optimisation. Training logs a warning after the first generation when, at that pace, the run would outlast the walltime (see [Allocation walltime](../backends.md#allocation-walltime)); the final batch of `final_shots` is not counted.
 
+The QPUs are also released when the process gets SIGTERM, which SLURM sends before it kills a job at its time limit and on `scancel`: Polypus drops them and the process then terminates as it would have. If your program installed its own SIGTERM handler, that handler runs first, and the QPUs are dropped only if it raises (a handler that just sets a flag and returns keeps them). A process killed without warning (`SIGKILL`, a failed node) cannot release its QPUs; the next CUNQA run on the same host does, from a per-user registry in `$XDG_RUNTIME_DIR` (or the temp directory). The same holds for a reservation interrupted while SLURM still had it queued, since `qdrop` cannot reach a queued job by name. The registry only helps if it outlives the job: where each job gets a private temp directory, cancel such reservations with `scancel`.
+
 ```python
 result = polypus.run_quantum_circuit(
     qc,

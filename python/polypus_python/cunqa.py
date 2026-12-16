@@ -36,6 +36,7 @@ try:
 except ImportError:
     to_ir = None
 
+from . import cunqa_families  # noqa: E402
 from .infrastructure import Infraestructure  # noqa: E402
 from .local import (  # noqa: E402
     _SESSION_EQUIVALENCE_LOCK,
@@ -114,7 +115,9 @@ def _convert(qc):
 # a wave fails, so a family raised again under the same name, or one whose
 # handles went bad, is looked up afresh.
 _QPUS = {}
-_QPUS_LOCK = threading.Lock()
+# Reentrant: the SIGTERM handler (`cunqa_families`) forgets a family's handles
+# on the main thread, which may be inside `_qpus_for` when the signal lands.
+_QPUS_LOCK = threading.RLock()
 
 
 def _qpus_for(family_id):
@@ -128,6 +131,12 @@ def _qpus_for(family_id):
 def _forget(family_id):
     with _QPUS_LOCK:
         _QPUS.pop(family_id, None)
+
+
+def _release(family):
+    """The family's release on SIGTERM (`cunqa_families`)."""
+    _forget(family)
+    qdrop(family)
 
 
 class Cunqa(Infraestructure):
@@ -157,7 +166,19 @@ class Cunqa(Infraestructure):
         if backend:
             qraise_kwargs["backend"] = backend
 
-        family = qraise(n, t, **qraise_kwargs)
+        # Families left by processes of this host that died without releasing
+        # them, and the release of this one on SIGTERM (#437), tracked from
+        # before `qraise`, which waits for SLURM to start the job.
+        cunqa_families.reap(qdrop)
+        cunqa_families.register(
+            family_name, lambda: _release(family_name), pending=True
+        )
+        try:
+            family = qraise(n, t, **qraise_kwargs)
+        except BaseException:
+            cunqa_families.abandon(family_name, qdrop)
+            raise
+        cunqa_families.raised(family_name, family, lambda: _release(family))
         return family
 
     def drop_qpus(self, **kwargs) -> object:
@@ -168,7 +189,8 @@ class Cunqa(Infraestructure):
         # take a job id), so `family` is what must be forwarded here.
         family = kwargs["family"]
         _forget(family)
-        qdrop(family)
+        # Not dropped twice when the SIGTERM handler released it already.
+        cunqa_families.drop(family, qdrop)
         return None
 
     def run_qcs(self, **args) -> object:
@@ -207,6 +229,11 @@ class Cunqa(Infraestructure):
         # Absent/empty keeps CUNQA's own default rather than guessing one.
         sim_method = args.get("sim_method") or None
 
+        if cunqa_families.released(family_id):
+            raise RuntimeError(
+                f"CUNQA family {family_id!r} was released on SIGTERM; "
+                "nothing more runs on it"
+            )
         qpus = _qpus_for(family_id)
 
         # Asynchronously run the quantum circuits on the QPUs
