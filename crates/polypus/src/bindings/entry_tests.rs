@@ -77,10 +77,16 @@ fn native_circuit(
     py: Python<'_>,
     circuit: polypus_circuit::ParameterizedCircuit,
 ) -> Bound<'_, PyAny> {
-    Py::new(py, Circuit { inner: circuit })
-        .expect("the pyclass instantiates")
-        .into_bound(py)
-        .into_any()
+    Py::new(
+        py,
+        Circuit {
+            inner: circuit,
+            block: None,
+        },
+    )
+    .expect("the pyclass instantiates")
+    .into_bound(py)
+    .into_any()
 }
 
 /// A one-qubit, parameter-free `polypus.Circuit`.

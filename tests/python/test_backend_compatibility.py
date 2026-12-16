@@ -32,13 +32,28 @@ IF = (
     + "qreg q[2];\ncreg c[2];\nx q[0];\nmeasure q[0] -> c[0];\n"
     + "if(c==1) x q[1];\nmeasure q[1] -> c[1];\n"
 )
+IF_ONE_BIT = (
+    H
+    + "qreg q[2];\ncreg f[1];\nx q[0];\nmeasure q[0] -> f[0];\n"
+    + "if (f == 1) x q[1];\n"
+)
+# An `if` form the importer refuses (conditions are `== 1` on one bit only).
+REJECTED = H + "qreg q[1];\ncreg c[1];\nif (c == 0) x q[0];\n"
 INVALID = "OPENQASM 2.0;\nqreg q[1];\nfoo q[0];\n"
 
-# (circuit, fragment of the native reason) for circuits only Aer can run.
+# Dynamic programs the native importer reads (ADR 0011): both local backends
+# run them.
+DYNAMIC = {
+    "reset": RESET,
+    "mid_circuit_measure": MID_MEASURE,
+    "if_one_bit": IF_ONE_BIT,
+}
+
+# (circuit, fragment of the native reason) for circuits only Aer can run: an
+# `if` on a register wider than one bit has no Polypus form.
 AER_ONLY = {
-    "reset": (RESET, "'reset' is not supported"),
-    "mid_circuit_measure": (MID_MEASURE, "after it was measured"),
-    "if": (IF, "'if' statements are not supported"),
+    "if": (IF, "this 'if' form is not supported"),
+    "if_eq_zero": (REJECTED, "only `== 1` is supported"),
 }
 
 
@@ -171,8 +186,15 @@ class TestQasmStrings:
         assert _local(report) == {"aer": [], "polypus": []}
         _assert_coherent(VALID, report)
 
+    @pytest.mark.parametrize("case", sorted(DYNAMIC))
+    def test_dynamic_circuit_is_accepted_by_both(self, case):
+        circuit = DYNAMIC[case]
+        report = _report(circuit)
+        assert _local(report) == {"aer": [], "polypus": []}
+        _assert_coherent(circuit, report)
+
     @pytest.mark.parametrize("case", sorted(AER_ONLY))
-    def test_dynamic_circuit_is_aer_only(self, case):
+    def test_unsupported_if_form_is_aer_only(self, case):
         circuit, fragment = AER_ONLY[case]
         report = _report(circuit)
         assert report["aer"] == []
@@ -281,15 +303,15 @@ class TestNativeCircuits:
 
     def test_dynamic_native_circuit_is_reported_not_raised(self):
         """A builder-made dynamic circuit (ADR 0011) gets a report, not an
-        exception: the native backend runs it on its branch engine, every
-        other backend rejects it with the reason its run raises."""
+        exception: the native backend runs it on its branch engine and Aer
+        runs the OpenQASM 2.0 export; CUNQA and QMIO reject it with the reason
+        their runs raise."""
         import polypus
 
         qc = polypus.Circuit(1).measure(0, 0).x(0)
         report = _report(qc)
         assert report["polypus"] == []
-        assert len(report["aer"]) == 1
-        assert "cannot be written in it" in report["aer"][0]
+        assert report["aer"] == []
         assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
         assert report["qmio"]
         _assert_coherent(qc, report)
@@ -721,9 +743,9 @@ class TestCunqa:
         assert report["cunqa"] == []
         _assert_coherent(VALID, report)
 
-    @pytest.mark.parametrize("case", sorted(AER_ONLY))
+    @pytest.mark.parametrize("case", sorted(DYNAMIC) + sorted(AER_ONLY))
     def test_dynamic_circuit_is_rejected_before_any_qpu(self, case):
-        circuit, _ = AER_ONLY[case]
+        circuit = DYNAMIC[case] if case in DYNAMIC else AER_ONLY[case][0]
         report = _report(circuit)
         assert report["cunqa"] == [CUNQA_REJECTS_DYNAMIC]
         _assert_coherent(circuit, report)
@@ -823,8 +845,15 @@ class TestQmio:
 
     @pytest.mark.parametrize(
         "program, dynamic",
-        [(RESET, True), (MID_MEASURE, True), (IF, True), (VALID, False)],
-        ids=["reset", "measure_then_x", "if", "terminal"],
+        [
+            (RESET, True),
+            (MID_MEASURE, True),
+            (IF, True),
+            (IF_ONE_BIT, True),
+            (REJECTED, True),
+            (VALID, False),
+        ],
+        ids=["reset", "measure_then_x", "if", "if_one_bit", "if_eq_zero", "terminal"],
     )
     def test_a_dynamic_program_gets_the_reason_the_run_raises(self, program, dynamic):
         """Every QMIO format, the OpenQASM one that forwards text included,
@@ -942,7 +971,9 @@ class TestResources:
         self, monkeypatch
     ):
         monkeypatch.setenv("POLYPUS_MEM_BUDGET", "1")
-        assert _report(RESET, resources=True)["polypus"] == _report(RESET)["polypus"]
+        assert (
+            _report(REJECTED, resources=True)["polypus"] == _report(REJECTED)["polypus"]
+        )
 
     def test_a_circuit_that_fits_is_accepted(self):
         report = _report(VALID, resources=True)
@@ -990,12 +1021,12 @@ def test_check_writes_no_log_record(tmp_path):
 
     log = tmp_path / "polypus.log"
     setup = f"import polypus\npolypus.init_logger(level='info', file={str(log)!r})\n"
-    check = f"assert polypus.backend_compatibility({RESET!r})['polypus']\n"
+    check = f"assert polypus.backend_compatibility({REJECTED!r})['polypus']\n"
     run = textwrap.dedent(
         f"""
         try:
             polypus.run_quantum_circuit(
-                {RESET!r}, shots=8, infrastructure="local", backend="polypus"
+                {REJECTED!r}, shots=8, infrastructure="local", backend="polypus"
             )
         except polypus.NativeCircuitError:
             pass

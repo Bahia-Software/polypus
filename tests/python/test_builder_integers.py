@@ -344,11 +344,14 @@ GATES = {
 }
 
 # The public methods of `polypus.Circuit` that are not gates, each with its
-# own tests below (`barrier`, `compose`, `draw`) or taking no integer.
+# own tests below (`barrier`, `compose`, `draw`, `reset`, `if_bit`) or taking
+# no integer.
 NOT_GATES = {
     "barrier",
     "compose",
     "draw",
+    "reset",
+    "if_bit",
     "measure_all",
     "from_qasm2",
     "from_qasm3",
@@ -452,6 +455,28 @@ class TestCircuitIntegers:
             with pytest.raises(TypeError):
                 polypus.Circuit(value)
         assert polypus.Circuit(np.int64(3)).num_qubits == 3
+
+    @pytest.mark.parametrize(
+        ("method", "name"), [("reset", "qubit"), ("if_bit", "cbit")]
+    )
+    def test_the_dynamic_builders(self, method, name):
+        qc = polypus.Circuit(2).h(0).measure(0, 0)
+        before = _snapshot(qc)
+        call = getattr(qc, method)
+        self._refused(lambda: call(-1), f"{name} must be an integer >= 0, got -1")
+        self._refused(
+            lambda: call(2**64), f"{name} must be at most {USIZE_MAX}, got {2**64}"
+        )
+        for value in NOT_INTEGERS:
+            with pytest.raises(TypeError):
+                call(value)
+        assert _snapshot(qc) == before
+        if method == "reset":
+            assert qc.reset(np.int64(1)).is_dynamic
+        else:
+            with qc.if_bit(np.int64(0)):
+                qc.x(1)
+            assert qc.is_dynamic
 
     @pytest.mark.parametrize("method", ["barrier", "compose"])
     def test_a_list_of_qubits_names_the_position(self, method):

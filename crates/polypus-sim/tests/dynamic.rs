@@ -382,13 +382,62 @@ fn terminal_counts_unchanged() {
             ],
         ),
     ];
-    for (n, gates) in cases {
+    // Literal counts captured on main (3c8ccfa7), before dynamic circuits, for
+    // seeds 1, 3, 5 and 7 at 200 shots: both paths below could change together.
+    let deterministic = |key: usize| vec![vec![(key, 200)]; 4];
+    let coin = vec![
+        vec![(0, 102), (3, 98)],
+        vec![(0, 106), (3, 94)],
+        vec![(0, 104), (3, 96)],
+        vec![(0, 94), (3, 106)],
+    ];
+    let pins: Vec<Vec<Vec<(usize, u64)>>> = vec![
+        deterministic(0),
+        deterministic(1),
+        coin.clone(),
+        coin,
+        deterministic(0),
+        deterministic(1),
+        vec![
+            vec![
+                (0, 62),
+                (1, 36),
+                (2, 34),
+                (3, 59),
+                (4, 3),
+                (5, 1),
+                (6, 2),
+                (7, 3),
+            ],
+            vec![(0, 57), (1, 44), (2, 32), (3, 62), (4, 5)],
+            vec![
+                (0, 53),
+                (1, 46),
+                (2, 29),
+                (3, 62),
+                (4, 3),
+                (5, 2),
+                (6, 3),
+                (7, 2),
+            ],
+            vec![(0, 53), (1, 39), (2, 43), (3, 61), (4, 1), (5, 1), (7, 2)],
+        ],
+    ];
+    assert_eq!(pins.len(), cases.len());
+    for ((n, gates), pins) in cases.into_iter().zip(pins) {
         let c = circuit(n, gates);
         assert!(!c.is_dynamic());
-        for seed in [1, 3, 5, 7] {
+        for (seed, pin) in [1, 3, 5, 7].into_iter().zip(pins) {
             let sv = sim().run(&c).unwrap();
             let reference = sample_projected(&c, &sv, 200, seed).unwrap();
-            assert_eq!(counts(&c, 200, seed), reference, "{:?}", c.gates());
+            let got = counts(&c, 200, seed);
+            assert_eq!(got, reference, "{:?}", c.gates());
+            assert_eq!(
+                got,
+                pin.into_iter().collect(),
+                "main's counts: {:?}",
+                c.gates()
+            );
         }
     }
 }

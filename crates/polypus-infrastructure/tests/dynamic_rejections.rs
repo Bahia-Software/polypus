@@ -110,8 +110,26 @@ fn assert_exact_family_rejects(circuit: ConcreteCircuit) {
 }
 
 fn assert_exact_family_rejects_one(circuit: ConcreteCircuit) {
+    assert_exact_family_rejects_bound(BoundCircuit::Native(circuit));
+}
+
+/// The importer accepts `reset` and `if`, so OpenQASM 2.0 text can be dynamic
+/// too: the exact family refuses it as dynamic, also when it is too wide for
+/// the memory budget.
+#[test]
+fn run_circuits_exact_family_rejects_dynamic_openqasm() {
+    for circuit in dynamic_circuits() {
+        for width in [circuit.num_qubits(), MAX_QUBITS] {
+            let circuit = ConcreteCircuit::new(width, circuit.gates().to_vec());
+            let qasm = circuit.try_to_qasm2().expect("a dynamic circuit exports");
+            assert_exact_family_rejects_bound(BoundCircuit::Qasm2(qasm));
+        }
+    }
+}
+
+fn assert_exact_family_rejects_bound(circuit: BoundCircuit) {
     let backend = NativeStatevectorBackend::new(0);
-    let qcs = [BoundCircuit::Native(circuit)];
+    let qcs = [circuit];
     let read = AtomicUsize::new(0);
     assert_dynamic_message(&native_message(backend.run_circuits_exact(&qcs, &params())));
     assert_dynamic_message(&native_message(backend.run_circuits_exact_with(
@@ -393,6 +411,28 @@ fn qmio_programs() -> Vec<(String, bool)> {
             false,
         ),
         (format!("{QASM_HEAD}h q[0]\nmeasure q[0] -> c[0];\n"), false),
+        // The `if` forms the OpenQASM 2.0 importer refuses are dynamic too:
+        // a parse error that `is_dynamic_program` still recognises.
+        (format!("{QASM_HEAD}if (c == 0) x q[0];\n"), true),
+        (
+            "OPENQASM 2.0;\nqreg q[1];\ncreg c[2];\nif (c == 1) x q[0];\n".to_string(),
+            true,
+        ),
+        (format!("{QASM_HEAD}if (c == 1) reset q[0];\n"), true),
+        // A later parse error does not hide the dynamic construct before it,
+        // and a dynamic construct after the error is found by the text scan.
+        (format!("{QASM_HEAD}reset q[0];\nfoo q[0];\n"), true),
+        (
+            format!("{QASM_HEAD}measure q[0] -> c[0];\nx q[0];\nfoo q[0];\n"),
+            true,
+        ),
+        (format!("{QASM_HEAD}if (c == 1) foo q[0];\n"), true),
+        (format!("{QASM_HEAD}if (c == -1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}if ((c) == 1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}if (q == 1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}foo q[0];\nreset q[0];\n"), true),
+        (format!("{QASM_HEAD}foo q[0];\nif (c == 1) x q[0];\n"), true),
+        (format!("{QASM_HEAD}foo q[0];\n"), false),
     ]
 }
 

@@ -1,10 +1,11 @@
 //! `polypus.backend_compatibility`: which backend can run a circuit, and why
 //! not (issues #218 and #254).
 //!
-//! The native `"polypus"` backend does not run dynamic circuits yet (a
-//! mid-circuit measurement, a reset or a classically controlled gate; contract
-//! C-4, `docs/adr/0011-dynamic-circuits.md`) while Aer runs dynamic Qiskit
-//! circuits, and Aer alone runs Qiskit circuits. CUNQA runs terminal circuits
+//! Aer runs dynamic circuits (a mid-circuit measurement, a reset or a
+//! classically controlled gate; contract C-4,
+//! `docs/adr/0011-dynamic-circuits.md`): a dynamic `polypus.Circuit` reaches it
+//! as OpenQASM 2.0 with one-bit registers for the bits its conditions read.
+//! Aer alone runs Qiskit circuits. CUNQA runs terminal circuits
 //! on Aer-based vQPUs behind its own converter, and QMIO takes a terminal
 //! polypus circuit or OpenQASM 2.0 text only. This
 //! check tells a caller, before switching backends, what each one would reject.
@@ -62,11 +63,12 @@ const CONTROL_FLOW: [&str; 4] = ["if_else", "while_loop", "for_loop", "switch_ca
 /// a QPU's size).
 ///
 /// - `"polypus"` rejects what the native backend rejects, with the message the
-///   run would raise: an OpenQASM program with `reset`, `if` or a gate after
-///   a measurement, one that does not parse, and any Qiskit `QuantumCircuit`,
-///   for which the dynamic features found in it are listed as well. A dynamic
-///   `polypus.Circuit` is accepted: the run samples it by branch splitting
-///   (C-4). With `resources=True`, a circuit it accepts structurally is also
+///   run would raise: an OpenQASM program that does not parse (an `if` other
+///   than `== 1` on a one-bit register included), and any Qiskit
+///   `QuantumCircuit`, for which the dynamic features found in it are listed
+///   as well. A dynamic `polypus.Circuit` or OpenQASM program is accepted: the
+///   run samples it by branch splitting (C-4). With `resources=True`, a
+///   circuit it accepts structurally is also
 ///   checked against the native qubit ceiling and the statevector memory
 ///   budget (`POLYPUS_MEM_BUDGET`, issue #215), and a failure is reported with
 ///   the message of the error the run raises (`polypus.NativeCircuitError`,
@@ -83,8 +85,8 @@ const CONTROL_FLOW: [&str; 4] = ["if_else", "while_loop", "for_loop", "switch_ca
 ///   into the basis of the default `AerSimulator()` whatever `sim_method` or
 ///   `noise_model` a run is given (either one narrows the simulator's target,
 ///   not what Aer runs), with no cap on the width. A dynamic `polypus.Circuit`
-///   is rejected with the error of the OpenQASM 2.0 export the run makes, which
-///   does not write dynamic circuits yet. `resources` does not apply.
+///   is accepted: the run exports it as OpenQASM 2.0 (one-bit registers for the
+///   bits its conditions read) and Aer runs it. `resources` does not apply.
 /// - `"cunqa"` rejects a dynamic circuit, in any of the three forms, with the
 ///   one reason its entry points raise before `qraise` (`polypus.CunqaError`,
 ///   C-4: CUNQA's dynamic executor drops conditions and resets silently), and
@@ -142,6 +144,11 @@ struct Report {
 /// `resources` is set.
 fn reasons(circuit: &Bound<'_, PyAny>, resources: bool) -> PyResult<Report> {
     let py = circuit.py();
+    // An open `if_bit` block is an error of its own, not a reason a backend
+    // rejects the circuit: raise it instead of folding it into the report.
+    if let Ok(native) = circuit.extract::<pyo3::PyRef<'_, super::circuit::Circuit>>() {
+        native.native()?;
+    }
     let bound = match super::extract::extract_bound_circuit(circuit) {
         Ok(bound) => bound,
         // A circuit with free parameters: no backend can run it. Each entry

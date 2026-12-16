@@ -15,3 +15,31 @@ When a circuit's branches do not fit the memory budget, pending branches are
 recomputed instead of stored, with the same counts.
 `StatevectorSimulator::run_and_sample_within` caps the statevectors a dynamic
 run keeps alive.
+`ConcreteCircuit::try_to_qasm2` and `to_qasm2_with_params` export dynamic circuits
+as OpenQASM 2.0 (encoding E1): a bit an `IfBit` reads gets a one-bit register, the
+other bits share registers in bit order, and counts keep the declared width. Aer
+runs a dynamic `polypus.Circuit` through that export. A batch Aer 0.17 cannot load
+(a condition on a qubit no measurement depends on, which its qubit truncation drops)
+is run again with its control-flow circuits untruncated, every circuit at its
+original seed, so every batch Aer could load before keeps its seeded counts; a
+user transpiler that does not declare
+`preserves_dynamic_instructions` is refused as on the native backend.
+A CI step (`just dynamic-aer`) compares native and Aer distributions on dynamic
+circuits (teleportation, active reset, semiclassical phase estimation and random
+circuits) with a chi-squared test at p = 1e-6.
+`to_qasm3` still rejects dynamic circuits.
+`ParameterizedCircuit::from_qasm2` imports `reset`, gates after a measurement and
+the single-bit condition `if (f == 1) <gate>;` on a one-bit register (a broadcast
+`if` conditions each expansion), so the output of `to_qasm2` reads back as the same
+circuit. Classical bits are numbered by `creg` declaration order. `if` on `== 0`,
+a register wider than one bit, or a `reset` or `measure` is refused with the reason;
+`from_qasm3` still rejects dynamic programs.
+`polypus_circuit::qasm2_has_dynamic_statement` reports whether OpenQASM 2.0 text has a
+statement that starts with `reset` or `if`, without parsing it;
+`CircuitError::is_dynamic_program` also holds for a parse error that follows a
+dynamic construct.
+Python: `polypus.Circuit.reset(qubit)`, the context manager `Circuit.if_bit(cbit)`
+(each gate added inside the block is applied when that classical bit holds 1; the
+block is atomic and refuses `measure`, `measure_all`, `reset`, `barrier`, `compose`
+and a nested `if_bit` with `ValueError`), and the `Circuit.is_dynamic` property.
+`repr` of a dynamic circuit ends with `dynamic=True`.

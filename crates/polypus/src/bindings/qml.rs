@@ -2252,7 +2252,7 @@ fn sample_circuit(
             .and_then(|bound| parameterized_from_concrete(bound).map_err(QmlError::from)),
     }
     .map_err(qml_to_py_err)?;
-    Ok(Circuit { inner })
+    Ok(Circuit { inner, block: None })
 }
 
 /// `concrete` as a [`ParameterizedCircuit`], the type a `polypus.Circuit`

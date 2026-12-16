@@ -74,6 +74,16 @@ fn child_key(parent: u64, bit: bool) -> u64 {
     SplitMix64::mix(parent ^ SplitMix64::mix(SPLIT_TAG.wrapping_add(bit as u64)))
 }
 
+/// The seed of a split's binomial draw, apart from the keys of its children.
+fn draw_key(key: u64) -> u64 {
+    SplitMix64::mix(key ^ DRAW_TAG)
+}
+
+/// The seed of a leaf's sampling.
+fn leaf_key(key: u64) -> u64 {
+    SplitMix64::mix(key ^ LEAF_TAG)
+}
+
 /// `p1` snapped to exactly 0 or 1 within [`CUTOFF`].
 fn snap(p1: f64) -> f64 {
     if p1 <= CUTOFF {
@@ -193,12 +203,7 @@ fn run<'a, 'c>(
         sim,
         circuit,
         plan: plan(circuit.gates(), circuit.num_qubits()),
-        measures: circuit.gates().iter().any(|g| {
-            matches!(
-                g,
-                GateInstruction::Measure { .. } | GateInstruction::MeasureAll
-            )
-        }),
+        measures: polypus_circuit::measures_anything(circuit.gates()),
         cancellation: CancellationCheck::new(cancel, circuit.num_qubits()),
         max_stored: max_live.max(1) - 1,
         stored: 0,
@@ -250,7 +255,7 @@ impl Engine<'_, '_> {
                         {
                             self.stats.splits += 1;
                         }
-                        let mut rng = SplitMix64::new(SplitMix64::mix(b.key ^ DRAW_TAG));
+                        let mut rng = SplitMix64::new(draw_key(b.key));
                         let ones = (0..b.shots).filter(|_| rng.next_f64() < p1).count();
                         let zeros = b.shots - ones;
                         // Fewer shots first; ties visit "0" first.
@@ -379,7 +384,7 @@ impl Engine<'_, '_> {
     /// deferred measurements in program order. One basis state per shot, so
     /// several deferred measurements of one qubit agree.
     fn leaf(&mut self, b: &Branch, sv: &Statevector) {
-        let mut rng = SplitMix64::new(SplitMix64::mix(b.key ^ LEAF_TAG));
+        let mut rng = SplitMix64::new(leaf_key(b.key));
         let leaf_counts = if !self.measures {
             sv.sample(b.shots, &mut rng)
         } else if self.plan.deferred.is_empty() {
@@ -530,6 +535,38 @@ mod tests {
         );
         assert_eq!(statevectors_per_circuit(&c, 1024), 9 + 1);
         assert_eq!(statevectors_per_circuit(&c, 1), 2);
+    }
+
+    /// Distinct inputs give distinct keys: no two branches, seeds, draws or
+    /// leaves share a stream. Checked on the 256 smallest inputs, where a `|` or `&`
+    /// in place of the `^` would collide.
+    #[test]
+    fn keys_are_injective() {
+        use std::collections::HashSet;
+        for derive in [root_key as fn(u64) -> u64, draw_key, leaf_key] {
+            let keys: HashSet<u64> = (0..256).map(derive).collect();
+            assert_eq!(keys.len(), 256);
+        }
+        let children: HashSet<u64> = (0..256)
+            .flat_map(|k| [child_key(k, false), child_key(k, true)])
+            .collect();
+        assert_eq!(children.len(), 512);
+        // A child's key is neither its parent's nor a draw's.
+        for k in 0..256 {
+            for bit in [false, true] {
+                assert_ne!(child_key(k, bit), k);
+                assert_ne!(child_key(k, bit), draw_key(k));
+                assert_ne!(child_key(k, bit), leaf_key(k));
+            }
+        }
+    }
+
+    #[test]
+    fn set_bit_writes_one_bit() {
+        assert_eq!(set_bit(0, Some(2), true), 0b100);
+        assert_eq!(set_bit(0b111, Some(1), false), 0b101);
+        assert_eq!(set_bit(0b100, Some(2), true), 0b100);
+        assert_eq!(set_bit(0b101, None, false), 0b101);
     }
 
     #[test]

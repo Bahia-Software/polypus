@@ -71,6 +71,11 @@ pub enum CircuitError {
         line: usize,
         /// Human-readable description of the problem.
         message: String,
+        /// Whether the importer had read a dynamic construct (a `reset`, an
+        /// `if`, or a gate on a measured qubit) by the failing statement, so
+        /// the program is dynamic whatever else is wrong with it. See
+        /// [`CircuitError::is_dynamic_program`].
+        dynamic: bool,
     },
     /// A call of a declared gate was given a different number of angles or
     /// qubits than the declaration takes
@@ -169,15 +174,23 @@ pub enum CircuitError {
 
 impl CircuitError {
     /// Whether this is an OpenQASM importer's refusal of a dynamic program: a
-    /// `reset`, an `if`, or a gate on a qubit after its measurement. Such
-    /// programs are not importable yet (ADR 0011), so a consumer that forwards
-    /// OpenQASM text unread (QMIO's OpenQASM format) uses this to refuse them
-    /// as dynamic rather than send them on.
+    /// `reset`, an `if`, or a gate on a qubit after its measurement, or one of those
+    /// seen before the error that stops the parse, as
+    /// the OpenQASM 3 importer refuses them, or an `if` form the OpenQASM 2.0
+    /// importer cannot express (ADR 0011). A consumer that forwards OpenQASM
+    /// text unread (QMIO's OpenQASM format) uses this, for text that does not
+    /// parse, to refuse it as dynamic rather than send it on.
     pub fn is_dynamic_program(&self) -> bool {
-        use crate::qasm_import::{GATE_AFTER_MEASURE, IF_UNSUPPORTED, RESET_UNSUPPORTED};
+        use crate::qasm_import::{
+            GATE_AFTER_MEASURE, IF_FORM_UNSUPPORTED, IF_UNSUPPORTED, RESET_UNSUPPORTED,
+        };
         match self {
-            CircuitError::Parse { message, .. } => {
-                message.starts_with(IF_UNSUPPORTED)
+            CircuitError::Parse {
+                message, dynamic, ..
+            } => {
+                *dynamic
+                    || message.starts_with(IF_UNSUPPORTED)
+                    || message.starts_with(IF_FORM_UNSUPPORTED)
                     || message.starts_with(RESET_UNSUPPORTED)
                     || message.contains(GATE_AFTER_MEASURE)
             }
@@ -246,12 +259,12 @@ impl fmt::Display for CircuitError {
                 )?;
                 match *operation {
                     "to_qir" => write!(f, ": the QIR Base Profile has none")?,
-                    "to_qasm3" => write!(f, ": dynamic circuits are written in OpenQASM 2.0")?,
+                    "to_qasm3" => write!(f, ": write a dynamic circuit with to_qasm2 (OpenQASM 2.0)")?,
                     _ => {}
                 }
                 write!(f, "; see docs/adr/0011-dynamic-circuits.md")
             }
-            CircuitError::Parse { line, message } => {
+            CircuitError::Parse { line, message, .. } => {
                 write!(f, "QASM parse error at line {line}: {message}")
             }
             CircuitError::GateSignature {

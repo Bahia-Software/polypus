@@ -238,7 +238,7 @@ fn one_parameter_circuit(py: Python<'_>) -> Bound<'_, PyAny> {
     let inner = polypus_circuit::ParameterizedCircuit::new(1)
         .ry(0, polypus_circuit::GateParam::Param(0))
         .measure_all();
-    Py::new(py, Circuit { inner })
+    Py::new(py, Circuit { inner, block: None })
         .expect("the pyclass instantiates")
         .into_bound(py)
         .into_any()

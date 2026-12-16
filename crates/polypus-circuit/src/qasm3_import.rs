@@ -922,14 +922,14 @@ pub(crate) fn parse_qasm3(src: &str) -> Result<ParameterizedCircuit, CircuitErro
 
 /// Messages for the constructs the profile rejects by keyword.
 fn rejected_keyword(word: &str) -> Option<String> {
-    let control_flow = "the OpenQASM 3 profile is straight-line code, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md)";
+    let control_flow = "the OpenQASM 3 profile is straight-line code, and Polypus reads reset and a single-bit `if (creg == 1)` from OpenQASM 2.0 only (docs/adr/0011-dynamic-circuits.md)";
     Some(match word {
         "if" | "else" => format!(
             "{IF_UNSUPPORTED}: classical control makes a dynamic circuit; {control_flow}"
         ),
         "for" | "while" | "in" | "switch" | "case" | "default" | "break" | "continue" | "end"
         | "return" => format!("'{word}' is not supported: {control_flow}"),
-        "reset" => format!("{RESET_UNSUPPORTED}: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md)"),
+        "reset" => format!("{RESET_UNSUPPORTED}: Polypus reads reset from OpenQASM 2.0 only (docs/adr/0011-dynamic-circuits.md)"),
         "let" => "'let' is not supported: the profile has no aliases".to_string(),
         "const" => "'const' is not supported: the profile's only classical values are inputs and bits".to_string(),
         "output" => "'output' is not supported: the profile's only classical values are inputs and bits".to_string(),
@@ -1961,12 +1961,15 @@ impl<'s> Parser<'s> {
             div_lines: Vec::new(),
         };
         parser.expr(0).map_err(|e| match e {
-            CircuitError::Parse { line, message } if message.starts_with("unknown identifier") => {
-                CircuitError::Parse {
-                    line,
-                    message: format!("{message} (in the body of gate '{gate}')"),
-                }
-            }
+            CircuitError::Parse {
+                line,
+                message,
+                dynamic,
+            } if message.starts_with("unknown identifier") => CircuitError::Parse {
+                line,
+                message: format!("{message} (in the body of gate '{gate}')"),
+                dynamic,
+            },
             other => other,
         })?;
         Ok(FormalExpr::from_nodes(parser.nodes))

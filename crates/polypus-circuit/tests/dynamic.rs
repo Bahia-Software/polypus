@@ -173,13 +173,6 @@ fn to_qir_panics_on_dynamic() {
 }
 
 #[test]
-#[should_panic(expected = "dynamic")]
-#[allow(deprecated)]
-fn to_qasm2_panics_on_dynamic() {
-    let _ = dynamic_circuit().assign_parameters(&[]).unwrap().to_qasm2();
-}
-
-#[test]
 fn to_qasm3_rejects_dynamic() {
     let qc = dynamic_circuit();
     assert_dynamic_error(qc.to_qasm3(), "to_qasm3");
@@ -193,13 +186,16 @@ fn to_qasm3_rejects_dynamic() {
 }
 
 #[test]
-fn try_to_qasm2_rejects_dynamic_until_e1() {
+fn qasm2_exports_dynamic() {
     let qc = dynamic_circuit();
-    assert_dynamic_error(qc.to_qasm2_with_params(&[]), "to_qasm2");
-    assert_dynamic_error(
-        qc.assign_parameters(&[]).unwrap().try_to_qasm2(),
-        "to_qasm2",
-    );
+    let expected = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\ncreg c0[1];\n\
+                    h q[0];\nmeasure q[0] -> c0[0];\nif (c0 == 1) x q[1];\nreset q[0];\n";
+    assert_eq!(qc.to_qasm2_with_params(&[]).unwrap(), expected);
+    let concrete = qc.assign_parameters(&[]).unwrap();
+    assert_eq!(concrete.try_to_qasm2().unwrap(), expected);
+    #[allow(deprecated)]
+    let panicking = concrete.to_qasm2();
+    assert_eq!(panicking, expected);
 }
 
 #[test]

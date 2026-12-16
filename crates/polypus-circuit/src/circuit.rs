@@ -1075,10 +1075,29 @@ impl ParameterizedCircuit {
         Ok(self)
     }
 
+    /// Check that [`try_push`](Self::try_push) would accept
+    /// `IfBit { cbit, gate }`, without appending it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`try_if_bit`](Self::try_if_bit).
+    #[doc(hidden)]
+    pub fn check_if_bit(&self, cbit: usize, gate: &GateInstruction) -> Result<(), CircuitError> {
+        let probe = GateInstruction::IfBit {
+            cbit,
+            gate: Box::new(gate.clone()),
+        };
+        check_instruction(&probe, self.num_qubits, &self.exprs)
+    }
+
     /// Append the block of [`try_if_bit_block`](Self::try_if_bit_block) in
     /// place. Every instruction is checked before any is appended, so on an
     /// error `self` is unchanged.
-    fn push_if_bit_block(
+    ///
+    /// # Errors
+    ///
+    /// Those of [`try_if_bit_block`](Self::try_if_bit_block).
+    pub fn push_if_bit_block(
         &mut self,
         cbit: usize,
         gates: impl IntoIterator<Item = GateInstruction>,
@@ -1550,9 +1569,7 @@ impl ConcreteCircuit {
     /// # Panics
     ///
     /// Panics where [`try_to_qasm2`](Self::try_to_qasm2) returns an error:
-    /// if the circuit is dynamic (a reset, an `IfBit` or a gate after a
-    /// measurement; ADR 0011), which the OpenQASM 2.0 export does not yet
-    /// write ([`CircuitError::DynamicCircuit`]), if the circuit calls a gate declared in OpenQASM 3 whose body OpenQASM
+    /// if the circuit calls a gate declared in OpenQASM 3 whose body OpenQASM
     /// 2.0 cannot express ([`CircuitError::GateNotExpressible`]), or two
     /// different gates declared in OpenQASM 2.0 under one name
     /// ([`CircuitError::ConflictingGateDefinitions`], only possible when calls
@@ -1569,7 +1586,7 @@ impl ConcreteCircuit {
     )]
     pub fn to_qasm2(&self) -> String {
         self.try_to_qasm2().expect(
-            "ConcreteCircuit is dynamic (a reset, an IfBit or a gate after a measurement; OpenQASM 2.0 export of dynamic circuits is not available yet), or contains an unbound Param or Expr, a non-finite fixed angle, two different declared gates under one name, or a declared gate OpenQASM 2.0 cannot express; use ParameterizedCircuit::assign_parameters and to_qasm2_with_params, or try_to_qasm2",
+            "ConcreteCircuit contains an unbound Param or Expr, a non-finite fixed angle, two different declared gates under one name, or a declared gate OpenQASM 2.0 cannot express; use ParameterizedCircuit::assign_parameters and to_qasm2_with_params, or try_to_qasm2",
         )
     }
 
@@ -1586,8 +1603,6 @@ impl ConcreteCircuit {
     ///
     /// # Errors
     ///
-    /// [`CircuitError::DynamicCircuit`] for a dynamic circuit (ADR 0011),
-    /// until the export writes them;
     /// [`CircuitError::GateNotExpressible`] for a declared gate imported
     /// from OpenQASM 3 whose body uses `arcsin`, `arccos` or `arctan`, which
     /// OpenQASM 2.0 lacks; [`CircuitError::ConflictingGateDefinitions`] if the

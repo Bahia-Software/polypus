@@ -707,6 +707,15 @@ jobs:
         env:
           POLYPUS_REQUIRE_AER: "1"
         run: just conformance-aer
+      # Dynamic circuits (ADR 0011) on Aer against the native backend: the
+      # exact-count cases (polypus-infrastructure/tests/dynamic_aer_parity.rs,
+      # #[ignore]d in the Rust job like the battery) and the chi-squared
+      # harness with its extended random set.
+      - name: Dynamic circuits, Aer against native
+        if: matrix.python-version == '3.13' && !matrix.log-bridge
+        env:
+          POLYPUS_REQUIRE_AER: "1"
+        run: just dynamic-aer
 
   # Execute every tutorial notebook headless against this PR's own build, so a
   # broken notebook (a stale API call, a typo introduced while editing) fails
