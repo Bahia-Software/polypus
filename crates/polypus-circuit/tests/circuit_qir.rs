@@ -342,10 +342,10 @@ fn concrete_circuit_try_to_qir_returns_the_error() {
             GateInstruction::X(0),
         ],
     );
-    assert_eq!(
+    assert!(matches!(
         after_measure.try_to_qir(),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
+        Err(CircuitError::DynamicCircuit { .. })
+    ));
     let non_finite = ConcreteCircuit::new_unchecked(
         1,
         vec![GateInstruction::Rx {

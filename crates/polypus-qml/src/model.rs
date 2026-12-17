@@ -1446,10 +1446,7 @@ mod tests {
             *template.gates().last().unwrap(),
             GateInstruction::MeasureAll
         );
-        assert_eq!(
-            polypus_circuit::terminal_measurement_violation(template.gates()),
-            None
-        );
+        assert!(!polypus_circuit::is_dynamic(template.gates()));
 
         let concrete = model.bind(&[0.1, 0.2], &[0.3, 0.4, 0.5, 0.6]).unwrap();
         assert_eq!(concrete.num_qubits(), 2);

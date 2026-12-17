@@ -1,6 +1,7 @@
 """Shared pytest fixtures for polypus tests."""
 
 import os
+import sys
 
 # Auto-calibration (issue #176) runs once per process, on the first native
 # statevector run (#351). In the test-runner process that would measure and write
@@ -22,6 +23,19 @@ from skip_guard import (  # noqa: E402, F401
     pytest_sessionstart,
     pytest_terminal_summary,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_aer_simulator_kept_between_tests():
+    """Empty the local backend's simulator cache (``_SIMULATORS``, #430) after
+    every test, so a test that replaces ``AerSimulator`` leaves no simulator
+    of its class behind. Only if the module is loaded: importing it here
+    would import Aer for every test."""
+    yield
+    local = sys.modules.get("polypus_python.local")
+    if local is not None:
+        local._SIMULATORS.clear()
+
 
 # POLYPUS_TEST_LOG_TO_PYTHON=1 runs the whole suite with the Python log bridge
 # installed (issue #458): `polypus.log_to_python()` with the `polypus` logger at

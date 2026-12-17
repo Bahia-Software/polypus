@@ -46,6 +46,16 @@ fn continues(c: char, dialect: Dialect) -> bool {
     }
 }
 
+/// The name wanted for the OpenQASM 2.0 classical register of bits
+/// `start..start + len`: `c<start>` for one bit, `c<start>_<len>` for a run.
+pub(crate) fn creg_stem(start: usize, len: usize) -> String {
+    if len == 1 {
+        format!("c{start}")
+    } else {
+        format!("c{start}_{len}")
+    }
+}
+
 /// Whether no declaration may take `name` in `dialect`: a keyword or builtin,
 /// or a gate the target's standard library (`qelib1.inc`, `stdgates.inc`)
 /// defines — which the exports always include.

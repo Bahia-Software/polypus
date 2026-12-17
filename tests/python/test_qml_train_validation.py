@@ -50,6 +50,20 @@ def _qml_train(feature_map, ansatz, x_train, dimensions, **kwargs):
     )
 
 
+class _LyingRow:
+    """A row whose ``__len__`` claims ``claimed`` values but yields ``values``."""
+
+    def __init__(self, claimed, values):
+        self._claimed = claimed
+        self._values = values
+
+    def __len__(self):
+        return self._claimed
+
+    def __iter__(self):
+        return iter(self._values)
+
+
 @pytest.mark.integration
 @pytest.mark.vqc
 class TestQmlTrainRowDimensionSymmetry:
@@ -67,6 +81,47 @@ class TestQmlTrainRowDimensionSymmetry:
         with pytest.raises(ValueError, match=r"row 0 has 1 features.*expects 2"):
             _qml_train(feature_map, ansatz, x_train, len(ansatz.parameters))
 
+    @pytest.mark.parametrize(
+        ("yielded", "count"),
+        [([0.1], "1"), ([0.1, 0.2, 0.3], "more than 2")],
+        ids=["1", "3"],
+    )
+    def test_a_row_whose_len_disagrees_with_its_values_raises(
+        self, monkeypatch, yielded, count
+    ):
+        # #638: the row claims the feature map's 2 values but yields another
+        # number; the zip would otherwise cut it or leave a parameter unbound.
+        # Reading stops one value past the 2 expected, so a longer row's
+        # count is not known.
+        _forbid_execution(monkeypatch)
+        feature_map, ansatz = _feature_map_ansatz()
+        x_train = [_LyingRow(2, yielded)]
+        with pytest.raises(
+            ValueError, match=rf"^x_train row 0 has {count} features.*expects 2"
+        ):
+            _qml_train(feature_map, ansatz, x_train, len(ansatz.parameters))
+
+    def test_an_endless_row_is_read_no_further_than_needed(self, monkeypatch):
+        # #638: a row whose `__len__` is right but whose values never end
+        # (here, 10 000 of them, so a regression fails rather than hangs) is
+        # refused after one value more than the feature map expects.
+        pulled = []
+
+        def values():
+            for i in range(10_000):
+                pulled.append(i)
+                yield 0.1
+
+        _forbid_execution(monkeypatch)
+        feature_map, ansatz = _feature_map_ansatz()
+        with pytest.raises(
+            ValueError, match=r"^x_train row 0 has more than 2 features.*expects 2"
+        ):
+            _qml_train(
+                feature_map, ansatz, [_LyingRow(2, values())], len(ansatz.parameters)
+            )
+        assert len(pulled) <= 3
+
     def test_dimensions_mismatch_raises(self):
         feature_map, ansatz = _feature_map_ansatz()
         # An otherwise-valid x_train (2 features per row) isolates the failure to
@@ -82,9 +137,101 @@ def _forbid_execution(monkeypatch):
     import polypus_python
 
     def unreachable(*_args, **_kwargs):
-        pytest.fail("a rejected y_train must not reach the backend")
+        pytest.fail("a rejected qml.train must not reach the backend")
 
     monkeypatch.setattr(polypus_python, "run_qcs", unreachable)
+
+
+_COMPLEX_FEATURES = {
+    "complex128": lambda np: np.complex128(0.1 + 2j),
+    "complex128-real-valued": lambda np: np.complex128(0.1),
+    "complex64": lambda np: np.complex64(0.1),
+    "python-real-valued": lambda _np: 0.1 + 0j,
+    "python": lambda _np: 0.1 + 5j,
+}
+
+
+@pytest.mark.integration
+@pytest.mark.vqc
+class TestQmlTrainFeatureValues:
+    """Every value of an ``x_train`` row is a finite real number (contract C-8,
+    #638), checked before any row is bound or anything runs."""
+
+    def _train(self, monkeypatch, x_train):
+        _forbid_execution(monkeypatch)
+        feature_map, ansatz = _feature_map_ansatz()
+        return _qml_train(feature_map, ansatz, x_train, len(ansatz.parameters))
+
+    @pytest.mark.parametrize("value", sorted(_COMPLEX_FEATURES))
+    @pytest.mark.parametrize("as_array", [False, True], ids=["list", "array"])
+    def test_a_complex_feature_raises_naming_its_position(
+        self, monkeypatch, value, as_array
+    ):
+        # Qiskit binds a complex value with no imaginary part without a word,
+        # and refuses another as a CircuitError naming neither the argument nor
+        # the position; both are refused by their type first.
+        import warnings
+
+        import numpy as np
+
+        value = _COMPLEX_FEATURES[value](np)
+        x_train = [[0.1, 0.2], [value, 0.4]]
+        # As an array every value is complex, so the first one is refused.
+        at = r"x_train\[0\]\[0\]" if as_array else r"x_train\[1\]\[0\]"
+        if as_array:
+            x_train = np.array(x_train).astype(np.result_type(value))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(TypeError, match=rf"^{at} is .+, a complex number"):
+                self._train(monkeypatch, x_train)
+        assert not [w for w in caught if "Complex" in w.category.__name__]
+
+    @pytest.mark.parametrize(
+        ("value", "shown"),
+        [
+            (float("nan"), "NaN"),
+            (float("inf"), "inf"),
+            (float("-inf"), "-inf"),
+            ("float32-nan", "NaN"),
+        ],
+        ids=["nan", "inf", "-inf", "float32-nan"],
+    )
+    def test_a_non_finite_feature_raises_naming_its_position(
+        self, monkeypatch, value, shown
+    ):
+        import numpy as np
+        import polypus
+
+        if value == "float32-nan":
+            value = np.float32("nan")
+        with pytest.raises(polypus.ConfigurationError) as info:
+            self._train(monkeypatch, [[0.1, 0.2], [0.3, value]])
+        assert isinstance(info.value, ValueError)
+        assert str(info.value) == (
+            f"x_train[1][1] is {shown}; every feature must be a finite number"
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.vqc
+def test_a_generator_of_rows_still_trains(monkeypatch):
+    """``x_train`` is only iterated (``Iterable[Sequence[float]]`` in the stub),
+    so the value checks must not demand a sequence of rows (#638)."""
+    import polypus
+    import polypus_python
+
+    monkeypatch.setattr(
+        polypus_python,
+        "run_qcs",
+        lambda _infrastructure, **kwargs: [
+            {"11": kwargs["shots"]} for _ in kwargs["qcs"]
+        ],
+    )
+    feature_map, ansatz = _feature_map_ansatz()
+    rows = (row for row in [[0.1, 0.2], [0.3, 0.4]])
+    result = _qml_train(feature_map, ansatz, rows, len(ansatz.parameters))
+    assert isinstance(result, polypus.TrainResult)
+    assert len(result.best_params) == len(ansatz.parameters)
 
 
 def _labelled_correct(bitstring, label):

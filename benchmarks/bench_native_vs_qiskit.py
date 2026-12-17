@@ -6,10 +6,16 @@ Measures:
    Qiskit assign_parameters vs native to_qasm2 (binding+serialization in Rust).
 2. End-to-end DE training wall-clock on the QAOA MaxCut ansatz (4 qubits).
 
+With ``--backend polypus`` the training runs on the native backend, which
+takes only the native circuit, so only the native training row is timed; it
+also times ``run_quantum_circuit`` of a long OpenQASM 2.0 program, which the
+native backend parses (#430).
+
 Usage:
-    python benchmarks/bench_native_vs_qiskit.py
+    python benchmarks/bench_native_vs_qiskit.py [--backend {aer,polypus}]
 """
 
+import argparse
 import math
 import statistics
 import time
@@ -59,6 +65,9 @@ def bench(fn, n=2000, repeat=5):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--backend", choices=("aer", "polypus"), default="aer")
+    backend = parser.parse_args().backend
     qk, nv = qiskit_qaoa(), native_qaoa()
 
     # 1. Binding microbenchmark
@@ -84,15 +93,43 @@ def main():
             infrastructure="local",
             nodes=1,
             cores_per_qpu=1,
+            backend=backend,
             id=run_id,
         )
         return time.perf_counter() - t0
 
-    for label, qc_factory in (("qiskit", qiskit_qaoa), ("native", native_qaoa)):
-        times = [train_once(qc_factory(), f"bench_{label}_{i}") for i in range(3)]
+    rows = [("native", native_qaoa)]
+    if backend == "aer":
+        rows.insert(0, ("qiskit", qiskit_qaoa))
+    # The native runs take milliseconds, so they are repeated more.
+    repeats = 3 if backend == "aer" else 10
+    for label, qc_factory in rows:
+        times = [train_once(qc_factory(), f"bench_{label}_{i}") for i in range(repeats)]
         print(
-            f"train DE 10x20 ({label:6s})    : {min(times):.2f}s best, "
-            f"{statistics.mean(times):.2f}s mean of 3"
+            f"train DE 10x20 ({label:6s}, {backend:7s}): {min(times) * 1e3:.2f} ms "
+            f"best, {statistics.mean(times) * 1e3:.2f} ms mean of {repeats}"
+        )
+
+    if backend == "polypus":
+        # 10 qubits, 200 layers: 3805 statements to parse, a light simulation.
+        qc = polypus.Circuit(10)
+        for _ in range(200):
+            for q in range(10):
+                qc.rx(q, 0.1 * (q + 1))
+            for q in range(9):
+                qc.cx(q, q + 1)
+        qasm = qc.measure_all().to_qasm2()
+        times = []
+        for _ in range(20):
+            t0 = time.perf_counter()
+            polypus.run_quantum_circuit(
+                qasm, shots=1024, infrastructure="local", backend=backend, seed=1
+            )
+            times.append(time.perf_counter() - t0)
+        print(
+            f"run_quantum_circuit(OpenQASM, {qasm.count(';')} statements): "
+            f"{min(times) * 1e3:.2f} ms best, {statistics.mean(times) * 1e3:.2f} ms "
+            "mean of 20"
         )
 
 

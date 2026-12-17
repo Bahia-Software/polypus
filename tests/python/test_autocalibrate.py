@@ -11,8 +11,14 @@ native statevector run of a process, not at ``import polypus``.
 Contract exercised here:
   * ``import polypus`` measures nothing and writes nothing;
   * the first native run (``statevector``, ``run_quantum_circuit`` /
-    ``train`` with ``backend="polypus"``) calibrates and writes the cache;
-  * an Aer run does not calibrate;
+    ``train`` with ``backend="polypus"``, and the native QML API on its
+    default native simulator: ``Model.fit``, ``TrainedModel.predict`` and
+    ``run`` (the latter with ``exact=True``), ``qml.expval``, ``qml.jacobian``,
+    ``qml.vjp`` and ``qml.kernel_matrix``) calibrates and writes the cache
+    (#615);
+  * ``Model.fit(exact=True)`` runs on the threshold it has just calibrated,
+    not on the default one (#615);
+  * an Aer run does not calibrate, nor does the native QML API on Aer;
   * a later process reuses the cache with no measurement;
   * ``POLYPUS_NO_AUTOCALIBRATE=1`` skips calibration entirely;
   * a secondary rank of a SLURM/OpenMPI job (``SLURM_PROCID`` /
@@ -57,6 +63,13 @@ print("AFTER_RUN", os.path.isfile(cache))
 """
 
 _STATEVECTOR = "polypus.statevector(polypus.Circuit(2).h(0).cx(0, 1))"
+
+# A minimal native QML model: one feature, one qubit, two parameters.
+_QML_MODEL = (
+    "from polypus.qml import Ansatz, Encoder, Model, Readout\n"
+    "model = Model(Encoder(1).angle_encoder('ry'), Ansatz(1).real_amplitudes(1), "
+    "Readout([[('z', 0)]]))\n"
+)
 
 
 def _run_child(
@@ -111,8 +124,34 @@ def test_import_has_no_side_effects(tmp_path):
         "dimensions=1, expectation_function=lambda b: float(b == '1'), "
         "infrastructure='local', nodes=1, cores_per_qpu=1, id='autocal', "
         "backend='polypus', seed=1)",
+        _QML_MODEL + "model.fit([[0.1], [0.2]], "
+        "method=polypus.DE(generations=1, population_size=4), shots=8, seed=1)",
+        _QML_MODEL
+        + "model.bind([0.5] * model.num_params).run([[0.1]], exact=True, seed=1)",
+        _QML_MODEL
+        + "polypus.qml.expval(model, [[0.1]], [0.5] * model.num_params, shots=16, seed=1)",
+        _QML_MODEL
+        + "model.bind([0.5] * model.num_params).predict([[0.1]], shots=16, seed=1)",
+        _QML_MODEL
+        + "polypus.qml.jacobian(model, [[0.1]], [0.5] * model.num_params, shots=16, seed=1)",
+        _QML_MODEL
+        + "polypus.qml.vjp(model, [[0.1]], [0.5] * model.num_params, [[1.0]], shots=16, seed=1)",
+        "from polypus.qml import Encoder\n"
+        "polypus.qml.kernel_matrix(Encoder(1).angle_encoder('ry'), [[0.1], [0.2]], "
+        "shots=16, seed=1)",
     ],
-    ids=["statevector", "run_quantum_circuit", "train"],
+    ids=[
+        "statevector",
+        "run_quantum_circuit",
+        "train",
+        "Model.fit",
+        "TrainedModel.run-exact",
+        "qml.expval",
+        "TrainedModel.predict",
+        "qml.jacobian",
+        "qml.vjp",
+        "qml.kernel_matrix",
+    ],
 )
 def test_first_native_run_calibrates_and_writes_cache(tmp_path, run):
     out = _import_then_run(run, tmp_path)
@@ -126,6 +165,36 @@ def test_aer_run_does_not_calibrate(tmp_path):
     run = (
         "polypus.run_quantum_circuit(polypus.Circuit(2).h(0).measure_all(), "
         "shots=16, infrastructure='local', backend='aer', seed=1)"
+    )
+    out = _import_then_run(run, tmp_path)
+    assert "AFTER_RUN False" in out, out
+
+
+def test_native_fit_exact_runs_on_the_threshold_it_calibrates(tmp_path):
+    # Building a simulator fixes the process's threshold, so a `Model.fit`
+    # whose exact path built its simulator before calibrating would run on the
+    # default threshold and only later processes would see the calibration.
+    # The resolution logs which one it chose.
+    run = (
+        "import logging, sys\n"
+        "logging.basicConfig(stream=sys.stdout, format='%(name)s: %(message)s')\n"
+        "logging.getLogger('polypus').setLevel(logging.DEBUG)\n"
+        "polypus.log_to_python()\n"
+        + _QML_MODEL
+        + "model.fit([[0.1], [0.2]], method=polypus.DE(generations=1, population_size=4), "
+        "exact=True, seed=1)"
+    )
+    out = _import_then_run(run, tmp_path)
+    assert "AFTER_RUN True" in out, out
+    assert "polypus.sim.calibration: using cached gate-parallel threshold" in out, out
+    assert "no gate-parallel calibration cached" not in out, out
+
+
+def test_native_qml_on_aer_does_not_calibrate(tmp_path):
+    pytest.importorskip("qiskit_aer")
+    run = _QML_MODEL + (
+        "polypus.qml.expval(model, [[0.1]], [0.5] * model.num_params, shots=16, "
+        "backend='aer', seed=1)"
     )
     out = _import_then_run(run, tmp_path)
     assert "AFTER_RUN False" in out, out

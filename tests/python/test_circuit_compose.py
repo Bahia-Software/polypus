@@ -31,9 +31,10 @@ class TestCompose:
         with pytest.raises(ValueError):
             polypus.Circuit(3).compose(polypus.Circuit(2).cx(0, 1), qubits=qubits)
 
-    def test_a_negative_qubit_raises_overflow_error(self):
-        with pytest.raises(OverflowError):
+    def test_a_negative_qubit_raises_value_error(self):
+        with pytest.raises(ValueError, match=r"^qubits\[0\] must be") as err:
             polypus.Circuit(2).compose(polypus.Circuit(1).x(0), qubits=[-1])
+        assert not isinstance(err.value, polypus.ConfigurationError)
 
     def test_a_non_circuit_raises_type_error(self):
         with pytest.raises(TypeError):
@@ -42,8 +43,10 @@ class TestCompose:
     def test_failed_compose_leaves_the_circuit_unchanged(self):
         qc = polypus.Circuit(2).h(0).measure(1, 0)
         before = qc.to_qasm2()
-        with pytest.raises(ValueError, match="measured"):
-            qc.compose(polypus.Circuit(2).x(0).x(1), qubits=[0, 1])
+        # The first gate fits and the second does not: neither is kept. (A gate
+        # after a measurement is no longer a failure; ADR 0011.)
+        with pytest.raises(ValueError, match="out of range"):
+            qc.compose(polypus.Circuit(2).x(0).x(1), qubits=[0, 2])
         assert qc.to_qasm2() == before
 
     def test_composing_a_circuit_mid_call_raises_runtime_error(self):

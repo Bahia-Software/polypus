@@ -44,43 +44,45 @@ fn compose_with_the_identity_map_keeps_measure_all_and_full_barriers() {
 }
 
 #[test]
-fn compose_rejects_a_gate_on_a_measured_target() {
+fn compose_of_a_gate_on_a_measured_target_is_dynamic() {
     let mut qc = Pc::new(2).measure(1, 0);
-    assert_eq!(
-        qc.try_compose(&Pc::new(1).x(0), &[1]),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 1 })
-    );
+    qc.try_compose(&Pc::new(1).x(0), &[1]).unwrap();
+    assert!(qc.is_dynamic());
 }
 
 #[test]
-fn compose_rejects_a_gate_on_a_qubit_other_measured_before_it() {
-    // Only a circuit assembled unchecked acts on a qubit it measured.
-    let measured_then_x = |first| Pc::from_parts_unchecked(1, 0, vec![first, G::X(0)]);
+fn compose_of_a_gate_on_a_qubit_other_measured_before_it_is_dynamic() {
+    let measured_then_x = |first| Pc::new(1).push(first).x(0);
     // A measurement, and a MeasureAll expanded onto a subregister.
     for first in [G::Measure { qubit: 0, cbit: 0 }, G::MeasureAll] {
         let mut qc = Pc::new(2);
-        assert_eq!(
-            qc.try_compose(&measured_then_x(first), &[1]),
-            Err(CircuitError::QubitAlreadyMeasured { qubit: 1 })
-        );
-        assert_eq!(qc, Pc::new(2));
-        // Nor is qubit 1 left marked as measured.
-        assert_eq!(qc.try_push(G::X(1)), Ok(()));
+        qc.try_compose(&measured_then_x(first), &[1]).unwrap();
+        assert!(qc.is_dynamic());
     }
     // A MeasureAll kept over the whole register.
-    assert_eq!(
-        Pc::new(1).try_compose(&measured_then_x(G::MeasureAll), &[0]),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
+    let mut qc = Pc::new(1);
+    qc.try_compose(&measured_then_x(G::MeasureAll), &[0])
+        .unwrap();
+    assert!(qc.is_dynamic());
 }
 
 #[test]
 fn failed_compose_leaves_the_circuit_unchanged() {
     let mut qc = Pc::new(3).h(0).measure(2, 0);
     let before = qc.clone();
-    assert!(qc
-        .try_compose(&Pc::new(2).rx(0, Param(4)).x(1), &[0, 2])
-        .is_err());
+    // The second instruction names one qubit twice.
+    let invalid = Pc::from_parts_unchecked(
+        2,
+        5,
+        vec![
+            G::Rx {
+                qubit: 0,
+                theta: Param(4),
+            },
+            G::Cx(1, 1),
+        ],
+    );
+    assert!(qc.try_compose(&invalid, &[0, 2]).is_err());
     assert_eq!(qc, before); // no gates, no num_params, no names
 }
 
