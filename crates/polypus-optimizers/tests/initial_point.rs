@@ -680,6 +680,17 @@ fn the_other_configuration_errors_are_reported_first() {
         );
     }
     let (oracle, _) = recorder(quadratic);
+    assert!(matches!(
+        AlgorithmPSO.optimize(AlgorithmPSOArgs {
+            population_size: 0,
+            ..pso_args(oracle, bad(), 1)
+        }),
+        Err(OptimizerError::InvalidConfig {
+            parameter: "population_size",
+            ..
+        })
+    ));
+    let (oracle, _) = recorder(quadratic);
     assert_eq!(
         AlgorithmPSO.optimize(AlgorithmPSOArgs {
             bounds: (1.0, 0.0),

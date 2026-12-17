@@ -21,7 +21,7 @@
 //! in debug).
 
 use polypus_circuit::{ConcreteCircuit, GateInstruction as G, GateParam::Fixed};
-use polypus_sim::{AngleRef, SimError, Simulator, StatevectorSimulator, MAX_QUBITS};
+use polypus_sim::{AngleRef, SimError, Simulator, StatevectorSimulator, MAX_CLBITS, MAX_QUBITS};
 use std::time::{Duration, Instant};
 
 /// Qubits for the long circuits. High enough that a single gate is expensive
@@ -234,4 +234,94 @@ fn adjoint_gradient_with_a_hook_that_never_cancels_matches_no_hook() {
         .adjoint_gradient(&circuit, &wrt, z0, None)
         .unwrap();
     assert_eq!(with_hook, without);
+}
+
+// ── Sampled runs (#438) ─────────────────────────────────────────────────────
+//
+// `run_and_sample_cancellable` is `run_and_sample` with this hook on its
+// simulation: the native backend's sampled calls stop through it.
+
+#[test]
+fn run_and_sample_cancellable_stops_when_asked() {
+    let circuit = nan_terminated_circuit(LONG);
+    let mut calls = 0usize;
+    let err = {
+        let mut cancel = || {
+            calls += 1;
+            true
+        };
+        sequential_sim()
+            .run_and_sample_cancellable(&circuit, 100, 7, Some(&mut cancel))
+            .unwrap_err()
+    };
+    // `Cancelled`, not `NonFiniteAmplitude`: the hook reached the simulation.
+    assert_eq!(err, SimError::Cancelled);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn run_and_sample_cancellable_refuses_a_wide_clbit_before_simulating() {
+    // A long run the hook would cancel, then a measurement into a classical
+    // bit the counts key cannot hold.
+    let mut gates = nan_terminated_circuit(LONG).gates().to_vec();
+    gates.push(G::Measure {
+        qubit: 0,
+        cbit: MAX_CLBITS,
+    });
+    let circuit = ConcreteCircuit::new_unchecked(N, gates);
+    let mut calls = 0usize;
+    let err = {
+        let mut cancel = || {
+            calls += 1;
+            true
+        };
+        sequential_sim()
+            .run_and_sample_cancellable(&circuit, 100, 7, Some(&mut cancel))
+            .unwrap_err()
+    };
+    // The error `run_and_sample` gives, before simulating: had the check come
+    // after, the run would have been cancelled first.
+    assert_eq!(
+        err,
+        SimError::ClbitOutOfRange {
+            cbit: MAX_CLBITS,
+            max: MAX_CLBITS,
+        }
+    );
+    assert_eq!(calls, 0, "the simulation started");
+}
+
+#[test]
+fn run_and_sample_cancellable_with_a_hook_that_never_cancels_samples_the_state() {
+    // Long enough for the hook to be polled; the poisoned gate dropped so the
+    // run completes, and every qubit measured into its own bit.
+    let mut gates = nan_terminated_circuit(SHORT).gates().to_vec();
+    gates.pop();
+    gates.push(G::MeasureAll);
+    let circuit = ConcreteCircuit::new_unchecked(N, gates);
+    let sim = sequential_sim();
+    let mut calls = 0usize;
+    let with_hook = {
+        let mut never = || {
+            calls += 1;
+            false
+        };
+        sim.run_and_sample_cancellable(&circuit, 500, 11, Some(&mut never))
+            .unwrap()
+    };
+    assert!(calls >= 1, "the hook was never polled");
+    // The independent route: evolve, then sample with the same seed.
+    let sv = sim.run(&circuit).unwrap();
+    assert_eq!(
+        with_hook,
+        polypus_sim::sample_projected(&circuit, &sv, 500, 11).unwrap()
+    );
+
+    // And a circuit whose counts are known: X on qubit 0, measured into bit 1.
+    let flip = ConcreteCircuit::new(1, vec![G::X(0), G::Measure { qubit: 0, cbit: 1 }]);
+    let mut never = || false;
+    let counts = sim
+        .run_and_sample_cancellable(&flip, 64, 3, Some(&mut never))
+        .unwrap();
+    assert_eq!(counts, std::collections::HashMap::from([(0b10, 64)]));
 }

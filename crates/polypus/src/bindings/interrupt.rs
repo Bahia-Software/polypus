@@ -1,10 +1,14 @@
-//! Ctrl+C during a run: the between-wave guard the entry points attach to
-//! their run token (docs/ENGINEERING.md §3).
+//! Ctrl+C during a run: the interrupt guard the entry points attach to their
+//! run token (docs/ENGINEERING.md §3).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::thread::ThreadId;
 
-/// Between-wave interrupt guard backed by CPython's pending-signal check, so a
-/// Ctrl+C (`SIGINT`) aborts a run at the next wave boundary.
+use pyo3::prelude::*;
+
+/// Interrupt guard backed by CPython's pending-signal check, so a Ctrl+C
+/// (`SIGINT`) aborts a run at the next wave boundary or, during a wave the
+/// planner watches (QMIO, or a long enough native one), in flight.
 ///
 /// The [`Planner`] is now pyo3-free (in `polypus-backend`): instead of calling
 /// `py.check_signals()` itself, it invokes the [`Interrupt`](crate::infrastructure::Interrupt)
@@ -22,6 +26,13 @@ use std::sync::Arc;
 /// error every other site reached while detached returns. The edge raises it as
 /// `KeyboardInterrupt`, the same class a Ctrl+C gets, since the run's result
 /// could never be handed back to Python (docs/ENGINEERING.md §3 and §9).
+///
+/// CPython runs signal handlers on Python's main thread only, so on any other
+/// thread `check_signals` is a no-op. The planner watches a wave in flight only
+/// where [`can_observe_on_current_thread`](crate::infrastructure::Interrupt::can_observe_on_current_thread)
+/// is `true`: a run on another thread (a worker, a daemon) makes no poll, and
+/// so no attach, while a wave runs — as before the planner watched waves. The
+/// poll between waves is made on every thread, as it always was.
 struct SignalInterrupt;
 
 impl crate::infrastructure::Interrupt for SignalInterrupt {
@@ -34,10 +45,51 @@ impl crate::infrastructure::Interrupt for SignalInterrupt {
             },
         )
     }
+
+    fn can_observe_on_current_thread(&self) -> bool {
+        on_python_main_thread()
+    }
 }
 
-/// A run token whose wave-boundary check honours a pending Ctrl+C, restoring the
-/// interruptibility the planner's former inline `check_signals` provided.
+/// The thread that is Python's main thread, recorded by [`record_main_thread`]
+/// when the module is initialised on it. Unset when it was initialised on
+/// another thread.
+static PYTHON_MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
+
+/// Record the current thread as Python's main thread, if it is: called, attached,
+/// from the module's initialisation, so the answer is known without attaching
+/// again. The main thread is `threading.main_thread()` (from Python 3.13 the
+/// interpreter's own main thread; before, the thread that first imported
+/// `threading`, which is the main thread unless a program imports it first
+/// elsewhere). A failure to tell leaves it unrecorded.
+pub(super) fn record_main_thread(py: Python<'_>) {
+    let main_ident = py
+        .import("threading")
+        .and_then(|threading| threading.call_method0("main_thread"))
+        .and_then(|main| main.getattr("ident"))
+        .and_then(|ident| ident.extract::<u64>());
+    let current_ident = py
+        .import("threading")
+        .and_then(|threading| threading.call_method0("get_ident"))
+        .and_then(|ident| ident.extract::<u64>());
+    if let (Ok(main), Ok(current)) = (main_ident, current_ident) {
+        if main == current {
+            let _ = PYTHON_MAIN_THREAD.set(std::thread::current().id());
+        }
+    }
+}
+
+/// Whether the current thread may see a signal: it is Python's main thread, or
+/// the main thread is unknown (the module was initialised elsewhere), in which
+/// case every thread is watched rather than none.
+fn on_python_main_thread() -> bool {
+    PYTHON_MAIN_THREAD
+        .get()
+        .is_none_or(|main| *main == std::thread::current().id())
+}
+
+/// A run token whose interrupt check honours a pending Ctrl+C, between waves and,
+/// on the main thread with a backend that opts in, during a wave.
 pub(super) fn interruptible_token() -> crate::infrastructure::CancelToken {
     crate::infrastructure::CancelToken::with_interrupt(Arc::new(SignalInterrupt))
 }
@@ -46,7 +98,6 @@ pub(super) fn interruptible_token() -> crate::infrastructure::CancelToken {
 mod tests {
     use super::*;
     use crate::bindings::circuit;
-    use pyo3::prelude::*;
 
     /// Set in the child process started by [`run_in_fresh_process`].
     const FRESH_PROCESS_ENV: &str = "POLYPUS_FRESH_PROCESS_CHILD";
@@ -73,6 +124,37 @@ mod tests {
             stdout.contains("1 passed"),
             "the child must actually run the test, not filter it out:\n{stdout}"
         );
+    }
+
+    /// The guard can see a Ctrl+C only on Python's main thread, so the planner
+    /// watches a wave in flight there and nowhere else (issue #438): another
+    /// thread's run makes no attach while a wave runs. Until the main thread is
+    /// recorded every thread is watched. Run in a fresh process, whose test
+    /// thread initializes the interpreter and so is its main thread.
+    #[test]
+    fn the_guard_watches_waves_on_the_python_main_thread_only() {
+        if std::env::var_os(FRESH_PROCESS_ENV).is_none() {
+            run_in_fresh_process(
+                "bindings::interrupt::tests::the_guard_watches_waves_on_the_python_main_thread_only",
+            );
+            return;
+        }
+        use crate::infrastructure::Interrupt;
+        let elsewhere = || {
+            std::thread::spawn(|| SignalInterrupt.can_observe_on_current_thread())
+                .join()
+                .expect("the probe thread does not panic")
+        };
+        assert!(SignalInterrupt.can_observe_on_current_thread());
+        assert!(elsewhere(), "an unknown main thread watches every thread");
+
+        Python::initialize();
+        Python::attach(record_main_thread);
+        assert!(
+            SignalInterrupt.can_observe_on_current_thread(),
+            "the main thread is watched"
+        );
+        assert!(!elsewhere(), "another thread is not watched");
     }
 
     /// Without an interpreter, both signal-polling hooks that run while

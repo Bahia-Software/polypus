@@ -172,8 +172,14 @@ impl Scheduler {
     /// [`CancelToken::cancel`] from wherever it likes; the planner observes the
     /// request at the next wave boundary and aborts the run with
     /// [`InfrastructureError::Cancelled`] (surfaced through the flow's own error
-    /// type). A wave is atomic, so cancellation stops the *next* wave from
-    /// launching — it never interrupts a wave mid-flight.
+    /// type). A wave in flight is stopped too when the planner watches it — the
+    /// backend opts in with
+    /// [`QuantumBackend::interrupts_mid_wave`] and the token carries an
+    /// [`Interrupt`](polypus_infrastructure::Interrupt) guard that can see an
+    /// interrupt from the calling thread — or when the backend opts into this
+    /// method's own watcher
+    /// ([`QuantumBackend::wants_cancel_watcher`]); otherwise cancellation stops
+    /// the *next* wave from launching and the wave in flight runs to its end.
     ///
     /// Monomorphic (`F: Flow`, never `dyn Flow`) so the flow keeps its own
     /// associated `Output`/`Error`. The GIL boundary (`detach`) is the

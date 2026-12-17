@@ -23,7 +23,10 @@ pub trait EvaluationOracle: Send + Sync {
 
     /// Evaluate a batch as [`evaluate_batch`](EvaluationOracle::evaluate_batch)
     /// does, but measure every circuit with `shots` shots instead of the
-    /// oracle's own.
+    /// oracle's own: per circuit on average for an oracle that splits a
+    /// candidate's shots across its circuits (the Pauli-sum oracle's
+    /// variance allocation in `polypus-evaluation`), which then spends
+    /// `shots` times its circuits per candidate.
     ///
     /// No optimizer calls it. A training run calls it once, after the
     /// optimizer has stopped, to re-evaluate the best candidates with more

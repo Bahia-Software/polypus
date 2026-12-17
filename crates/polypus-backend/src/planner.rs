@@ -18,10 +18,22 @@
 //! so a pending Ctrl+C aborts the run at the next wave boundary; a pure-Rust
 //! caller uses a guard-less token and the check is a no-op. This is what lets the
 //! planner live in a crate that never names PyO3.
+//!
+//! **Inside a wave.** When the backend can stop a call in flight and asks for
+//! this wave to be watched ([`QuantumBackend::interrupts_mid_wave`]), and the
+//! token carries a guard that can see an interrupt from the calling thread
+//! ([`Interrupt::can_observe_on_current_thread`]), the planner runs the wave's
+//! call on a scoped thread and keeps polling the token from the calling thread
+//! every 25 ms. On an interrupt or a cooperative cancel it calls
+//! [`QuantumBackend::cancel`], waits for the call to return, and ends the run
+//! with the same error it would have given between waves. In every other case
+//! the wave runs on the calling thread, as it always did. See
+//! `docs/adr/0010-planner-watches-interrupts-mid-wave.md`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use polypus_observable::CostObservable;
 
@@ -56,24 +68,49 @@ pub struct CircuitTask<'a> {
     pub shots: u32,
 }
 
-/// A host-runtime interrupt check run at each wave boundary.
+/// A host-runtime interrupt check run at each wave boundary and, for a backend
+/// that can stop a wave in flight, every 25 ms while a wave runs.
 ///
 /// The Polypus FFI edge supplies an implementation backed by `py.check_signals()`
 /// (so a pending Ctrl+C becomes an `Err` carrying the `KeyboardInterrupt`, boxed
 /// in [`BackendError::External`] and re-raised verbatim at the edge). Pure-Rust
 /// callers attach no guard, and the check is a no-op. This is the seam that keeps
 /// the planner — and this whole crate — free of PyO3.
+///
+/// While a wave is watched, [`poll`](Self::poll) is called from the thread that
+/// called the planner, never from the thread the wave runs on.
 pub trait Interrupt: Send + Sync {
-    /// Return `Err` to abort the run at this wave boundary.
+    /// Return `Err` to abort the run. An `Err` is final: the planner returns it,
+    /// even when the wave in flight then finishes successfully, since a signal
+    /// the check consumed cannot be seen again.
     fn poll(&self) -> Result<(), BackendError>;
+
+    /// Whether [`poll`](Self::poll), called from the current thread, can ever
+    /// return `Err`. The planner asks this on the thread that called it, before
+    /// a wave, and watches the wave (one scoped thread and a poll every 25 ms)
+    /// only when it is `true`: watching for an interrupt this thread can never
+    /// see would cost a thread and the polls for nothing.
+    ///
+    /// The default is `true`. The Polypus edge's guard answers `false` on any
+    /// thread but Python's main thread, where CPython never delivers a signal,
+    /// so `check_signals` there is a no-op. The between-wave poll does not
+    /// depend on this.
+    fn can_observe_on_current_thread(&self) -> bool {
+        true
+    }
 }
 
 /// Cooperative cancellation shared between the caller and a planner, plus an
 /// optional host [`Interrupt`] guard.
 ///
-/// A wave is atomic, so a set token stops the *next* wave from launching; it never
-/// interrupts a wave mid-flight. (Aborting a wave already in flight is a separate,
-/// out-of-band affordance — see [`QuantumBackend::cancel`].) Cheap to clone: an
+/// A set token stops the *next* wave from launching. It stops a wave already in
+/// flight only when that wave is watched: the backend asks for it with
+/// [`QuantumBackend::interrupts_mid_wave`] and the token carries a guard that
+/// can see an interrupt from the calling thread
+/// ([`Interrupt::can_observe_on_current_thread`]). The planner then calls
+/// [`QuantumBackend::cancel`] and returns [`InfrastructureError::Cancelled`].
+/// (A backend can also be aborted from outside the planner; see
+/// [`QuantumBackend::wants_cancel_watcher`].) Cheap to clone: an
 /// `Arc<AtomicBool>` and an `Option<Arc<dyn Interrupt>>`.
 #[derive(Clone, Default)]
 pub struct CancelToken {
@@ -92,7 +129,8 @@ impl CancelToken {
         }
     }
 
-    /// Request cancellation. Takes effect at the next wave boundary.
+    /// Request cancellation. Takes effect at the next wave boundary, or within
+    /// about 25 ms in a watched wave (see the type's documentation).
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -103,14 +141,140 @@ impl CancelToken {
     }
 
     /// Run the host interrupt check (a no-op when no guard is attached). Planners
-    /// call this at every wave boundary, after the cooperative-cancel check. A
-    /// pending interrupt is mapped to [`InfrastructureError::Backend`] so its boxed
+    /// call this at every wave boundary, after the cooperative-cancel check, and
+    /// every 25 ms from the calling thread while a watched wave runs. A pending
+    /// interrupt is mapped to [`InfrastructureError::Backend`] so its boxed
     /// original exception re-raises verbatim at the FFI edge.
     pub fn poll_interrupt(&self) -> Result<(), InfrastructureError> {
         if let Some(guard) = &self.interrupt {
             guard.poll().map_err(InfrastructureError::Backend)?;
         }
         Ok(())
+    }
+
+    /// Whether the wave of `tasks` on `backend` is watched from the calling
+    /// thread: this token carries a guard that can see an interrupt from this
+    /// thread, and the backend asks for that wave to be watched. Asked on the
+    /// calling thread; the backend is asked only for a guarded token.
+    fn watches_mid_wave(&self, backend: &dyn QuantumBackend, tasks: &[CircuitTask<'_>]) -> bool {
+        self.interrupt
+            .as_ref()
+            .is_some_and(|guard| guard.can_observe_on_current_thread())
+            && backend.interrupts_mid_wave(tasks)
+    }
+}
+
+/// How often the calling thread polls the token while a watched wave runs: the
+/// simulator's own floor between two calls of its cancellation hook, so an
+/// interrupt is acted on within about a frame.
+const WAVE_WATCH_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Make one wave's backend `call`, the wave of `tasks`, and map its error the
+/// way every planner does: a backend error while the token is cancelled is the
+/// cancellation, anything else is the backend's failure.
+///
+/// When the wave is watched ([`CancelToken::watches_mid_wave`]), `call` runs on a
+/// scoped thread while this thread polls the token every
+/// [`WAVE_WATCH_INTERVAL`]. On a cooperative cancel or an interrupt it calls
+/// [`QuantumBackend::cancel`] once, waits for `call` to return, and returns
+/// [`InfrastructureError::Cancelled`] or the guard's error; the backend's own
+/// result, an error included, is then only logged. A guard's error is returned
+/// even when `call` succeeded meanwhile: the signal it consumed cannot be seen
+/// again. The thread is joined before this returns, whatever the outcome, and
+/// a panic in `call` is resumed here unchanged.
+fn run_wave<T: Send>(
+    backend: &dyn QuantumBackend,
+    tasks: &[CircuitTask<'_>],
+    cancel: &CancelToken,
+    call: &(dyn Fn() -> Result<T, BackendError> + Sync),
+) -> Result<T, InfrastructureError> {
+    let outcome = if cancel.watches_mid_wave(backend, tasks) {
+        watch_wave(backend, cancel, call)?
+    } else {
+        call()
+    };
+    match outcome {
+        Ok(value) => Ok(value),
+        // A mid-wave cooperative cancel by someone else (the scheduler's watcher
+        // fired `QuantumBackend::cancel`, aborting a blocked call) surfaces as the
+        // backend erroring *while the token is set*. Report it as the
+        // cancellation it is, not as a raw backend failure — but do not let the
+        // original message vanish silently: log it, so a backend error that
+        // merely *coincided* with a cancel is still diagnosable.
+        Err(e) if cancel.is_cancelled() => {
+            log::warn!("backend error during cancellation, reporting as Cancelled: {e}");
+            Err(InfrastructureError::Cancelled)
+        }
+        Err(e) => Err(InfrastructureError::Backend(e)),
+    }
+}
+
+/// The watched half of [`run_wave`]: `Ok` with `call`'s result when nothing
+/// stopped the wave, `Err` with the reason when something did.
+fn watch_wave<T: Send>(
+    backend: &dyn QuantumBackend,
+    cancel: &CancelToken,
+    call: &(dyn Fn() -> Result<T, BackendError> + Sync),
+) -> Result<Result<T, BackendError>, InfrastructureError> {
+    let done = AtomicBool::new(false);
+    let watcher = std::thread::current();
+    let mut stop: Option<InfrastructureError> = None;
+    let joined = std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("polypus-wave".to_string())
+            .spawn_scoped(scope, || {
+                let result = call();
+                done.store(true, Ordering::Release);
+                // Wake the watcher now rather than at its next poll, so a short
+                // wave does not pay the interval.
+                watcher.unpark();
+                result
+            });
+        let worker = match worker {
+            Ok(worker) => worker,
+            // The OS refused a thread (resource exhaustion): run the wave
+            // here, as an unwatched wave always runs, rather than fail the run.
+            Err(e) => {
+                log::warn!(
+                    "could not start a thread to watch a wave from ({e}); running it unwatched, \
+                     so an interrupt is seen only once it returns"
+                );
+                return Ok(call());
+            }
+        };
+        // `done` is the worker's own signal; `is_finished` also ends the wait
+        // when `call` panicked and never set it.
+        let running = || !done.load(Ordering::Acquire) && !worker.is_finished();
+        while running() {
+            std::thread::park_timeout(WAVE_WATCH_INTERVAL);
+            if stop.is_none() && running() {
+                // Never set the cooperative flag on an interrupt: a backend error
+                // seen while it is set is reported as `Cancelled`, which would
+                // hide the interrupt's own error.
+                stop = if cancel.is_cancelled() {
+                    Some(InfrastructureError::Cancelled)
+                } else {
+                    cancel.poll_interrupt().err()
+                };
+                if stop.is_some() {
+                    backend.cancel();
+                }
+            }
+        }
+        worker.join()
+    });
+    let result = match joined {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    match stop {
+        None => Ok(result),
+        Some(reason) => {
+            if let Err(e) = &result {
+                log::warn!("backend error after the wave was stopped, reporting the stop: {e}");
+            }
+            Err(reason)
+        }
     }
 }
 
@@ -180,8 +344,9 @@ pub trait Planner: Send + Sync {
     }
 
     /// Run every task and return merged counts, one per task, in input order.
-    /// Owns the wave loop, the concurrency cap, the between-wave cancellation /
-    /// interrupt check and, if shots are split, the C-3 merge.
+    /// Owns the wave loop, the concurrency cap, the cancellation / interrupt
+    /// check (between waves, and inside a watched wave) and, if shots are split,
+    /// the C-3 merge.
     fn execute(
         &self,
         backend: &dyn QuantumBackend,
@@ -223,9 +388,10 @@ pub trait Planner: Send + Sync {
     }
 }
 
-/// Runs the tasks in sequential, atomic waves of `≤ max_concurrency` circuits,
-/// one `run_circuits` call per wave, merging in input order — the default planner
-/// for every backend.
+/// Runs the tasks in sequential waves of `≤ max_concurrency` circuits, one
+/// `run_circuits` call per wave, merging in input order — the default planner
+/// for every backend. A wave runs to its end unless it is watched (see
+/// [`CancelToken`]), in which case an interrupt or a cancellation stops it.
 pub struct SequentialPlanner;
 
 impl Planner for SequentialPlanner {
@@ -274,20 +440,9 @@ impl Planner for SequentialPlanner {
             let circuits: Vec<BoundCircuit> = chunk.iter().map(|t| t.circuit.duplicate()).collect();
             let mut cfg = params.clone();
             cfg.shots = shots;
-            let counts = match backend.run_circuits(&circuits, &cfg) {
-                Ok(counts) => counts,
-                // A mid-wave cooperative cancel (the watcher fired
-                // `QuantumBackend::cancel`, aborting a blocked call) surfaces as the
-                // backend erroring *while the token is set*. Report it as the
-                // cancellation it is, not as a raw backend failure — but do not let
-                // the original message vanish silently: log it, so a backend error
-                // that merely *coincided* with a cancel is still diagnosable.
-                Err(e) if cancel.is_cancelled() => {
-                    log::warn!("backend error during cancellation, reporting as Cancelled: {e}");
-                    return Err(InfrastructureError::Cancelled);
-                }
-                Err(e) => return Err(InfrastructureError::Backend(e)),
-            };
+            let counts = run_wave(backend, chunk, cancel, &|| {
+                backend.run_circuits(&circuits, &cfg)
+            })?;
             validate_run_results(&counts, chunk.len(), shots)
                 .map_err(InfrastructureError::Backend)?;
             // Honour a pending interrupt/Ctrl+C after each wave's run.
@@ -304,7 +459,8 @@ impl Planner for SequentialPlanner {
 /// unmerged (a replica apportioned zero shots, when `shots < n_qpus`, is an empty
 /// map). The replicas run in waves of `≤ max_concurrency` (QMIO: 1,
 /// CUNQA: `n_qpus`), with a between-wave interrupt check so a distributed-shots run
-/// stays interruptible on slow/real hardware, just like [`SequentialPlanner`].
+/// stays interruptible on slow/real hardware, and the same watching of a wave in
+/// flight, just like [`SequentialPlanner`].
 /// Opt-in; the `polypus` edge selects it for a single-circuit run with `n_qpus > 1`.
 ///
 /// The replica count travels on the planner itself (`n_qpus`), not on the per-call
@@ -390,17 +546,11 @@ impl Planner for ShotDistributingPlanner {
             if cancel.is_cancelled() {
                 return Err(InfrastructureError::Cancelled);
             }
-            let counts_vec = match backend.run_shots_distributed(task.circuit, chunk, params) {
-                Ok(counts) => counts,
-                // Same mid-wave cooperative-cancel translation as SequentialPlanner:
-                // an aborted blocked call while the token is set is a cancellation,
-                // and the original error is logged so nothing is lost silently.
-                Err(e) if cancel.is_cancelled() => {
-                    log::warn!("backend error during cancellation, reporting as Cancelled: {e}");
-                    return Err(InfrastructureError::Cancelled);
-                }
-                Err(e) => return Err(InfrastructureError::Backend(e)),
-            };
+            // The same wave call as SequentialPlanner's: watched when the backend
+            // and the token allow it, with the same error mapping either way.
+            let counts_vec = run_wave(backend, tasks, cancel, &|| {
+                backend.run_shots_distributed(task.circuit, chunk, params)
+            })?;
             // One map per replica is what makes the result a per-replica breakdown;
             // a backend returning any other number would silently misalign it.
             if counts_vec.len() != chunk.len() {
@@ -1106,6 +1256,465 @@ mod tests {
             err,
             InfrastructureError::Backend(BackendError::External(_))
         ));
+    }
+
+    // ----------------------------------------------------------------------
+    // Watching a wave in flight (issue #438)
+    // ----------------------------------------------------------------------
+
+    /// How long [`MidWave`] blocks at most before giving up on its own, so a
+    /// planner that never calls `cancel()` makes a test fail instead of hang.
+    const BLOCK_CAP: Duration = Duration::from_secs(10);
+
+    /// What [`MidWave`]'s calls do.
+    #[derive(Clone, Copy)]
+    enum Behaviour {
+        /// Block until `cancel()` (then `Aborted`) or [`BLOCK_CAP`] (then a
+        /// provider error).
+        BlockUntilCancelled,
+        /// Sleep this long, then succeed.
+        SucceedAfter(Duration),
+        /// Succeed at once.
+        Instant,
+        /// Panic.
+        Panic,
+    }
+
+    /// A backend that opts into mid-wave watching (or not), counts its
+    /// `cancel()` calls and records the thread every call ran on.
+    struct MidWave {
+        opt_in: bool,
+        behaviour: Behaviour,
+        cancelled: std::sync::Mutex<bool>,
+        wake: std::sync::Condvar,
+        cancel_calls: std::sync::atomic::AtomicUsize,
+        threads: Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl MidWave {
+        fn new(opt_in: bool, behaviour: Behaviour) -> Self {
+            Self {
+                opt_in,
+                behaviour,
+                cancelled: std::sync::Mutex::new(false),
+                wake: std::sync::Condvar::new(),
+                cancel_calls: std::sync::atomic::AtomicUsize::new(0),
+                threads: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn cancel_calls(&self) -> usize {
+            self.cancel_calls.load(Ordering::SeqCst)
+        }
+
+        fn threads(&self) -> Vec<std::thread::ThreadId> {
+            self.threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+
+        fn call(
+            &self,
+            maps: usize,
+            shots: impl Fn(usize) -> u32,
+        ) -> Result<Vec<Counts>, BackendError> {
+            self.threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(std::thread::current().id());
+            match self.behaviour {
+                Behaviour::BlockUntilCancelled => {
+                    let guard = self.cancelled.lock().unwrap_or_else(|p| p.into_inner());
+                    let (guard, _) = self
+                        .wake
+                        .wait_timeout_while(guard, BLOCK_CAP, |cancelled| !*cancelled)
+                        .unwrap_or_else(|p| p.into_inner());
+                    return Err(if *guard {
+                        BackendError::Aborted("cancelled mid-call".to_string())
+                    } else {
+                        BackendError::Cunqa("never cancelled".to_string())
+                    });
+                }
+                Behaviour::SucceedAfter(pause) => std::thread::sleep(pause),
+                Behaviour::Instant => {}
+                Behaviour::Panic => panic!("the backend panicked mid-wave"),
+            }
+            Ok((0..maps)
+                .map(|i| HashMap::from([("0".to_string(), u64::from(shots(i)))]))
+                .collect())
+        }
+    }
+
+    impl QuantumBackend for MidWave {
+        fn run_circuits(
+            &self,
+            qcs: &[BoundCircuit],
+            params: &RunParams,
+        ) -> Result<Vec<Counts>, BackendError> {
+            self.call(qcs.len(), |_| params.shots)
+        }
+
+        fn run_shots_distributed(
+            &self,
+            _qc: &BoundCircuit,
+            shot_batches: &[u32],
+            _params: &RunParams,
+        ) -> Result<Vec<Counts>, BackendError> {
+            self.call(shot_batches.len(), |i| shot_batches[i])
+        }
+
+        fn cancel(&self) {
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            *self.cancelled.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            self.wake.notify_all();
+        }
+
+        fn interrupts_mid_wave(&self, _tasks: &[CircuitTask<'_>]) -> bool {
+            self.opt_in
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            // One circuit per wave, so a batch of n tasks is n waves.
+            BackendCapabilities {
+                max_concurrency: 1,
+                supports_shot_distribution: true,
+            }
+        }
+    }
+
+    /// The error a [`Signal`] guard returns, recognisable by downcast.
+    #[derive(Debug)]
+    struct Marker;
+    impl std::fmt::Display for Marker {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("simulated Ctrl+C")
+        }
+    }
+    impl std::error::Error for Marker {}
+
+    /// An interrupt guard. `fires` decides whether a poll reports a pending
+    /// signal; a fired signal is consumed, as CPython consumes one, so only the
+    /// first poll that fires returns `Err`. `observable` answers
+    /// `can_observe_on_current_thread`.
+    struct Signal {
+        fires: bool,
+        observable: bool,
+        consumed: AtomicBool,
+    }
+
+    impl Signal {
+        fn token(fires: bool, observable: bool) -> CancelToken {
+            CancelToken::with_interrupt(Arc::new(Signal {
+                fires,
+                observable,
+                consumed: AtomicBool::new(false),
+            }))
+        }
+    }
+
+    impl Interrupt for Signal {
+        fn poll(&self) -> Result<(), BackendError> {
+            if self.fires && !self.consumed.swap(true, Ordering::SeqCst) {
+                Err(BackendError::External(Box::new(Marker)))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn can_observe_on_current_thread(&self) -> bool {
+            self.observable
+        }
+    }
+
+    fn is_the_signal(err: &InfrastructureError) -> bool {
+        matches!(err, InfrastructureError::Backend(BackendError::External(boxed))
+            if boxed.downcast_ref::<Marker>().is_some())
+    }
+
+    /// Criterion 1: a guard that fires while an opted-in wave is in flight makes
+    /// the planner call `cancel()` once, wait for the call and return the
+    /// guard's own error — not `Cancelled`, not the backend's `Aborted`. Without
+    /// the watching, the call blocks until its 10 s cap and the planner returns
+    /// the backend's error.
+    #[test]
+    fn an_interrupt_mid_wave_cancels_the_backend_and_returns_the_guards_error() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let backend = MidWave::new(true, Behaviour::BlockUntilCancelled);
+        let started = std::time::Instant::now();
+        let err = SequentialPlanner
+            .execute(
+                &backend,
+                &one_task(&circuit, 8),
+                &params(8),
+                &Signal::token(true, true),
+            )
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{err:?}");
+        assert!(is_the_signal(&err), "got {err:?}");
+        assert_eq!(backend.cancel_calls(), 1);
+    }
+
+    /// Criterion 1 on the shot-distributing planner's waves.
+    #[test]
+    fn an_interrupt_mid_wave_stops_a_shot_distributed_wave_too() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let backend = MidWave::new(true, Behaviour::BlockUntilCancelled);
+        let started = std::time::Instant::now();
+        let err = ShotDistributingPlanner::new(4)
+            .execute_replicas(
+                &backend,
+                &one_task(&circuit, 8),
+                &params(8),
+                &Signal::token(true, true),
+            )
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{err:?}");
+        assert!(is_the_signal(&err), "got {err:?}");
+        assert_eq!(backend.cancel_calls(), 1);
+    }
+
+    /// Criterion 2: the signal a mid-wave poll consumed is returned even when the
+    /// wave then finishes successfully — the guard will not report it again.
+    /// The wave takes ~500 ms, so the first poll (~25 ms) fires inside it even
+    /// on a loaded runner.
+    ///
+    /// Its first assertion does not discriminate against the code before #438,
+    /// which polled only after the wave and so returned the signal too (only
+    /// the `cancel()` count tells them apart); it pins criterion 2 against a
+    /// watcher that would drop a consumed signal when the wave succeeds (the
+    /// between-wave poll would then find nothing and the run would succeed).
+    #[test]
+    fn a_consumed_signal_wins_even_if_the_wave_then_succeeds() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let backend = MidWave::new(true, Behaviour::SucceedAfter(Duration::from_millis(500)));
+        let err = SequentialPlanner
+            .execute(
+                &backend,
+                &one_task(&circuit, 8),
+                &params(8),
+                &Signal::token(true, true),
+            )
+            .unwrap_err();
+        assert!(is_the_signal(&err), "got {err:?}");
+        assert_eq!(backend.cancel_calls(), 1);
+    }
+
+    /// A cooperative cancel from another thread while an opted-in wave is in
+    /// flight calls `cancel()` and ends the run as `Cancelled`, promptly. The
+    /// token's guard never fires; it is there because only a guarded token is
+    /// watched. Without the watching the call blocks until its 10 s cap.
+    #[test]
+    fn a_cooperative_cancel_mid_wave_cancels_the_backend() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let backend = MidWave::new(true, Behaviour::BlockUntilCancelled);
+        let token = Signal::token(false, true);
+        let canceller = {
+            let token = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                token.cancel();
+            })
+        };
+        let started = std::time::Instant::now();
+        let err = SequentialPlanner
+            .execute(&backend, &one_task(&circuit, 8), &params(8), &token)
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{err:?} after {elapsed:?}"
+        );
+        assert!(matches!(err, InfrastructureError::Cancelled), "got {err:?}");
+        assert_eq!(backend.cancel_calls(), 1);
+    }
+
+    /// Criterion 5: a wave leaves the calling thread only when the backend opts
+    /// in, the token has a guard and the guard can see an interrupt from the
+    /// calling thread; otherwise it runs on the calling thread, as before.
+    #[test]
+    fn a_wave_runs_on_its_own_thread_only_when_it_is_watched() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let caller = std::thread::current().id();
+        let wave_thread = |opt_in: bool, token: CancelToken| {
+            let backend = MidWave::new(opt_in, Behaviour::Instant);
+            SequentialPlanner
+                .execute(&backend, &one_task(&circuit, 8), &params(8), &token)
+                .expect("an instant wave succeeds");
+            ShotDistributingPlanner::new(2)
+                .execute(&backend, &one_task(&circuit, 8), &params(8), &token)
+                .expect("an instant wave succeeds");
+            let threads = backend.threads();
+            assert_eq!(threads.len(), 3, "one sequential wave, two replica waves");
+            threads
+        };
+        assert!(wave_thread(true, Signal::token(false, true))
+            .iter()
+            .all(|&t| t != caller));
+        // The backend does not opt in.
+        assert!(wave_thread(false, Signal::token(false, true))
+            .iter()
+            .all(|&t| t == caller));
+        // A token without a guard.
+        assert!(wave_thread(true, CancelToken::default())
+            .iter()
+            .all(|&t| t == caller));
+        // A guard that cannot see an interrupt from this thread.
+        assert!(wave_thread(true, Signal::token(false, false))
+            .iter()
+            .all(|&t| t == caller));
+    }
+
+    /// The backend decides per wave, from that wave's tasks: asked once per
+    /// wave with exactly its tasks, a wave it asks for runs on its own thread
+    /// and one it does not runs on the calling thread. A guard-less token never
+    /// asks it.
+    #[test]
+    fn the_backend_decides_per_wave_from_that_waves_tasks() {
+        /// Asks to be watched for waves of two tasks or more; waves of two.
+        struct BigWavesOnly {
+            asked: Mutex<Vec<usize>>,
+            ran_on: Mutex<Vec<(usize, std::thread::ThreadId)>>,
+        }
+        impl QuantumBackend for BigWavesOnly {
+            fn run_circuits(
+                &self,
+                qcs: &[BoundCircuit],
+                params: &RunParams,
+            ) -> Result<Vec<Counts>, BackendError> {
+                self.ran_on
+                    .lock()
+                    .unwrap()
+                    .push((qcs.len(), std::thread::current().id()));
+                Ok(qcs
+                    .iter()
+                    .map(|_| HashMap::from([("0".to_string(), u64::from(params.shots))]))
+                    .collect())
+            }
+            fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
+                self.asked.lock().unwrap().push(tasks.len());
+                tasks.len() >= 2
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    max_concurrency: 2,
+                    supports_shot_distribution: true,
+                }
+            }
+        }
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let tasks: Vec<CircuitTask<'_>> = (0..5)
+            .map(|_| CircuitTask {
+                circuit: &circuit,
+                shots: 8,
+            })
+            .collect();
+        let caller = std::thread::current().id();
+        let backend = BigWavesOnly {
+            asked: Mutex::new(Vec::new()),
+            ran_on: Mutex::new(Vec::new()),
+        };
+        SequentialPlanner
+            .execute(&backend, &tasks, &params(8), &Signal::token(false, true))
+            .unwrap();
+        assert_eq!(*backend.asked.lock().unwrap(), vec![2, 2, 1]);
+        let ran_on = backend.ran_on.lock().unwrap().clone();
+        assert_eq!(ran_on.len(), 3);
+        assert!(ran_on[..2].iter().all(|&(n, t)| n == 2 && t != caller));
+        assert_eq!(ran_on[2], (1, caller));
+
+        // Without a guard there is nothing to watch for: never asked.
+        let unguarded = BigWavesOnly {
+            asked: Mutex::new(Vec::new()),
+            ran_on: Mutex::new(Vec::new()),
+        };
+        SequentialPlanner
+            .execute(&unguarded, &tasks, &params(8), &CancelToken::default())
+            .unwrap();
+        assert!(unguarded.asked.lock().unwrap().is_empty());
+        assert!(unguarded
+            .ran_on
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(_, t)| t == caller));
+    }
+
+    /// Criterion 6: the worker wakes the calling thread as it ends, so a short
+    /// watched wave does not wait out the 25 ms poll interval. Twenty instant
+    /// waves (one task each) take well under 20 × 25 ms = 500 ms.
+    ///
+    /// The code before #438 has no thread and passes this trivially; it is a
+    /// test of the watcher's wake-up, which fails if the worker's `unpark` is
+    /// removed.
+    #[test]
+    fn short_watched_waves_do_not_wait_for_the_poll_interval() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let tasks: Vec<CircuitTask<'_>> = (0..20)
+            .map(|_| CircuitTask {
+                circuit: &circuit,
+                shots: 8,
+            })
+            .collect();
+        let backend = MidWave::new(true, Behaviour::Instant);
+        let started = std::time::Instant::now();
+        let out = SequentialPlanner
+            .execute(&backend, &tasks, &params(8), &Signal::token(false, true))
+            .expect("twenty instant waves succeed");
+        let elapsed = started.elapsed();
+        assert_eq!(out.len(), 20);
+        assert_eq!(backend.threads().len(), 20, "one wave per task");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "20 short watched waves took {elapsed:?}"
+        );
+    }
+
+    /// Criterion 6: a panic in a watched wave reaches the caller as the same
+    /// panic — not as an `Err`, not as a hang — with its own payload. The run
+    /// is made on a thread of its own so that a hang fails the test after 10 s
+    /// instead of hanging it.
+    #[test]
+    fn a_panic_in_a_watched_wave_propagates_to_the_caller() {
+        let backend = Arc::new(MidWave::new(true, Behaviour::Panic));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let caller = {
+            let backend = Arc::clone(&backend);
+            std::thread::spawn(move || {
+                let circuit = BoundCircuit::Qasm2(String::new());
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    SequentialPlanner.execute(
+                        backend.as_ref(),
+                        &one_task(&circuit, 8),
+                        &params(8),
+                        &Signal::token(false, true),
+                    )
+                }));
+                let caller = std::thread::current().id();
+                let _ = sender.send((
+                    outcome
+                        .map_err(|payload| payload.downcast_ref::<&str>().map(|m| m.to_string())),
+                    caller,
+                ));
+            })
+        };
+        let (outcome, caller_id) = receiver
+            .recv_timeout(BLOCK_CAP)
+            .expect("a panicking watched wave must not hang its caller");
+        caller
+            .join()
+            .expect("the panic was caught on the calling thread");
+        match outcome {
+            Err(message) => {
+                assert_eq!(message.as_deref(), Some("the backend panicked mid-wave"))
+            }
+            Ok(result) => panic!("expected a panic, got {result:?}"),
+        }
+        assert!(
+            backend.threads().iter().all(|&t| t != caller_id),
+            "the wave must have run on its own thread"
+        );
     }
 
     /// A minimal backend for the tests that only need `execute` to reach (or skip)

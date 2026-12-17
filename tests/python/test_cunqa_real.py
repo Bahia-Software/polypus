@@ -27,7 +27,7 @@ What it checks, with the native backend as the reference for the keys:
   own converter, agrees with a run.
 
 Record the CUNQA version and the output in the PR when you run it. Passed on
-CUNQA 3.0.0 with Qiskit 2.5.2 (#253, #304).
+CUNQA 3.0.0 with Qiskit 2.5.2 (#253, #304, #635).
 """
 
 import os

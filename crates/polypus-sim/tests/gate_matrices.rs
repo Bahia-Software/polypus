@@ -857,6 +857,25 @@ fn every_instruction_is_supported() {
         let mut sv = Statevector::new(5).unwrap();
         assert_eq!(sv.apply(gate), Ok(()), "{gate:?}");
     }
+    // The dynamic kinds have no single-statevector meaning: a typed error,
+    // never a no-op (ADR 0011).
+    for gate in [
+        G::Reset(0),
+        G::IfBit {
+            cbit: 0,
+            gate: Box::new(G::X(0)),
+        },
+    ] {
+        seen[gate.kind_index()] = true;
+        let mut sv = Statevector::new(5).unwrap();
+        assert!(
+            matches!(
+                sv.apply(&gate),
+                Err(polypus_sim::SimError::UnsupportedInstruction { .. })
+            ),
+            "{gate:?}"
+        );
+    }
     let missing: Vec<usize> = (0..G::KINDS).filter(|&k| !seen[k]).collect();
     assert!(
         missing.is_empty(),

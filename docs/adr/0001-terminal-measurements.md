@@ -1,7 +1,7 @@
 # ADR 0001 — Terminal measurement model
 
-- **Status:** Accepted (2026-07)
-- **Contract:** [C-4 · Measurement placement](../CONTRACTS.md#c-4--measurement-placement-terminal-measurements)
+- **Status:** Superseded by [0011](0011-dynamic-circuits.md) (2026-12)
+- **Contract:** [C-4 · Dynamic circuits](../CONTRACTS.md#c-4--dynamic-circuits)
 - **Supersedes:** —
 
 ## Context

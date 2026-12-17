@@ -3,11 +3,16 @@
 
 use std::time::Instant;
 
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyDict, PyModule};
+use pyo3::types::{IntoPyDict, PyDict};
 
+use super::backend_config::{checked_dimensions, checked_seed};
 use super::callback::validate_callback;
-use super::extract::{extract_cost_observable, extract_labels, extract_supervised_objective};
+use super::extract::{
+    extract_cost_observable, extract_labels, extract_supervised_objective, non_finite_feature,
+    real_arg, RealReader, UnsignedArg,
+};
 use super::interrupt::interruptible_token;
 use super::observable::SampleCost;
 use super::optimizer::{
@@ -20,6 +25,7 @@ use super::results::{counts_to_pylist, finish_optimization, log_training_start, 
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
 use super::{python_log, qml};
 use crate::evaluation::{OracleErrorSlot, QmlObjective, QmlOracleFactory, QmlSource};
+use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::{BoundCircuit, Counts, InfrastructureError};
 use crate::orchestration::{RunCircuitFlow, TrainFlow};
@@ -49,11 +55,23 @@ fn compose_qml_template<'py>(
 /// Bind each row of `rows` by name to the feature-map parameters of `template`,
 /// one circuit per row. The binding is partial: the ansatz parameters stay free.
 ///
-/// A row whose length differs from `len(feature_map.parameters)` is a
-/// `ValueError` naming `rows_name` and the 0-based row (contract C-8); zipping
-/// would otherwise drop extra features or leave some unbound. A Qiskit exception
-/// from binding a row (a value Qiskit rejects, such as a complex number) is
-/// raised as `polypus.EvaluationError`, chaining the original (issue #218).
+/// Every row is checked before any is bound (contract C-8), each in turn: a row
+/// whose length differs from `len(feature_map.parameters)` is a `ValueError`
+/// naming `rows_name` and the 0-based row, since zipping would otherwise drop
+/// extra features or leave some unbound; the values the row yields when
+/// iterated are counted too, reading at most one more than the feature map
+/// expects (so an endless row is refused as well), so a `__len__` that
+/// disagrees with them is the same `ValueError`; then a complex value, whatever
+/// its imaginary part, is the `TypeError` of [`RealReader`] naming it as
+/// `rows_name[r][c]`; then a value that reads as a float but is not finite is a
+/// `ValueError` naming it the same way. `rows` is iterated once and each row's
+/// values are read once, so what is checked is what is bound, and a generator
+/// of rows is fine. The values reach Qiskit as they are: one that does not read
+/// as a float (a `str`, an unbound `ParameterExpression`, an `int` too large for
+/// one: `float()` raises `TypeError`, `ValueError` or `OverflowError`) is left to
+/// Qiskit, and any other exception its `__float__` raises propagates unchanged.
+/// A Qiskit exception from binding a row (a value a gate refuses) is raised as
+/// `polypus.EvaluationError`, chaining the original (issue #218).
 fn bind_feature_rows<'py>(
     template: &Bound<'py, PyAny>,
     feature_map: &Bound<'py, PyAny>,
@@ -61,33 +79,79 @@ fn bind_feature_rows<'py>(
     rows_name: &str,
 ) -> PyResult<Vec<Py<PyAny>>> {
     let py = template.py();
-    let fm_params = feature_map.getattr("parameters")?;
-    let builtins = PyModule::import(py, "builtins")?;
-    let fm_params_list = builtins.call_method1("list", (&fm_params,))?;
-    let kwargs_assign = [("inplace", false)].into_py_dict(py)?;
-    let fm_len = fm_params_list.len()?;
-    let mut circuits: Vec<Py<PyAny>> = Vec::new();
+    let fm_params: Vec<Bound<'py, PyAny>> = feature_map
+        .getattr("parameters")?
+        .try_iter()?
+        .collect::<PyResult<_>>()?;
+    let fm_len = fm_params.len();
+    let reader = RealReader::new(py)?;
+    let wrong_width = |row_idx: usize, features: &dyn std::fmt::Display| {
+        crate::exceptions::configuration_error(format!(
+            "{rows_name} row {row_idx} has {features} features, but feature_map expects \
+             {fm_len} (len(feature_map.parameters))"
+        ))
+    };
+    let mut checked_rows: Vec<Vec<Bound<'py, PyAny>>> = Vec::new();
     for (row_idx, row_result) in rows.try_iter()?.enumerate() {
         let row = row_result?;
         let row_len = row.len()?;
         if row_len != fm_len {
-            return Err(crate::exceptions::configuration_error(format!(
-                "{rows_name} row {row_idx} has {row_len} features, but feature_map expects \
-                 {fm_len} (len(feature_map.parameters))"
-            )));
+            return Err(wrong_width(row_idx, &row_len));
         }
-        let param_dict = PyDict::new(py);
-        for (param, val) in fm_params_list.try_iter()?.zip(row.try_iter()?) {
-            param_dict.set_item(param?, val?)?;
+        // A `__len__` that disagrees with what the row yields. One value more
+        // than expected is enough to tell, and reading no further keeps an
+        // endless row from hanging or exhausting memory.
+        let values: Vec<Bound<'py, PyAny>> =
+            row.try_iter()?.take(fm_len + 1).collect::<PyResult<_>>()?;
+        if values.len() > fm_len {
+            return Err(wrong_width(row_idx, &format_args!("more than {fm_len}")));
         }
-        circuits.push(
-            template
+        if values.len() < fm_len {
+            return Err(wrong_width(row_idx, &values.len()));
+        }
+        for (col, value) in values.iter().enumerate() {
+            reader.refuse_complex(value, || format!("{rows_name}[{row_idx}][{col}]"))?;
+        }
+        for (col, value) in values.iter().enumerate() {
+            let number = match value.extract::<f64>() {
+                Ok(number) => number,
+                // A value that does not read as a float is Qiskit's to judge.
+                Err(err) if is_not_a_float(py, &err) => continue,
+                // Anything else a custom `__float__` raises is the caller's.
+                Err(err) => return Err(err),
+            };
+            if !number.is_finite() {
+                return Err(crate::exceptions::configuration_error(non_finite_feature(
+                    format_args!("{rows_name}[{row_idx}][{col}]"),
+                    number,
+                )));
+            }
+        }
+        checked_rows.push(values);
+    }
+    let kwargs_assign = [("inplace", false)].into_py_dict(py)?;
+    checked_rows
+        .into_iter()
+        .map(|values| {
+            let param_dict = PyDict::new(py);
+            for (param, value) in fm_params.iter().zip(values) {
+                param_dict.set_item(param, value)?;
+            }
+            Ok(template
                 .call_method("assign_parameters", (&param_dict,), Some(&kwargs_assign))
                 .map_err(crate::exceptions::qiskit_error_to_evaluation_error)?
-                .unbind(),
-        );
-    }
-    Ok(circuits)
+                .unbind())
+        })
+        .collect()
+}
+
+/// Whether `err`, raised by `float()` on a feature value, means only that the
+/// value is not a float: `TypeError` (no `__float__`, or an unbound
+/// `ParameterExpression`), `ValueError` or `OverflowError` (an `int` too large).
+fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
+    err.is_instance_of::<PyTypeError>(py)
+        || err.is_instance_of::<PyValueError>(py)
+        || err.is_instance_of::<PyOverflowError>(py)
 }
 
 /// QML entry point: train a data-encoding VQC where `feature_map` encodes each
@@ -101,6 +165,11 @@ fn bind_feature_rows<'py>(
 ///    every candidate parameter vector θ the optimizer binds θ to all training
 ///    circuits, runs them, and averages the per-sample values into a single
 ///    fitness value (maximised).
+///
+/// Each row of `x_train` has exactly `len(feature_map.parameters)` values,
+/// each a real, finite number: a complex value (whatever its imaginary part) is
+/// a `TypeError` and a `NaN`/`inf` a `ValueError`, both naming
+/// `x_train[r][c]`, checked for every row before any is bound (contract C-8).
 ///
 /// # Labels (`y_train`)
 ///
@@ -138,8 +207,9 @@ fn bind_feature_rows<'py>(
 ///
 /// `initial_point` (keyword-only, default `None`) starts the search from a
 /// given point of the ansatz weights, as in [`train`]: `dimensions` finite
-/// numbers, otherwise `ValueError` before anything runs. `polypus.External`
-/// refuses it, as in [`train`].
+/// numbers, otherwise `ValueError` before anything runs (a complex one is a
+/// `TypeError`, as in [`train`]). `polypus.External` refuses it, as in
+/// [`train`].
 ///
 /// With `method=polypus.Rotosolve(...)`, every ansatz parameter must be the
 /// angle of exactly one single-Pauli rotation, as `±θ + c`; the feature map's
@@ -165,6 +235,11 @@ fn bind_feature_rows<'py>(
 /// `nodes` and `cores_per_qpu` size the SLURM allocation and are consumed only
 /// by `infrastructure="cunqa"`; `local`/`qmio` accept but ignore them. For
 /// `cunqa` both must be `>= 1` (a zero is meaningless to SLURM and rejected).
+/// `shots`, `n_qpus`, `dimensions`, `nodes`, `cores_per_qpu` and `seed` are
+/// integers (contract C-11): a negative one, or one above 4294967295 (2⁶⁴ − 1
+/// for `seed`), raises `polypus.ConfigurationError` naming it, before anything
+/// runs, and a `bool` or another type `TypeError`. A NumPy integer is the
+/// integer it holds.
 /// `walltime` (default `"10:00:00"`) is the SLURM walltime of the CUNQA QPUs,
 /// also `cunqa` only: `"HH:MM:SS"` (hours may exceed 24, e.g. `"48:00:00"`;
 /// `D-HH:MM:SS` is rejected), otherwise `ValueError` before any QPU is requested.
@@ -214,23 +289,23 @@ pub fn qml_train<'py>(
     ansatz: Bound<'py, PyAny>,
     x_train: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
-    shots: u32,
-    n_qpus: u32,
-    dimensions: u32,
+    shots: UnsignedArg<u32>,
+    n_qpus: UnsignedArg<u32>,
+    dimensions: UnsignedArg<u32>,
     expectation_function: Bound<'py, PyAny>,
     infrastructure: Option<String>,
-    nodes: Option<u32>,
-    cores_per_qpu: Option<u32>,
+    nodes: Option<UnsignedArg<u32>>,
+    cores_per_qpu: Option<UnsignedArg<u32>>,
     id: Option<String>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     options: Option<OptionsArg>,
     walltime: Option<String>,
     y_train: Option<Bound<'py, PyAny>>,
-    initial_point: Option<Vec<f64>>,
-    final_shots: Option<Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = real_arg::initial_point)] initial_point: Option<Vec<f64>>,
+    final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     target: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
@@ -252,9 +327,12 @@ pub fn qml_train<'py>(
         },
     )?;
     let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
-    let id = prepare::check_arguments(Entry::QmlTrain, &selection, shots, n_qpus, id)?;
+    let checked = prepare::check_arguments(Entry::QmlTrain, &selection, &shots, &n_qpus, id)?;
+    let (id, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     // Native models have their own entry point (plan D4-R).
     qml::reject_native_pieces("train", &feature_map, &ansatz)?;
+    // An explicit seed within a `u64` (C-11), before it is resolved.
+    let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Same seed precedence as `train` (contract C-7): kwarg > optimizer field >
     // OS entropy. qml.train always runs on a Qiskit/Aer path (native rejected
     // below); this seed governs the optimizer's RNG and, since it's threaded
@@ -270,10 +348,11 @@ pub fn qml_train<'py>(
     // binding error inside the oracle. Catch it upfront, mirroring how `train`
     // validates `dimensions` against the circuit's parameter count (contract
     // C-8). `len()` calls `__len__`, working on Qiskit's ParameterView the same
-    // as on a list.
+    // as on a list. `dimensions` within a `u32` (C-11) first.
+    let dimensions = checked_dimensions(&dimensions)?;
     let num_ansatz_params = ansatz.getattr("parameters")?.len()?;
     if num_ansatz_params != dimensions as usize {
-        return Err(crate::exceptions::configuration_error(format!(
+        return Err(configuration_error(format!(
             "dimensions ({dimensions}) does not match the ansatz's free parameters ({num_ansatz_params})"
         )));
     }
@@ -345,7 +424,13 @@ pub fn qml_train<'py>(
     // `reject_foreign_circuit` above refused every native selection, so this
     // never calibrates the native threshold (pinned by `prepare`'s
     // `every_selection_that_resolves_to_the_native_backend_names_it`).
-    let backend_config = prepare::backend_config(py, selection, options, Some(effective_seed))?;
+    let backend_config = prepare::backend_config(
+        py,
+        selection,
+        checked.allocation,
+        options,
+        Some(effective_seed),
+    )?;
     // Suffix the caller-supplied `id` with a UUID v4 (see `train` and #75) so
     // concurrent qml.train runs sharing the same `id` never collide on the
     // SLURM family/allocation, temp files or log streams named by
@@ -425,13 +510,16 @@ pub fn qml_train<'py>(
 /// ansatz, as `QmlOracle` binds a candidate. With `n_qpus > 1` the rows are spread
 /// over the QPUs; one row's shots are never split. `seed` behaves as in
 /// `run_quantum_circuit` (contract C-7). The native backend and `qmio` are
-/// rejected, since the model is a Qiskit circuit. Row width, the number and
-/// finiteness of `params`, and a non-empty `x` are checked before anything runs
-/// (contract C-8).
+/// rejected, since the model is a Qiskit circuit. Row width, real, finite values
+/// of `x` (a complex one is a `TypeError`, a `NaN`/`inf` a `ValueError`, both
+/// naming `x[r][c]`), the number and finiteness of `params`, and a non-empty `x`
+/// are checked before anything runs (contract C-8); a complex value in `params`
+/// is a `TypeError` naming its position, raised as the arguments are read.
 ///
 /// `nodes`, `cores_per_qpu` and `walltime` size the SLURM allocation and are
 /// consumed only by `infrastructure="cunqa"`, with the same rules as in
-/// [`run_quantum_circuit`]; `local` ignores them.
+/// [`run_quantum_circuit`]; `local` ignores them. `shots`, `n_qpus`, `nodes`,
+/// `cores_per_qpu` and `seed` are integers, read as there (contract C-11).
 /// With `infrastructure="cunqa"`, whose QPUs run Aer, `backend` must be `"aer"`
 /// (default) or `"AerSimulator"` and `noise_model` is not accepted; either one
 /// raises `ValueError` before any QPU is requested.
@@ -453,21 +541,21 @@ pub fn qml_train<'py>(
 /// `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` is required.
 // `nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=1, nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, *, target=None), text_signature = "(feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, *, target=None)")]
+#[pyfunction(name = "predict", signature = (feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=UnsignedArg::of(1), nodes=None, cores_per_qpu=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, walltime=None, *, target=None), text_signature = "(feature_map, ansatz, x, params, shots, infrastructure=None, n_qpus=1, nodes=1, cores_per_qpu=2, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, walltime=None, *, target=None)")]
 pub fn qml_predict<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
     x: Bound<'py, PyAny>,
-    params: Vec<f64>,
-    shots: u32,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
+    shots: UnsignedArg<u32>,
     infrastructure: Option<String>,
-    n_qpus: u32,
-    nodes: Option<u32>,
-    cores_per_qpu: Option<u32>,
+    n_qpus: UnsignedArg<u32>,
+    nodes: Option<UnsignedArg<u32>>,
+    cores_per_qpu: Option<UnsignedArg<u32>>,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
-    seed: Option<u64>,
+    seed: Option<UnsignedArg<u64>>,
     walltime: Option<String>,
     target: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
@@ -489,7 +577,8 @@ pub fn qml_predict<'py>(
         },
     )?;
     let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
-    let id_prefix = prepare::check_arguments(Entry::QmlPredict, &selection, shots, n_qpus, None)?;
+    let checked = prepare::check_arguments(Entry::QmlPredict, &selection, &shots, &n_qpus, None)?;
+    let (id_prefix, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     qml::reject_native_pieces("predict", &feature_map, &ansatz)?;
     // The model is a Qiskit circuit: neither the native backend nor QMIO runs it.
     prepare::reject_foreign_circuit(Entry::QmlPredict, &selection, true)?;
@@ -530,13 +619,21 @@ pub fn qml_predict<'py>(
         })
         .collect::<PyResult<_>>()?;
 
-    // Always simulated (qmio is rejected), so a seed always applies (contract C-7).
+    // Always simulated (qmio is rejected), so a seed always applies (contract
+    // C-7); an explicit one within a `u64` (C-11).
+    let seed = checked_seed(seed.as_ref(), configuration_error)?;
     let effective_seed = seed_or_entropy(seed, random_seed)?;
     let id = unique_id(&id_prefix)?;
     // predict has no `options=`; a `Registered` target brings its own. As in
     // `qml_train`, the native selections were refused above, so this never
     // calibrates the native threshold.
-    let backend_config = prepare::backend_config(py, selection, None, Some(effective_seed))?;
+    let backend_config = prepare::backend_config(
+        py,
+        selection,
+        checked.allocation,
+        None,
+        Some(effective_seed),
+    )?;
     let config = prepare::execution_config(
         id.clone(),
         shots,

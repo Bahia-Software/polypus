@@ -529,11 +529,13 @@ pub(crate) mod tests {
 
     #[test]
     fn configuration_error_is_a_polypus_error_and_a_value_error() {
+        pyo3::Python::initialize();
         assert_configuration_error(&configuration_error("bad shots"), "bad shots");
     }
 
     #[test]
     fn unknown_infrastructure_maps_to_configuration_error() {
+        pyo3::Python::initialize();
         let err = backend_error_to_pyerr(InfraBackendError::UnknownInfrastructure {
             name: "nowhere".to_string(),
         });
@@ -542,6 +544,7 @@ pub(crate) mod tests {
 
     #[test]
     fn invalid_circuit_count_maps_to_configuration_error() {
+        pyo3::Python::initialize();
         let err = backend_error_to_pyerr(InfraBackendError::InvalidCircuitCount {
             expected: 1,
             got: 2,
@@ -1409,6 +1412,7 @@ mod infrastructure_mapping_tests {
 
     #[test]
     fn incompatible_planner_maps_to_configuration_error() {
+        pyo3::Python::initialize();
         // A configuration mismatch checked up front, message preserved.
         let py_err = infrastructure_error_to_pyerr(InfraErr::IncompatiblePlanner(
             "shot distribution unsupported".to_string(),

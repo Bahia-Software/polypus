@@ -197,10 +197,11 @@ pub enum InfrastructureError {
     Backend(BackendError),
     /// A native cost-observable failed while reducing counts to expectations.
     Observable(ObservableError),
-    /// The run was cooperatively cancelled between waves via the planner's
-    /// [`CancelToken`](crate::CancelToken): a wave is atomic, so cancellation
-    /// takes effect at the next wave boundary, never mid-wave. Surfaces as a
-    /// `KeyboardInterrupt` at the FFI edge, the same class a SIGINT would.
+    /// The run was cooperatively cancelled via the planner's
+    /// [`CancelToken`](crate::CancelToken): at the next wave boundary or, when
+    /// the planner watches the wave in flight (see the token's documentation),
+    /// during it. Surfaces as a `KeyboardInterrupt` at the FFI edge, the same
+    /// class a SIGINT would.
     Cancelled,
     /// A [`Planner`](crate::Planner)'s requirements are not met by the backend it
     /// was paired with (e.g. shot distribution requested from a backend that does

@@ -4,8 +4,17 @@
 
 use crate::statevector::Statevector;
 use crate::SimError;
+use crate::C64;
 use polypus_circuit::rng::SplitMix64;
 use std::collections::HashMap;
+
+/// The factor [`Statevector::collapse`] scales the kept amplitudes by, for an
+/// outcome of probability `p`. Shared with the compact pending storage of the
+/// dynamic engine, so both give the same `f64`s.
+#[inline]
+pub(crate) fn collapse_scale(p: f64) -> f64 {
+    1.0 / p.sqrt()
+}
 
 impl Statevector {
     /// Probability of every computational basis state, `|amplitude|²`, indexed
@@ -47,6 +56,69 @@ impl Statevector {
             acc += sign * amp.norm_sqr();
         }
         Ok(acc)
+    }
+
+    /// Probability that measuring `qubit` gives 1: `Σ |amp|²` over the basis
+    /// states with that bit set.
+    ///
+    /// The sum runs over fixed blocks of
+    /// [`REDUCTION_BLOCK`](crate::kernels::REDUCTION_BLOCK) amplitudes, each
+    /// summed in index order, and the block sums are added in index order. The
+    /// parallel kernels only change who computes a block, so the result is the
+    /// same `f64` at any thread count and on either kernel path. `qubit` must be
+    /// in range.
+    pub(crate) fn probability_one(&self, qubit: usize) -> f64 {
+        use crate::kernels::REDUCTION_BLOCK;
+        let mask = 1usize << qubit;
+        let block = |(k, chunk): (usize, &[C64])| -> f64 {
+            let start = k * REDUCTION_BLOCK;
+            let mut acc = 0.0;
+            for (local, amp) in chunk.iter().enumerate() {
+                if (start + local) & mask != 0 {
+                    acc += amp.norm_sqr();
+                }
+            }
+            acc
+        };
+        #[cfg(feature = "parallel")]
+        if self.use_parallel() {
+            use rayon::prelude::*;
+            let partials: Vec<f64> = self
+                .data
+                .par_chunks(REDUCTION_BLOCK)
+                .enumerate()
+                .map(block)
+                .collect();
+            return partials.into_iter().fold(0.0, |sum, p| sum + p);
+        }
+        self.data
+            .chunks(REDUCTION_BLOCK)
+            .enumerate()
+            .map(block)
+            .fold(0.0, |sum, p| sum + p)
+    }
+
+    /// Project `qubit` onto `outcome` and renormalise: the amplitudes of the
+    /// other outcome become 0 and the kept ones are scaled by `1 / sqrt(p)`,
+    /// with `p` the probability of `outcome`. Elementwise, so the result does
+    /// not depend on the kernel path.
+    pub(crate) fn collapse(&mut self, qubit: usize, outcome: bool, p: f64) {
+        let mask = 1usize << qubit;
+        let scale = collapse_scale(p);
+        let kernel = |(i, amp): (usize, &mut C64)| {
+            if ((i & mask) != 0) == outcome {
+                *amp = amp.scale(scale);
+            } else {
+                *amp = C64::new(0.0, 0.0);
+            }
+        };
+        #[cfg(feature = "parallel")]
+        if self.use_parallel() {
+            use rayon::prelude::*;
+            self.data.par_iter_mut().enumerate().for_each(kernel);
+            return;
+        }
+        self.data.iter_mut().enumerate().for_each(kernel);
     }
 
     /// Draw `shots` measurements of all qubits, returning a map from basis
@@ -168,6 +240,32 @@ impl Statevector {
 mod tests {
     use super::*;
     use crate::C64;
+
+    /// `p1` is summed in fixed 4096-amplitude blocks in index order, never a
+    /// rayon reduction: the same `f64` on every pool size.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn probability_one_is_bit_identical_across_pool_sizes() {
+        let n = 16; // 16 blocks of 4096 amplitudes
+        let mut sv = Statevector::new(n).unwrap();
+        for (i, amp) in sv.data.iter_mut().enumerate() {
+            let x = i as f64;
+            *amp = C64::new((0.37 * x).sin() / 181.0, (0.11 * x + 0.5).cos() / 181.0);
+        }
+        sv.set_parallel_threshold(usize::MAX);
+        let sequential: Vec<u64> = (0..n).map(|q| sv.probability_one(q).to_bits()).collect();
+        sv.set_parallel_threshold(0);
+        assert!(sv.use_parallel());
+        for threads in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("a small thread pool");
+            let parallel: Vec<u64> =
+                pool.install(|| (0..n).map(|q| sv.probability_one(q).to_bits()).collect());
+            assert_eq!(parallel, sequential, "{threads} threads");
+        }
+    }
 
     /// The pre-#215 implementation, kept verbatim as the oracle: a `2^n`-element
     /// CDF and a binary search per shot.

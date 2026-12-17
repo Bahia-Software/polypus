@@ -270,14 +270,19 @@ class TestFactor:
         with pytest.raises(ValueError, match="counting_qubits"):
             factor(n, counting_qubits=counting_qubits, seed=3, **NATIVE)
 
-    def test_shots_beyond_what_a_run_takes_raise_overflow_error(self):
+    def test_shots_beyond_what_a_run_takes_raise_value_error(self):
         # A run takes fewer than 2**32 shots; 22 is split without a circuit.
-        with pytest.raises(OverflowError, match="shots"):
+        with pytest.raises(
+            ValueError, match=r"^shots must be below 2\*\*32, got 4294967296$"
+        ):
             factor(22, shots=2**32, **NATIVE)
 
     @pytest.mark.parametrize("seed", [-1, 2**64])
-    def test_a_seed_out_of_range_raises_overflow_error(self, seed):
-        with pytest.raises(OverflowError):
+    def test_a_seed_out_of_range_raises_value_error(self, seed):
+        with pytest.raises(
+            ValueError,
+            match=rf"^seed must be between 0 and 2\*\*64 - 1, got {seed}$",
+        ):
             factor(15, seed=seed, **NATIVE)
 
     @pytest.mark.parametrize(
@@ -434,6 +439,115 @@ class TestFactor:
         result = factor(15, a=14, max_attempts=3, seed=0, **NATIVE)
         assert (result.factors, result.order, result.attempts) == (None, 2, 2)
         assert (result.peak_share, result.uniform_peak_share) == (1.0, 3 / 256)
+
+
+class TestSemiclassical:
+    """``factor(..., semiclassical=True)``: one counting qubit, measured and
+    recycled per round (ADR 0011)."""
+
+    @staticmethod
+    def _spy(monkeypatch):
+        circuits = []
+        run_quantum_circuit = polypus.run_quantum_circuit
+
+        def spy(qc, *args, **kwargs):
+            circuits.append(qc)
+            return run_quantum_circuit(qc, *args, **kwargs)
+
+        monkeypatch.setattr(polypus, "run_quantum_circuit", spy)
+        return circuits
+
+    @pytest.mark.parametrize("n, a, order", [(15, 7, 4), (21, 2, 6)])
+    def test_factor_semiclassical_native_15_and_21(self, n, a, order):
+        result = factor(n, a=a, seed=3, shots=128, semiclassical=True, **NATIVE)
+        assert result.method == "quantum"
+        assert result.order == order
+        assert result.factors == {15: (3, 5), 21: (3, 7)}[n]
+        width = 2 * n.bit_length()
+        assert all(len(key) == width for key in result.counts)
+
+    def test_factor_semiclassical_native_is_seeded(self):
+        first = factor(15, a=7, seed=5, semiclassical=True, **NATIVE)
+        second = factor(15, a=7, seed=5, semiclassical=True, **NATIVE)
+        assert first == second
+
+    def test_factor_semiclassical_aer_15(self):
+        # Aer runs a dynamic circuit shot by shot: few shots, a small N.
+        result = factor(
+            15,
+            a=7,
+            seed=3,
+            shots=64,
+            semiclassical=True,
+            infrastructure="local",
+            backend="aer",
+        )
+        assert (result.factors, result.method) == ((3, 5), "quantum")
+
+    def test_semiclassical_runs_its_own_template(self, monkeypatch):
+        circuits = self._spy(monkeypatch)
+        factor(15, a=7, seed=3, semiclassical=True, **NATIVE)
+        (qc,) = circuits
+        assert qc.is_dynamic
+        assert qc.num_qubits == 2 * 4 + 3
+        assert qc.num_clbits == 8
+
+    @pytest.mark.parametrize("semiclassical", [False, True])
+    def test_counting_qubits_keeps_phase_bit_meaning(self, monkeypatch, semiclassical):
+        circuits = self._spy(monkeypatch)
+        result = factor(
+            15, a=7, seed=3, counting_qubits=6, semiclassical=semiclassical, **NATIVE
+        )
+        assert result.order == 4
+        assert all(len(key) == 6 for key in result.counts)
+        (qc,) = circuits
+        # The semiclassical qubit count no longer depends on the phase bits.
+        assert qc.num_qubits == (2 * 4 + 3 if semiclassical else 6 + 2 * 4 + 2)
+
+    def test_one_round_is_a_terminal_circuit(self, monkeypatch):
+        circuits = self._spy(monkeypatch)
+        result = factor(
+            15, a=7, seed=3, counting_qubits=1, semiclassical=True, **NATIVE
+        )
+        assert not circuits[0].is_dynamic
+        assert all(len(key) == 1 for key in result.counts)
+
+    def test_factor_semiclassical_rejects_cunqa(self, monkeypatch):
+        from fake_cunqa import FakeCunqa
+
+        FakeCunqa("3.0.0", converter=True).install(monkeypatch)
+        with pytest.raises(polypus.CunqaError, match="does not run dynamic circuits"):
+            factor(
+                15,
+                a=7,
+                seed=3,
+                counting_qubits=3,
+                semiclassical=True,
+                infrastructure="cunqa",
+                backend="aer",
+            )
+
+    def test_factor_semiclassical_rejects_qmio(self):
+        # The default build has no QMIO feature, so a run stops at "not
+        # compiled" before the dynamic check: the rejection is read from
+        # backend_compatibility, which decides it the way the run does.
+        qc = polypus.circuits.templates.shor_order_finding_semiclassical(7, 15, 3)
+        assert qc.is_dynamic
+        reasons = polypus.backend_compatibility(qc)["qmio"]
+        assert any("QMIO runs terminal circuits only" in r for r in reasons)
+        with pytest.raises(polypus.PolypusError):
+            factor(
+                15,
+                a=7,
+                seed=3,
+                counting_qubits=3,
+                semiclassical=True,
+                infrastructure="qmio",
+            )
+
+    def test_semiclassical_must_be_a_bool(self):
+        with pytest.raises(TypeError, match="semiclassical"):
+            factor(15, a=7, semiclassical=1, **NATIVE)
 
 
 def test_docstring_example_runs():

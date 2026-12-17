@@ -174,3 +174,76 @@ fn execute_checks_between_local_waves_not_only_at_the_end() {
     assert!(matches!(err, InfrastructureError::Cancelled));
     assert_eq!(*spy.calls.lock().unwrap(), vec![1]);
 }
+
+/// A circuit that splits a branch twelve times: at 1024 shots it keeps
+/// `live_statevectors(1024, 12) = 11` statevectors alive, and is planned with
+/// one more for the transient copy (`statevectors_per_circuit` = 12).
+fn dynamic_at(width: usize) -> BoundCircuit {
+    let mut pc = ParameterizedCircuit::new(width);
+    for _ in 0..12 {
+        pc = pc.h(0).measure(0, 0);
+    }
+    BoundCircuit::Native(pc.h(0).assign_parameters(&[]).unwrap())
+}
+
+/// A native batch of dynamic circuits at 1024 shots plans with the live
+/// factor: the same width and batch that a terminal circuit runs as one wave
+/// is split one circuit at a time, as `wave_concurrency` with factor 12 says.
+/// A dynamic OpenQASM 2.0 program counts the same as the circuit it imports to.
+#[test]
+fn dynamic_batch_uses_live_factor() {
+    // A width whose statevector the active budget holds two or three of:
+    // two terminal circuits fit at once, two dynamic ones (12 each) do not.
+    let budget = polypus_infrastructure::active_budget().bytes;
+    let width = ((budget / 16).ilog2() - 1) as usize;
+    assert!(width <= polypus_sim::MAX_QUBITS, "budget {budget}");
+    let threads = rayon::current_num_threads();
+
+    let dynamic = dynamic_at(width);
+    let BoundCircuit::Native(cc) = &dynamic else {
+        unreachable!()
+    };
+    assert_eq!(polypus_sim::live_statevectors(1024, 12), 11);
+    assert_eq!(polypus_sim::statevectors_per_circuit(cc, 1024), 12);
+    let terminal = BoundCircuit::Native(
+        ParameterizedCircuit::new(width)
+            .h(0)
+            .measure_all()
+            .assign_parameters(&[])
+            .unwrap(),
+    );
+    let native = NativeStatevectorBackend::new(0);
+    let run = RunParams {
+        shots: 1024,
+        ..params()
+    };
+    // The same dynamic circuit as OpenQASM 2.0 text plans with the same factor.
+    let dynamic_qasm = BoundCircuit::Qasm2(cc.try_to_qasm2().unwrap());
+    for (circuit, factor, waves) in [
+        (&terminal, 1, vec![2]),
+        (&dynamic, 12, vec![1, 1]),
+        (&dynamic_qasm, 12, vec![1, 1]),
+    ] {
+        let tasks: Vec<CircuitTask<'_>> = (0..2)
+            .map(|_| CircuitTask {
+                circuit,
+                shots: 1024,
+            })
+            .collect();
+        let caps = native.capabilities_for(&tasks).unwrap();
+        assert_eq!(
+            caps.max_concurrency,
+            polypus_infrastructure::wave_concurrency(width, threads, 2, factor),
+            "factor {factor}"
+        );
+        let spy = WaveSpy {
+            inner: &native,
+            calls: Mutex::new(Vec::new()),
+            cancel_after_first: None,
+        };
+        SequentialPlanner
+            .execute(&spy, &tasks, &run, &CancelToken::default())
+            .unwrap();
+        assert_eq!(*spy.calls.lock().unwrap(), waves, "factor {factor}");
+    }
+}

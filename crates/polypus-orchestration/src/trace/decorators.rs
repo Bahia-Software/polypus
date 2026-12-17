@@ -200,6 +200,10 @@ where
         self.inner.wants_cancel_watcher()
     }
 
+    fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
+        self.inner.interrupts_mid_wave(tasks)
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         self.inner.capabilities()
     }
@@ -821,6 +825,38 @@ mod tests {
     impl Interrupt for Interrupted {
         fn poll(&self) -> Result<(), BackendError> {
             Err(BackendError::Aborted("interrupted".into()))
+        }
+    }
+
+    /// `interrupts_mid_wave` is forwarded both ways, with the wave's tasks: a
+    /// traced native or QMIO run must stay watched mid-wave (issue #438), and a
+    /// traced Aer or CUNQA run must not be moved to another thread.
+    #[test]
+    fn tracing_backend_forwards_interrupts_mid_wave() {
+        /// Asks to be watched for waves of exactly `n` tasks.
+        struct MidWave(usize);
+        impl QuantumBackend for MidWave {
+            fn run_circuits(
+                &self,
+                _qcs: &[BoundCircuit],
+                _params: &RunParams,
+            ) -> Result<Vec<Counts>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool {
+                tasks.len() == self.0
+            }
+        }
+        let sink = SharedSink::default();
+        let tracer = sink_tracer(&sink, "mid-wave-forwarding");
+        let qc = BoundCircuit::Qasm2("a".into());
+        let one = [CircuitTask {
+            circuit: &qc,
+            shots: 4,
+        }];
+        for (wave, opt_in) in [(1, true), (2, false)] {
+            let traced = TracingBackend::new(Arc::new(MidWave(wave)), Arc::clone(&tracer), None);
+            assert_eq!(traced.interrupts_mid_wave(&one), opt_in);
         }
     }
 

@@ -2,15 +2,16 @@
 //!
 //! Each template returns a [`ParameterizedCircuit`] so it stays composable: the
 //! caller can keep chaining gates, append `measure_all`, or export it directly.
-//! Templates add no measurements of their own. The order-finding circuit of
-//! Shor's algorithm is [`shor_order_finding`]; its arithmetic blocks are in
-//! [`arithmetic`].
+//! Templates add no measurements of their own, except
+//! [`shor_order_finding_semiclassical`], whose rounds measure and recycle its
+//! counting qubit. The order-finding circuit of Shor's algorithm is
+//! [`shor_order_finding`]; its arithmetic blocks are in [`arithmetic`].
 
 pub mod arithmetic;
 mod emit;
 mod shor;
 
-pub use shor::{shor_order_finding, MAX_SHOR_MODULUS_BITS};
+pub use shor::{shor_order_finding, shor_order_finding_semiclassical, MAX_SHOR_MODULUS_BITS};
 
 use crate::{CircuitError, ParameterizedCircuit};
 use emit::{circuit_from_ops, emit_qft};

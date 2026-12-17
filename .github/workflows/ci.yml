@@ -48,7 +48,7 @@ jobs:
       - name: reference-data/ is not checked out
         run: test ! -e reference-data
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: Install Rust (rust-toolchain.toml)
@@ -77,7 +77,7 @@ jobs:
           version: "0.16.1"
           args: --version
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - run: just ruff
@@ -98,7 +98,7 @@ jobs:
       - name: Install Rust (rust-toolchain.toml)
         run: rustup toolchain install --no-self-update
       - name: Install cargo-deny and just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.20.2,just@${{ env.JUST_VERSION }}
       - run: just deny
@@ -121,7 +121,7 @@ jobs:
             !/reference-data/
           sparse-checkout-cone-mode: false
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: Install Rust (rust-toolchain.toml)
@@ -148,7 +148,7 @@ jobs:
       - name: Install cargo-machete
         run: cargo install --locked cargo-machete@0.9.2
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - run: just machete
@@ -175,7 +175,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # The recipe installs the justfile's nightly for the resolver.
@@ -207,7 +207,7 @@ jobs:
         with:
           python-version: "3.10"
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: Install Rust (rust-toolchain.toml)
@@ -272,7 +272,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: Install Rust (rust-toolchain.toml)
@@ -309,7 +309,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # The MSRV the justfile names, overriding rust-toolchain.toml in every
@@ -352,7 +352,7 @@ jobs:
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: cargo package --workspace
@@ -384,7 +384,7 @@ jobs:
       - name: Install Rust (rust-toolchain.toml)
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-semver-checks@0.51.0,just@${{ env.JUST_VERSION }}
       - name: cargo semver-checks (crates on crates.io)
@@ -416,7 +416,7 @@ jobs:
           llvm-as --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # Every workspace member, with no hand-maintained list: a crate added to
@@ -438,7 +438,7 @@ jobs:
         run: just test-features
       # The memory-safety guards (#342) must hold in the build downstream crates
       # actually get: release *without* overflow-checks (the workspace profile
-      # turns them on), with the raw-pointer `parallel` kernels compiled in.
+      # turns them on), with the `parallel` kernels compiled in.
       - name: Test polypus-sim memory safety (release, no overflow-checks)
         run: just test-memory-safety
       # `polypus-logger`'s features are mutually-exclusive log-level selectors
@@ -484,7 +484,7 @@ jobs:
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # All features: includes `parallel`, the calibration cache.
@@ -515,7 +515,7 @@ jobs:
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: Build docs (no deploy)
@@ -553,7 +553,7 @@ jobs:
       - name: Install maturin and pytest
         run: python -m pip install --upgrade maturin pytest
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # The full distribution wheel (the `polypus` extension plus the bundled
@@ -624,7 +624,7 @@ jobs:
           python -m pip install --upgrade pip maturin pytest
           pip install -r requirements-dev.txt
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # The version tests/python/qasm3_fixtures.py names; the wheel below keeps
@@ -707,6 +707,15 @@ jobs:
         env:
           POLYPUS_REQUIRE_AER: "1"
         run: just conformance-aer
+      # Dynamic circuits (ADR 0011) on Aer against the native backend: the
+      # exact-count cases (polypus-infrastructure/tests/dynamic_aer_parity.rs,
+      # #[ignore]d in the Rust job like the battery) and the chi-squared
+      # harness with its extended random set.
+      - name: Dynamic circuits, Aer against native
+        if: matrix.python-version == '3.14' && !matrix.log-bridge
+        env:
+          POLYPUS_REQUIRE_AER: "1"
+        run: just dynamic-aer
 
   # Execute every tutorial notebook headless against this PR's own build, so a
   # broken notebook (a stale API call, a typo introduced while editing) fails
@@ -734,7 +743,7 @@ jobs:
       - name: Install build tooling
         run: python -m pip install --upgrade pip maturin
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # Same pattern as the python-tests job: build the full wheel (extension
@@ -774,7 +783,7 @@ jobs:
             !/reference-data/
           sparse-checkout-cone-mode: false
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # The justfile's dated nightly, overriding rust-toolchain.toml in every
@@ -793,12 +802,13 @@ jobs:
       - name: Run libFuzzer on from_qasm2 and from_qasm3 (60s budget each)
         run: just fuzz 60
 
-  # Miri over the `unsafe` in polypus-sim: the raw-pointer rayon kernels
-  # (`parallel` feature) and their #342 guards. Reduced test set, since Miri is
-  # orders of magnitude slower than native: the kernel unit tests (parallel vs
-  # sequential on small registers) and the memory-safety suite, which runs
-  # valid and invalid circuits with `parallel_threshold: 0` so every gate takes
-  # the parallel path.
+  # Miri over polypus-sim's rayon kernels (`parallel` feature) and their #342
+  # guards. They hold no `unsafe` of their own since #427; Miri still runs
+  # them, rayon's `unsafe` underneath included, under its undefined-behaviour
+  # and data-race checks. Reduced test set, since Miri is orders of magnitude
+  # slower than native: the kernel unit tests (parallel vs sequential on small
+  # registers) and the memory-safety suite, which runs valid and invalid
+  # circuits with `parallel_threshold: 0` so every gate takes the parallel path.
   # The recipe's MIRIFLAGS: Tree Borrows, because crossbeam-epoch (under rayon)
   # trips the stricter Stacked Borrows model; isolation off, because the
   # simulator reads the calibration cache and CPU info at construction; leaks
@@ -815,7 +825,7 @@ jobs:
             !/reference-data/
           sparse-checkout-cone-mode: false
       - name: Install just
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just@${{ env.JUST_VERSION }}
       # The justfile's dated nightly, overriding rust-toolchain.toml in every

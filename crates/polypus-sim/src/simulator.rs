@@ -306,11 +306,17 @@ impl StatevectorSimulator {
     /// instructions; if the circuit measures nothing, every qubit is reported
     /// (key = full basis state), matching the "measure all" convention.
     ///
+    /// A dynamic circuit (mid-circuit measurement, reset or `IfBit`; see
+    /// [`ConcreteCircuit::is_dynamic`]) has no single final state: it runs on
+    /// the branch-splitting engine, with the same key rules. Its counts depend
+    /// only on the circuit and `seed`, not on the thread count. A terminal
+    /// circuit keeps the evolve-once path and its counts.
+    ///
     /// # Errors
     ///
     /// Propagates any [`SimError`] from [`run`](Self::run), and returns
     /// [`SimError::ClbitOutOfRange`] — before simulating — for a measurement
-    /// into a classical bit the counts key cannot hold (see
+    /// into, or an `IfBit` on, a classical bit the counts key cannot hold (see
     /// [`MAX_CLBITS`](crate::MAX_CLBITS)).
     pub fn run_and_sample(
         &self,
@@ -318,8 +324,68 @@ impl StatevectorSimulator {
         shots: usize,
         seed: u64,
     ) -> Result<HashMap<usize, u64>, SimError> {
+        self.run_and_sample_cancellable(circuit, shots, seed, None)
+    }
+
+    /// [`run_and_sample`](Self::run_and_sample), with the option to stop the
+    /// simulation part-way: `should_cancel` is the hook of
+    /// [`Simulator::run_cancellable`], under the same "periodically" contract.
+    /// The sampling that follows is not a cancellation point. A dynamic
+    /// circuit polls the hook between and inside its segments; a cancelled run
+    /// returns no partial counts. Passing `None` is exactly `run_and_sample`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `run_and_sample`, in the same order — so
+    /// [`SimError::ClbitOutOfRange`] still comes before simulating — and
+    /// [`SimError::Cancelled`] if `should_cancel` returned `true`.
+    pub fn run_and_sample_cancellable(
+        &self,
+        circuit: &ConcreteCircuit,
+        shots: usize,
+        seed: u64,
+        should_cancel: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<HashMap<usize, u64>, SimError> {
+        // No cap on live statevectors here: at most
+        // `live_statevectors(shots, splits)` are ever alive.
+        self.run_and_sample_within(circuit, shots, seed, should_cancel, usize::MAX)
+    }
+
+    /// [`run_and_sample_cancellable`](Self::run_and_sample_cancellable)
+    /// keeping at most `max_live` statevectors alive (at least one) while a
+    /// dynamic circuit runs; a pending branch beyond them is recomputed from
+    /// the initial state instead of stored. The counts are the same for every
+    /// `max_live`: only memory and time change. A terminal circuit holds one
+    /// statevector and ignores `max_live`.
+    ///
+    /// `max_live` counts a stored branch (half a statevector) as one, and
+    /// does not include the transient half of storing or restoring one (see
+    /// [`live_statevectors`](crate::live_statevectors)): a caller with room
+    /// for `k` statevectors passes `k - 1`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `run_and_sample_cancellable`.
+    pub fn run_and_sample_within(
+        &self,
+        circuit: &ConcreteCircuit,
+        shots: usize,
+        seed: u64,
+        should_cancel: Option<&mut dyn FnMut() -> bool>,
+        max_live: usize,
+    ) -> Result<HashMap<usize, u64>, SimError> {
         check_clbits(circuit)?;
-        let sv = self.run(circuit)?;
+        if circuit.is_dynamic() {
+            return crate::dynamic::engine::run_dynamic(
+                self,
+                circuit,
+                shots,
+                seed,
+                should_cancel,
+                max_live,
+            );
+        }
+        let sv = self.run_cancellable(circuit, should_cancel)?;
         sample_projected(circuit, &sv, shots, seed)
     }
 }
@@ -372,28 +438,42 @@ pub fn sample_projected(
         return Ok(raw);
     }
 
-    // Project each sampled basis state onto the classical register. When
-    // several writes target the same classical bit the last one wins (C-3,
-    // OpenQASM 2.0 register semantics): each write overwrites the bit rather
-    // than OR-ing into it.
+    Ok(project(raw, &measured, 0))
+}
+
+/// Project each sampled basis state of `raw` onto the classical register,
+/// starting from the bits `base` and applying the `(qubit, cbit)` writes of
+/// `measured` in order. When several writes target the same classical bit the
+/// last one wins (C-3, OpenQASM 2.0 register semantics): each write overwrites
+/// the bit rather than OR-ing into it.
+pub(crate) fn project(
+    raw: HashMap<usize, u64>,
+    measured: &[(usize, usize)],
+    base: usize,
+) -> HashMap<usize, u64> {
     let mut counts = HashMap::new();
     for (state, c) in raw {
-        let mut key = 0usize;
-        for &(qubit, cbit) in &measured {
+        let mut key = base;
+        for &(qubit, cbit) in measured {
             let bit = (state >> qubit) & 1;
             key = (key & !(1usize << cbit)) | (bit << cbit);
         }
         *counts.entry(key).or_insert(0) += c;
     }
-    Ok(counts)
+    counts
 }
 
-/// Reject a measurement into a classical bit the `usize` counts key cannot
-/// hold. `MeasureAll` writes bit `q` for every qubit `q`, which the qubit
-/// ceiling keeps far below [`MAX_CLBITS`](crate::MAX_CLBITS).
-fn check_clbits(circuit: &ConcreteCircuit) -> Result<(), SimError> {
+/// Reject a measurement into, or an `IfBit` reading, a classical bit the
+/// `usize` counts key cannot hold. `MeasureAll` writes bit `q` for every qubit
+/// `q`, which the qubit ceiling keeps far below
+/// [`MAX_CLBITS`](crate::MAX_CLBITS).
+pub(crate) fn check_clbits(circuit: &ConcreteCircuit) -> Result<(), SimError> {
     let offending = circuit.gates().iter().find_map(|gate| match gate {
-        GateInstruction::Measure { cbit, .. } if *cbit >= crate::MAX_CLBITS => Some(*cbit),
+        GateInstruction::Measure { cbit, .. } | GateInstruction::IfBit { cbit, .. }
+            if *cbit >= crate::MAX_CLBITS =>
+        {
+            Some(*cbit)
+        }
         _ => None,
     });
     match offending {
@@ -403,6 +483,22 @@ fn check_clbits(circuit: &ConcreteCircuit) -> Result<(), SimError> {
         }),
         None => Ok(()),
     }
+}
+
+/// [`SimError::DynamicCircuit`] if `circuit` is dynamic (a reset, an `IfBit`,
+/// or a gate after a measurement of its qubit; see
+/// [`polypus_circuit::is_dynamic`]): the check
+/// [`run_cancellable`](Simulator::run_cancellable) makes before allocating, the
+/// one gate every evolve-once consumer goes through. Public so a caller that
+/// must refuse such a circuit without running it (a backend's pre-check) gives
+/// the same error.
+pub fn reject_dynamic(circuit: &ConcreteCircuit) -> Result<(), SimError> {
+    if polypus_circuit::is_dynamic(circuit.gates()) {
+        return Err(SimError::DynamicCircuit {
+            operation: "the statevector simulator",
+        });
+    }
+    Ok(())
 }
 
 impl Simulator for StatevectorSimulator {
@@ -418,6 +514,27 @@ impl Simulator for StatevectorSimulator {
         circuit: &ConcreteCircuit,
         should_cancel: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<Statevector, SimError> {
+        self.check_structure(circuit)?;
+        // A dynamic circuit has no single final state. `apply` treats
+        // measurements as no-ops, so without this a gate after a measurement
+        // would be silently simulated as if the measurement were terminal.
+        reject_dynamic(circuit)?;
+        let mut sv = self.initial_state(circuit)?;
+        // `Statevector::new`'s `2^n` allocation above is deliberately *not* a
+        // cancellation point: near the qubit ceiling it dominates the run, but
+        // it is one allocation with nothing to interleave a check into. What the
+        // hook covers is the gate sequence — whose cost (gates x `2^n`) is
+        // unbounded, where the allocation's is capped by `max_qubits`.
+        let mut cancellation = CancellationCheck::new(should_cancel, circuit.num_qubits());
+        self.evolve(&mut sv, circuit.gates(), &mut cancellation)?;
+        Ok(sv)
+    }
+}
+
+impl StatevectorSimulator {
+    /// The checks every run makes before allocating: the qubit ceiling and
+    /// the structural validity of every operand.
+    pub(crate) fn check_structure(&self, circuit: &ConcreteCircuit) -> Result<(), SimError> {
         if circuit.num_qubits() > self.max_qubits {
             return Err(SimError::TooManyQubits {
                 requested: circuit.num_qubits(),
@@ -442,13 +559,11 @@ impl Simulator for StatevectorSimulator {
         if let Some(qubit) = polypus_circuit::repeated_qubit_violation(circuit.gates()) {
             return Err(SimError::RepeatedQubit { qubit });
         }
-        // Contract C-4: reject a gate acting on an already-measured qubit
-        // (defense in depth for hand-assembled circuits). `apply` treats
-        // measurements as no-ops, so without this the violation would be
-        // silently simulated as if the measurement were terminal.
-        if let Some(qubit) = polypus_circuit::terminal_measurement_violation(circuit.gates()) {
-            return Err(SimError::GateAfterMeasure { qubit });
-        }
+        Ok(())
+    }
+
+    /// `|0…0⟩` over `circuit`'s qubits, on this simulator's kernel path.
+    pub(crate) fn initial_state(&self, circuit: &ConcreteCircuit) -> Result<Statevector, SimError> {
         // Orchestration-level diagnostic, emitted once per run *outside* the
         // per-gate loop (never inside the hot kernels): which kernel path this
         // circuit takes. Mirrors `Statevector::use_parallel`; side-effect only,
@@ -466,13 +581,17 @@ impl Simulator for StatevectorSimulator {
         );
         let mut sv = Statevector::new(circuit.num_qubits())?;
         sv.set_parallel_threshold(self.parallel_threshold);
-        // `Statevector::new`'s `2^n` allocation above is deliberately *not* a
-        // cancellation point: near the qubit ceiling it dominates the run, but
-        // it is one allocation with nothing to interleave a check into. What the
-        // hook covers is the gate sequence — whose cost (gates x `2^n`) is
-        // unbounded, where the allocation's is capped by `max_qubits`.
-        let mut cancellation = CancellationCheck::new(should_cancel, circuit.num_qubits());
-        let gates = &circuit.gates();
+        Ok(sv)
+    }
+
+    /// Apply `gates` to `sv` with the fused loop (or gate by gate without
+    /// fusion), polling `cancellation` once per scanned instruction.
+    pub(crate) fn evolve(
+        &self,
+        sv: &mut Statevector,
+        gates: &[GateInstruction],
+        cancellation: &mut CancellationCheck,
+    ) -> Result<(), SimError> {
         let total = gates.len();
 
         if !self.fusion {
@@ -486,10 +605,10 @@ impl Simulator for StatevectorSimulator {
             // exactly as written needs a way to opt out of the rewrite
             // entirely, not just trust that it's transparent.
             for (i, gate) in gates.iter().enumerate() {
-                poll_cancel(&mut cancellation, i, total)?;
+                poll_cancel(cancellation, i, total)?;
                 sv.apply(gate)?;
             }
-            return Ok(sv);
+            return Ok(());
         }
 
         // Two fusion mechanisms share this one scan, because both need the whole
@@ -515,23 +634,15 @@ impl Simulator for StatevectorSimulator {
                 // Point 1 of the cancellation cadence: once per scanned gate,
                 // before deciding merge-vs-flush (bookkeeping only, no buffer
                 // touch). See `flush_dense` for point 2.
-                poll_cancel(&mut cancellation, i, total)?;
-                absorb_dense_gate(
-                    &mut sv,
-                    gates,
-                    &mut open,
-                    i,
-                    qubits,
-                    &mut cancellation,
-                    total,
-                )?;
+                poll_cancel(cancellation, i, total)?;
+                absorb_dense_gate(sv, gates, &mut open, i, qubits, cancellation, total)?;
                 i += 1;
                 continue;
             }
 
             // Any non-dense gate is a boundary: flush every open dense component
             // (polling once per component — point 2) before it is applied.
-            flush_dense(&mut sv, gates, &mut open, &mut cancellation, total)?;
+            flush_dense(sv, gates, &mut open, cancellation, total)?;
 
             // Non-diagonal gate, or a diagonal gate not followed by another (a
             // run of length 1): today's single-gate path. The fast path avoids a
@@ -542,7 +653,7 @@ impl Simulator for StatevectorSimulator {
                 && i + 1 < total
                 && crate::statevector::is_diagonal(&gates[i + 1]);
             if !starts_a_run {
-                poll_cancel(&mut cancellation, i, total)?;
+                poll_cancel(cancellation, i, total)?;
                 sv.apply(&gates[i])?;
                 i += 1;
                 continue;
@@ -570,7 +681,7 @@ impl Simulator for StatevectorSimulator {
                 let Some(descriptor) = crate::statevector::diagonal_op(&gates[j]) else {
                     break;
                 };
-                poll_cancel(&mut cancellation, j, total)?;
+                poll_cancel(cancellation, j, total)?;
                 ops.push(descriptor?);
                 j += 1;
             }
@@ -578,15 +689,15 @@ impl Simulator for StatevectorSimulator {
             i = j;
         }
         // End of the circuit: flush whatever dense components are still open.
-        flush_dense(&mut sv, gates, &mut open, &mut cancellation, total)?;
-        Ok(sv)
+        flush_dense(sv, gates, &mut open, cancellation, total)?;
+        Ok(())
     }
 }
 
 /// One poll of the cancellation hook, plus the diagnostic the old
 /// one-gate-per-iteration loop logged on a stop. Called once per *scanned*
 /// instruction, the same cadence as before the fusion loops existed.
-fn poll_cancel(
+pub(crate) fn poll_cancel(
     cancellation: &mut CancellationCheck,
     at: usize,
     total: usize,

@@ -23,14 +23,14 @@ Rules of the road:
 | C-1 | Rust → Python execution | `tests/python/test_seam_contract.py` (+ `test_memory_budget.py`, `test_cunqa_contract.py`) | ✅ present | the CUNQA seal sent `cores` to `qraise`, which CUNQA renamed `cores_per_qpu` in 2.4.0, so every reservation raised `TypeError` on CUNQA ≥ 2.4 (#204, fixed: `cores_per_qpu` goes through unchanged; **CUNQA 2.3 is no longer supported**); `disconnect` now forwards `family` to `qdrop` (C1 fixed); local `run_qcs` received `backend` and `id` and CUNQA `run_qcs` received `backend`, none of them read (LOCAL-2, #230, fixed: Rust no longer sends them); Qiskit exceptions escaped the `polypus` hierarchy, now `polypus.BackendError` on the seam and `polypus.EvaluationError` when preparing/binding Qiskit circuits, with `__cause__` (#218, fixed); a statevector too large for the memory limit was started and OOM-killed with no Python exception (#215, fixed: `InsufficientMemoryError`) |
 | C-2 | Gate vocabulary symmetry | `polypus-circuit` + `polypus-sim` `tests/contracts.rs` (+ both crates' `tests/inverse.rs` for `ConcreteCircuit::inverse`; `tests/python/test_local_aer_lowering.py` and `test_cunqa_lowering.py` for the Aer and CUNQA lowerings; `polypus-qml`'s `every_instruction_kind_is_classified` in `src/problem.rs` for the gradient's gate classification; `polypus-sim`'s `apply_inverse_undoes_every_instruction_kind` in `src/statevector.rs`, `every_generator_is_the_derivative_of_the_simulated_matrix` in `src/adjoint.rs` (the table of generators) and `every_instruction_kind_is_differentiated_through` in `tests/adjoint.rs` for the adjoint gradient) | ✅ present | the OpenQASM 2.0 export rounded angles to 12 decimals, so a Clifford circuit stopped being Clifford to Aer, which simulated it with a statevector instead of the stabilizer method (fixed: shortest round-trip angles); the Aer lowering ran the full `transpile` against Aer's target, whose layout stage rejected circuits wider than the target's qubit count (derived from the host memory) even on the stabilizer method (fixed: synthesis and translation only, same circuit) |
 | C-3 | Measurement counts format | shot-conservation + key order + last-write-wins | ✅ present | shots dropped on uneven distribution (C6); the native `polypus` backend OR-ed repeated writes to one classical bit instead of letting the last win (#205, fixed); `RunResult.counts` was a `list[dict]` for one QPU but a merged `dict` for `n_qpus > 1`, so `result.counts[0]` raised `KeyError` (#211, fixed); Aer raised `QiskitError: No counts` for a circuit without measurements instead of the full-register read-out (#218, fixed); CUNQA 3.0.0 failed such a job (`key 'counts' not found`) and split the key of a circuit with several classical registers with spaces (#253, #304, fixed in the seal); a **measured** OpenQASM program whose `creg` is wider than its highest written bit got keys as wide as the declared clbits on Aer but `max(cbit)+1` on native (#251, fixed: the declared width on both); the same program imported as a `polypus.Circuit` lost the declared width at parameter binding and at export, so it got `max(cbit)+1` on both (fixed: kept through both) |
-| C-4 | Terminal measurement placement | `polypus-circuit` + `polypus-sim` `tests/contracts.rs` | ✅ present | — |
-| C-5 | Optimizer ↔ oracle | invariant test, multi-seed + `tests/python/test_oracle_contract.py` (+ `crates/polypus-optimizers/tests/initial_point.rs` and `tests/python/test_initial_point.py` for `initial_point`, `tests/python/test_final_shots.py` for `final_shots`, and `tests/python/test_qml_native_initial_point_final_shots.py` for both through `qml.Model.fit`; `crates/polypus-optimizers/tests/observer.rs` and `tests/python/test_callback.py` for `callback`; the gradient tests of `crates/polypus-evaluation/src/pauli_sum_oracle.rs` and `tests/pauli_sum_h2.rs` for `PauliSumOracle`'s parameter shift) | ✅ present | DE `best_fitness` mismatch (C4) |
+| C-4 | Dynamic circuits (measurement placement, reset, single-bit feedforward) | `polypus-circuit` `tests/dynamic.rs` + `tests/contracts.rs` (classifier, exports, `inverse`); `polypus-sim` `tests/dynamic_rejections.rs` + `tests/contracts.rs`; `polypus-infrastructure` `tests/dynamic_rejections.rs` + `src/native.rs` `check_circuit_matches_execution` + `src/cunqa.rs` `cunqa_rejects_dynamic_before_qraise`; `polypus-backend` `src/transpiler.rs`, `src/circuit.rs`; `polypus-evaluation` `src/pauli_sum_oracle.rs`; `polypus` `src/bindings/entry_tests.rs`; `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py`, `test_statevector.py` (one test per rejection row); native sampling: `polypus-sim` `tests/dynamic.rs`, `polypus-infrastructure` `tests/dynamic_native.rs` | ✅ present | — |
+| C-5 | Optimizer ↔ oracle | invariant test, multi-seed + `tests/python/test_oracle_contract.py` (+ `crates/polypus-optimizers/tests/initial_point.rs` and `tests/python/test_initial_point.py` for `initial_point`, `tests/python/test_final_shots.py` for `final_shots`, and `tests/python/test_qml_native_initial_point_final_shots.py` for both through `qml.Model.fit`; `tests/python/test_complex_arguments.py` and the `a_named_reader_*` tests of `crates/polypus/src/bindings/extract.rs` for a complex setting or point; `crates/polypus-optimizers/tests/observer.rs` and `tests/python/test_callback.py` for `callback`; the gradient tests of `crates/polypus-evaluation/src/pauli_sum_oracle.rs` and `tests/pauli_sum_h2.rs` for `PauliSumOracle`'s parameter shift, and its `Variance` tests there for its shot allocation; `tests/python/test_builder_integers.py` for the integer settings' type bound, the minimums left to `train`) | ✅ present | DE `best_fitness` mismatch (C4) |
 | C-6 | Version coherence | `release.yml` gate (tag, internal pins, CHANGELOG.md, CITATION.cff ↔ Cargo.toml) + `hygiene.yml` (Cargo.toml ↔ CITATION.cff, pins) + `tests/python/test_version_coherence.py` (`polypus.__version__` ↔ Cargo.toml ↔ installed distribution) | ✅ present | tag/Cargo diverged at 0.6.0 |
-| C-7 | Seeding & run manifest | `tests/python/test_seed_reproducibility.py` (+ `test_qml_predict.py`, `test_seed_range.py`) + bindings/native Rust tests | ✅ present | repeated runs byte-identical / `train` seed hardcoded `None` (#34); an unreadable OS entropy source panicked while drawing a default seed (#249) or the run `id`'s UUID (#264); both fixed: `polypus.BackendError`; on Aer about half of the drawn seeds, and any explicit one, of `2**63` or more reached Aer masked to 63 bits, so the reported seed was not the one Aer used (#393, fixed: drawn below `2**63`, an explicit one raises `polypus.ConfigurationError`) |
+| C-7 | Seeding & run manifest | `tests/python/test_seed_reproducibility.py` (+ `test_qml_predict.py`, `test_seed_range.py`, `test_qiskit_execution_ints.py`) + bindings/native Rust tests | ✅ present | repeated runs byte-identical / `train` seed hardcoded `None` (#34); an unreadable OS entropy source panicked while drawing a default seed (#249) or the run `id`'s UUID (#264); both fixed: `polypus.BackendError`; on Aer about half of the drawn seeds, and any explicit one, of `2**63` or more reached Aer masked to 63 bits, so the reported seed was not the one Aer used (#393, fixed: drawn below `2**63`, an explicit one raises `polypus.ConfigurationError`) |
 | C-8 | qml.train row/dimension/label symmetry | `tests/python/test_qml_train_validation.py` (+ `test_qml_supervised.py`, `test_qml_predict.py`) | ✅ present | silent row truncation / late Qiskit error (#79) |
 | C-9 | `id` charset (train/qml.train; Python mirror in `running_functions`) | `tests/python/test_id_validation.py`, `tests/python/test_python_helpers_hygiene.py` | ✅ present | unvalidated `id` reached SLURM `family_name` / temp files / log streams (#89) |
 | C-10 | OpenQASM 3 profile | `polypus-circuit` `tests/qasm3.rs` + `polypus-sim` `tests/qasm3_semantics.rs` + `tests/python/test_qasm3*.py` + `fuzz/fuzz_targets/from_qasm3.rs` | ✅ present | — |
-| C-11 | Native QML (problem ↔ oracle, expectation Jacobian, quantum kernel, `polypus.qml.Model`, `qml.expval`/`qml.jacobian`/`qml.vjp`, `qml.kernel_matrix`, `polypus.torch.QuantumLayer`) | `polypus-qml` `tests/contracts.rs` + `tests/gradient_exactness.rs` + `tests/jacobian.rs` + `tests/adjoint.rs` + `tests/kernel.rs` + `src/kernel.rs` + `src/model.rs` serde tests + `polypus-sim` `tests/adjoint.rs` + `polypus-infrastructure` `native.rs` adjoint and fidelity tests + `polypus-evaluation` `qml_oracle.rs` + the primitive tests in `crates/polypus/src/bindings/qml.rs` + `tests/python/test_qml_native*.py` + `tests/python/test_qml_adjoint.py` + `tests/python/test_torch_*.py` | ✅ present | the parameter-shift gradient was wrong for parameters shared across gates (convolution, pooling) until it shifted each occurrence (found when the native QML was brought onto `main`) |
+| C-11 | Native QML (problem ↔ oracle, expectation Jacobian, quantum kernel, `polypus.qml.Model`, `qml.expval`/`qml.jacobian`/`qml.vjp`, `qml.kernel_matrix`, `polypus.torch.QuantumLayer`) | `polypus-qml` `tests/contracts.rs` + `tests/gradient_exactness.rs` + `tests/jacobian.rs` + `tests/adjoint.rs` + `tests/kernel.rs` + `src/kernel.rs` + `src/model.rs` serde tests + `polypus-sim` `tests/adjoint.rs` + `polypus-infrastructure` `native.rs` adjoint and fidelity tests + `polypus-evaluation` `qml_oracle.rs` + the primitive tests in `crates/polypus/src/bindings/qml.rs` + `tests/python/test_qml_native*.py` + `tests/python/test_qiskit_execution_ints.py` + `tests/python/test_builder_integers.py` + `tests/python/test_qml_adjoint.py` + `tests/python/test_torch_*.py` | ✅ present | the parameter-shift gradient was wrong for parameters shared across gates (convolution, pooling) until it shifted each occurrence (found when the native QML was brought onto `main`) |
 | C-12 | Call trace (`trace=` / `POLYPUS_CALL_TRACE`, JSON Lines v1) | `polypus-orchestration` `src/trace.rs`, `src/trace/decorators.rs`, `src/flow/trace_tests.rs`, `tests/conformance_with_trace.rs` + `polypus` `src/bindings/call_trace.rs` + `tests/python/test_call_trace*.py` (+ `tests/python/test_interrupt.py` `test_trace_on_interrupt` for Ctrl+C, and `tests/python/test_typing_stubs.py` `TestTraceType` for the stub type and the guide's example) | ✅ present | — |
 
 ✅ means the listed test enforces the contract; a ⏳ contract would be
@@ -84,20 +84,27 @@ at backend construction), whose charset is constrained by C-9.
 | backend | kwargs (exact names) |
 |---|---|
 | local | `qcs: list`, `shots: int`, `sim_method: str`, `max_parallel_experiments: int`, `noise_model` (optional), `seed: int` (optional, C-7), `max_memory_mb: int` (optional, issue #215) |
-| cunqa | `family_id: str`, `qcs: list`, `shots: int`, `qpu_offset: int` (C-7, issue #370), `sim_method: str`, `seed: int` (optional, C-7) |
+| cunqa | `family_id: str`, `qcs: list`, `shots: int`, `qpu_offset: int` (C-7, issue #370), `sim_method: str`, `seeds: list[int]` (optional, C-7, issue #635: one per circuit, the seed its QPU runs with) |
 
 `max_memory_mb` is sent by the local backend **only when the memory budget is a
 known limit** (a valid `POLYPUS_MEM_BUDGET`, or the detected RAM/cgroup limit minus
 the reserve) and is omitted for the blind fallback; it is the budget in whole MiB,
 never `0` (which Aer reads as "no limit"). `python/polypus_python/local.py` consumes it by
-passing it to `AerSimulator(max_memory_mb=...)`, and passes nothing when it is
-absent, so a direct caller keeps Aer's default. An experiment Aer then refuses for
+passing it to `AerSimulator.run(..., max_memory_mb=...)`, as it does
+`max_parallel_experiments`, on a simulator it may reuse across calls with the same
+`sim_method` and `noise_model` (`_SimulatorCache`: the last four pairs, rebuilt
+when the model's `basis_gates` change); it passes nothing when it is absent, so a
+direct caller keeps Aer's default. An experiment Aer then refuses for
 lack of memory is raised as `polypus.InsufficientMemoryError` (see Failure modes).
 
 `qpu_offset` is where the call's circuits start among the CUNQA family's QPUs:
 circuit `i` runs on QPU `qpu_offset + i`. It is `0` except when a shot split
 across the QPUs is uneven, which the Rust side sends as one call per batch size,
 each with its first replica's index. The seal reads it with a default of `0`.
+`seeds` holds, for circuit `i`, the seed QPU `qpu_offset + i` runs with, derived
+on the Rust side (C-7) and forwarded as is; the seal refuses a `seeds` whose
+length is not the number of circuits (`ValueError`), and an unseeded run sends
+none.
 
 `family_id` is the run id (`RunParams::id`, derived from
 `ExecutionConfig::id`), whose charset is constrained by C-9; only CUNQA receives
@@ -189,7 +196,8 @@ The Rust orchestration layer now returns a typed `Result` on every path:
   `dispatch_optimizer` returns the recorded error instead of the bridge's, so
   the edge re-raises the original exception with its class,
   `KeyboardInterrupt` included. Once the slot holds an error (that call's, a
-  backend failure, a Ctrl+C caught between waves), neither method calls
+  backend failure, a Ctrl+C the planner caught between waves or during a wave
+  it watches (QMIO, or a long enough native one), neither method calls
   Python again, so the library is never told a failed batch's values. With the
   interpreter unavailable, either call records `InterpreterUnavailable`
   without calling Python.
@@ -231,7 +239,9 @@ The Rust orchestration layer now returns a typed `Result` on every path:
   `OracleError::Config`, …) is one, so the `ValueError` guarantees in this file
   still hold. `train` and `qml.train` make these checks, and convert the
   observable and the optimizer, before any backend exists, so on CUNQA an
-  invalid configuration never reaches `qraise`.
+  invalid configuration never reaches `qraise`. An out-of-range execution
+  integer of `run_quantum_circuit`, `train`, `qml.train` and `qml.predict` is
+  one too, and a `bool` a `TypeError` (C-11, **Execution integers**).
 - **`InsufficientMemoryError`** (issue #215): a circuit that does not fit in the
   memory budget — `POLYPUS_MEM_BUDGET` when it is valid (e.g. `32G`), else the
   detected RAM/cgroup limit minus a safety reserve — is refused *before* it runs,
@@ -346,6 +356,12 @@ An external optimizer: `an_exception_is_recorded_with_its_class`,
 `tests/python/test_external.py`, and
 `test_external_training_responds_to_sigint_promptly` in
 `tests/python/test_interrupt.py`.
+A Ctrl+C during a wave the planner watches (ADR 0010):
+`test_run_quantum_circuit_single_stops_mid_wave` and
+`test_run_quantum_circuit_distributed_stops_mid_wave` in
+`tests/python/test_interrupt.py`, and
+`the_guard_watches_waves_on_the_python_main_thread_only` in
+`crates/polypus/src/bindings/interrupt.rs`.
 The local `run_qcs` kwarg set, with `max_memory_mb` present for a known budget,
 is pinned by `test_local_run_qcs_kwargs_*` in the same file.
 `InsufficientMemoryError` is pinned by `tests/python/test_memory_budget.py` (the
@@ -369,7 +385,7 @@ h  x  y  z  s  t  sdg  tdg  id  u0  sx  sxdg  rx  ry  rz  p  u1  u2  u  u3  (U �
 cx  (CX → cx)  cz  cy  ch  csx  swap  rzz  rxx  cp  cu1  crx  cry  crz  cu3  cu
 ccx  cswap  rccx  rc3x  c3x  c3sqrtx  c4x
 calls of gates declared with `gate` blocks
-barrier  measure  measure_all
+barrier  measure  measure_all  reset  if (c == 1) <gate>
 ```
 
 This is all of Qiskit's `qelib1.inc`. Gates outside it (`ryy`, `rzx`, `ecr`,
@@ -421,6 +437,19 @@ exported and round-tripped one-to-one, so the gate count and depth of an
 imported circuit match the source program (and what Qiskit computes for it).
 Only the QIR lowering drops it (there is no identity intrinsic); the simulator
 applies it as the identity. As a unitary it is subject to C-4.
+
+**Dynamic instructions (ADR 0011).** `reset q;` and
+`if (cK == 1) g;` are instructions like any other and round-trip one to one on
+OpenQASM 2.0. An `IfBit` is exported with its own one-bit register: each
+classical bit that some `IfBit` reads is declared as `creg cK[1]`, the other
+bits are grouped into contiguous registers, and the registers are declared in
+clbit order (register names go through `naming.rs`, since a `creg` and a
+declared gate share one namespace). A terminal circuit keeps `creg c[N]`. The
+importer accepts `reset` and `if (r == 1) g;` for a one-bit register `r` and a
+gate `g`; a broadcast `if (r == 1) x q;` imports as one `IfBit` per qubit. Every
+other `if` form (`== 0` or any other value, a wider register, a conditional
+`reset` or `measure`, a block) is rejected with its own message pointing to
+ADR 0011. `to_qasm3` rejects a dynamic circuit (C-10).
 
 **Declared gates.** A `gate` declaration, in OpenQASM 2.0 or in the
 OpenQASM 3 profile, is kept as a definition (a template over its formal
@@ -682,6 +711,13 @@ a circuit in the list is neither copied nor transpiled).
   requires one key width per reply (and per merged register) but does not
   compare it with the declared width until the QPU's key width is verified
   (issue #78).
+- **Dynamic circuits (ADR 0011).** Counts report each classical
+  bit's final value, so last-write-wins is ordinary semantics, not a rule for
+  hand-assembled circuits. A bit no measurement has written reads 0. The
+  one-bit registers an exported dynamic circuit declares for its conditions
+  make Qiskit print the key as several space-separated registers, last
+  declared first; they flatten to the declared width in C-3's order, as the
+  separate registers of a multi-`creg` program already do.
 - The classical width is bounded. A circuit holds at most
   `MAX_REGISTER_BITS` (1,000,000) classical bits: the importers reject a wider
   declaration and the builder a `measure` into a bit at or beyond it
@@ -831,41 +867,87 @@ issues #253 and #304).
 
 ---
 
-## C-4 · Measurement placement (terminal measurements)
+<a id="c-4--measurement-placement-terminal-measurements"></a>
 
-Polypus circuits are straight-line programs with **terminal measurement**: no
-gate may act on a qubit after that qubit has been measured, and each classical
-bit is written at most once *(exception: the C-3 last-write-wins rule exists
-only to define behaviour for hand-assembled circuits)*.
+## C-4 · Dynamic circuits
 
-Backends and exporters **must reject** circuits that violate this with an
-explicit error — never silently reorder, deduplicate or no-op the measurement.
-The rule is enforced at four points, which must all reject identically (same
-offending qubit, same error) even though they see the circuit differently:
+*Status: ADR 0011. The classifier, `is_dynamic()`, is the single gate, and
+every rejection below is enforced. The native backend's sampling paths
+(`run_circuits`, `run_shots_distributed`) run dynamic circuits on the branch
+engine. The OpenQASM 2.0 export (E1) and import of dynamic circuits are
+written, so Aer runs a dynamic `polypus.Circuit` and both backends run a
+dynamic OpenQASM 2.0 program. The OpenQASM 3 profile still rejects them
+(C-10).*
 
-- **Builder** (`ParameterizedCircuit::try_push`/`push` and
-  `try_compose`/`compose`): incremental, push-time. Each push is checked against
-  the per-circuit record of qubits already measured, which the push itself then
-  updates — the prefix is known to be valid, so only the new instruction can
-  offend. Rescanning here would make building a circuit quadratic in its gate
-  count (issue #109). `try_compose`/`compose` check every instruction of the
-  composed circuit against that same record, in order, before appending any,
-  so a rejected composition leaves the circuit unchanged.
-- **QASM importer**: incremental, parse-time, against the parser's own
-  `measured` set (which also carries the offending line number).
-- **Simulator** (`polypus-sim`) and **QIR exporter**: a single full-sequence
-  scan via `polypus_circuit::terminal_measurement_violation`, since both are
-  handed a complete instruction list — possibly hand-assembled, i.e. never
-  validated by the builder or the importer.
+Polypus circuits may contain mid-circuit measurement, `reset` and a single
+classically controlled gate. Two `GateInstruction` variants carry them:
 
-`terminal_measurement_violation` is the reference definition of the rule: a
-unitary on a measured qubit is a violation, `Barrier` is always allowed, and
-re-measuring an already-measured qubit is allowed.
-Rationale and alternatives considered: see `docs/adr/0001-terminal-measurements.md`.
+- `Reset(q)`: measure qubit `q` and flip it to 0 when the outcome is 1.
+- `IfBit { cbit, gate }`: apply `gate` when classical bit `cbit` holds 1. The
+  inner gate is a unitary (`Custom` included); `Measure`, `MeasureAll`,
+  `Reset`, `Barrier` and a nested `IfBit` are not allowed inside it. The only
+  condition is "bit == 1": no `else`, no other values, no register conditions.
+  A block helper in the builder expands into one `IfBit` per gate.
 
-**Enforcing test:** rejection tests in
-`crates/polypus-circuit/tests/contracts.rs` (builder, importer, QIR exporter)
-and `crates/polypus-sim/tests/contracts.rs` (simulator).
+Every classical bit starts at 0, so an `IfBit` on a bit no measurement has
+written reads 0 (as OpenQASM 2.0, Qiskit/Aer and CUNQA read it). `cbit` is
+bounded like a measurement's (`MAX_REGISTER_BITS`, and `MAX_CLBITS` natively).
+`IfBit` delegates `qubits()`, angles, parameter binding, qubit mapping and
+lowering to its inner gate. Composition maps qubits only: classical bits keep
+their indices, so the `cbit` of an `IfBit` is not remapped.
+
+**The classifier.** A circuit is *dynamic* if it contains a `Reset`, an
+`IfBit`, or a unitary on a qubit after that qubit's measurement. Re-measuring a
+qubit, a `Barrier` after a measurement and `MeasureAll` after `Measure`s stay
+terminal. `ParameterizedCircuit::is_dynamic()` and
+`ConcreteCircuit::is_dynamic()` (and the free function `is_dynamic` over a
+gate list) are the reference definition; the Qiskit-side copy is
+`dynamic_features` in `backend_compatibility`. They are the single gate: a
+consumer that needs one final state or cannot run dynamic instructions calls
+`is_dynamic()` and rejects, with a typed error and before any backend work. In
+the simulator that gate is `run_cancellable` (`polypus_sim::reject_dynamic`),
+which every evolve-once consumer goes through. A consumer never silently reorders,
+drops or no-ops a measurement, a reset or a condition, and never runs a
+conditional gate unconditionally. The builder no longer rejects a gate after a
+measurement; it classifies the circuit instead.
+
+**Terminal circuits are unchanged:** one evolution, fusion, sampling, and the
+same counts for a given seed. The seed-locked `c3_*` cases (re-measure,
+barrier, `MeasureAll` after `Measure`s) keep their counts.
+
+**Rejections.** Each row is a typed error raised before any backend work.
+
+| Consumer | Behaviour for a dynamic circuit |
+|---|---|
+| `polypus.statevector()`; `Simulator::run`, `run_cancellable` | `SimError::DynamicCircuit` (`ValueError` in Python, like every circuit error there) |
+| `run_circuits_exact` and its `_with`, `_on_states` variants; `fidelity_matrix`, `simulate_states`; `qml.kernel_matrix` | Error (`polypus.NativeCircuitError` in Python) |
+| `run_adjoint`, `polypus_sim::adjoint_gradient`, `qml.vjp`, `qml.jacobian` (adjoint path) | Error |
+| `PauliSumOracleFactory::new` | Error (a template with `Reset` or `IfBit`) |
+| `ConcreteCircuit::inverse` | Error |
+| `to_qir`, `to_qir_bitcode`, `to_qir_with_params` | Error (Base Profile) |
+| `to_qasm3` | `CircuitError::DynamicCircuit`, naming the OpenQASM 2.0 path (`ValueError` in Python) |
+| QMIO | Error before submission (`polypus.QmioError`) |
+| CUNQA | Error (`CunqaError`, before `qraise`) until the opt-in real test passes; foreign Qiskit dynamic circuits get the same rejection |
+| Native backend with a non-identity `Transpiler` | Error, unless the transpiler declares that it preserves dynamic instructions |
+| `polypus.backend_compatibility` | Reports all of the above, never raises for a dynamic circuit |
+
+**Supported.** The native backend (branch splitting, see C-7) and Aer
+(OpenQASM 2.0, see C-2). `polypus.train` with a counts-based cost works on
+dynamic circuits as it does on terminal ones.
+
+Rationale and alternatives considered: see `docs/adr/0011-dynamic-circuits.md`,
+which supersedes `docs/adr/0001-terminal-measurements.md`.
+
+**Enforcing test:** the classifier and the exports by
+`crates/polypus-circuit/tests/dynamic.rs` and `tests/contracts.rs`; one test
+per rejection row in `crates/polypus-sim/tests/dynamic_rejections.rs`,
+`crates/polypus-infrastructure/tests/dynamic_rejections.rs` (exact, fidelity,
+adjoint, transpiler, QMIO with `--features qmio`), `cunqa.rs`
+and `native.rs` in the same crate, `pauli_sum_oracle.rs` in
+`polypus-evaluation`, `entry_tests.rs` in `polypus` (CUNQA before `qraise`),
+and `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py` and
+`test_statevector.py`. The native-against-Aer distribution tests are
+`tests/python/test_dynamic_aer_vs_native.py` (`just dynamic-aer`).
 
 ---
 
@@ -875,8 +957,23 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
   `candidates.len()` finite `f64` values**, in order; higher is better.
   Python-backed oracles must validate length before returning across the FFI.
 - Preconditions validated with an error (not a panic): DE `population_size >= 4`
-  (with every `strategy`); PSO/QNG `bounds.0 < bounds.1`; `dimensions >= 1`;
-  `initial_point` as below.
+  (with every `strategy`); PSO `population_size >= 1`; PSO/QNG/Adam
+  `bounds.0 < bounds.1`; `dimensions >= 1` for CMA-ES, Adam, SPSA, Rotosolve
+  and External (DE, PSO and QNG do not check it); `initial_point` as below.
+  In Python, an integer setting of an optimizer object is first checked against
+  its type (`u32`, `u64` for `seed`) when it is passed or assigned, with
+  `polypus.ConfigurationError` (C-11, **Builder integers**); these minimums are
+  checked when the run starts.
+- **Real settings (Python).** Every real argument of an optimizer's
+  constructor (`learning_rate`, `bounds`, `tolerance`, `mutation_factor`, …)
+  and every real attribute Python can assign on one (the same names) is a real
+  number: a complex one, Python's or NumPy's, whatever its imaginary part, is
+  a `TypeError` naming the argument or attribute and, in `bounds`, the
+  position (`bounds[1]`), before any `float()` could drop the imaginary part;
+  an assignment refused this way leaves the attribute as it was. A `bool`
+  still reads as 0 or 1 (#637). Enforced by
+  `tests/python/test_complex_arguments.py` and the `a_named_reader_*` unit
+  tests in `crates/polypus/src/bindings/extract.rs`.
 - **Starting point (`initial_point`).** Every optimizer takes an optional
   starting point: the `initial_point: Option<Vec<f64>>` field of
   `AlgorithmDifferentialEvolutionArgs`, `AlgorithmPSOArgs`, `AlgorithmQNGArgs`,
@@ -886,7 +983,12 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
   (keyword-only; `dimensions` is the model's `num_params`, C-11) in Python.
   - Preconditions: exactly `dimensions` values, every one finite, and for PSO
     every value within `[bounds.0, bounds.1]` (PSO clamps positions to its
-    bounds, so a point outside them would be moved). QNG and Adam take any
+    bounds, so a point outside them would be moved). In Python each value is
+    a real number: a complex one, Python's or NumPy's, whatever its imaginary
+    part and whatever holds it (a list, a tuple, a NumPy array of complex
+    dtype, an object array, a 0-d array), is a `TypeError` naming its position
+    (`initial_point[2]`), raised as the arguments are read, so before the
+    optimizer's checks and the point's (#637). QNG and Adam take any
     finite point: their `bounds` only shape the random draw. SPSA and
     Rotosolve, which have no `bounds`, take any finite point too. Each optimizer
     checks this after its other preconditions, whose errors come first, and
@@ -954,7 +1056,10 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     (the same rejections and their precedence through `qml.Model.fit`, before
     the CUNQA seam, the first candidates every optimizer sends for a native
     model, a list, tuple or NumPy array as the point, and a model saved and
-    read back with `qml.load` trained on from its `params`). The pinned `"rand1bin"` outcome and
+    read back with `qml.load` trained on from its `params`), and
+    `tests/python/test_complex_arguments.py` (a complex value in the point
+    refused, naming its position, by `train`, `qml.train` and
+    `qml.Model.fit`). The pinned `"rand1bin"` outcome and
     `tests/python/test_determinism_baseline.py` are unchanged.
 - Postcondition of every optimizer: `best_fitness` is the oracle's value **for
   the returned `best_params`** (audit C4).
@@ -966,25 +1071,36 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
   more batch with `final_shots` shots per circuit.
   - `EvaluationOracle::evaluate_batch_with_shots(candidates, shots)` has
     `evaluate_batch`'s contract (exactly `candidates.len()` finite values, in
-    order) with every circuit measured with `shots` shots. Its default calls
+    order) with every circuit measured with `shots` shots (on average, for
+    an oracle that splits a candidate's shots across its circuits). Its
+    default calls
     `evaluate_batch`, which is exact for an oracle without shots; `VqcOracle`,
     `QmlOracle` and `PauliSumOracle` put `shots` in every `CircuitTask` of the
     batch, every training circuit of each candidate for QML and every
     measurement group's circuit of each candidate for a Pauli sum, and the
-    Planner reads them from the tasks. `Arc<T>` and the walltime watch
-    forward it. No optimizer calls it.
+    Planner reads them from the tasks. With `ShotAllocation::Variance`
+    (#534; ADR 0009, decision 9), `PauliSumOracle` instead splits each
+    candidate's `G · shots` across its `G` groups' tasks in proportion to
+    their estimated standard deviations (uniformly in its first batch), so
+    a candidate costs the same shots as with the default `Uniform`, and
+    every task of one call still has the same shots. `Arc<T>` and the
+    walltime watch forward it. No optimizer calls it.
   - Seed: the batch is the run's last call to the backend (or last calls,
     one per window, for an oracle that windows its candidates: `QmlOracle`
-    and `PauliSumOracle`), which gives it sampling streams of its own (C-7),
+    and `PauliSumOracle`, whose `Variance` allocation makes one per group
+    and window), which gives it sampling streams of its own (C-7),
     so its shot noise is independent of the training's even for a candidate
     re-evaluated at the position it was scored at, as `best_params` at
     index 0 is for QNG, Adam and SPSA, and a seeded run still reproduces it.
   - Preconditions: an integer from 1 to 4294967295. `train`, `qml.train` and
-    `qml.Model.fit` raise `ValueError` for an integer out of that range (0, a
-    negative, 2³²) and `TypeError` for anything that is not an integer (a
-    `float`, a `bool`, a `str`), as for `shots`, before anything runs (no backend, no CUNQA
-    allocation), next to the `initial_point` check; a NumPy integer is
-    accepted. `qml.Model.fit` also refuses any valid value with `exact=True`,
+    `qml.Model.fit` raise `TypeError` for anything that is not an integer (a
+    `float`, a `bool`, NumPy's `bool_`, a `str`), as for `shots`, as the
+    arguments are read, before any check of the call; and `ValueError`
+    (`polypus.ConfigurationError`) for an integer out of that range (0, a
+    negative, 2³²), before anything runs (no backend, no CUNQA allocation),
+    next to the `initial_point` check. A NumPy integer is the integer it
+    holds, which an out-of-range message shows (C-11, **Execution
+    integers**). `qml.Model.fit` also refuses any valid value with `exact=True`,
     which uses no shots, after this check (C-11). In Rust,
     `Some(0)` is `OptimizerError::InvalidConfig` for `final_shots` before the
     oracle is built.
@@ -1038,7 +1154,11 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     `a_batch_with_shots_is_forwarded_untimed` in `src/walltime.rs`, the
     `a_batch_with_shots_puts_them_in_every_task` tests of `VqcOracle`,
     `QmlOracle` and `PauliSumOracle` (the shots and the run's seed in every
-    wave), `a_final_shots_batch_does_not_repeat_the_training_noise` and
+    wave), `a_variance_batch_splits_g_times_shots_across_groups` in
+    `crates/polypus-evaluation/src/pauli_sum_oracle.rs` (with `Variance`: a
+    uniform first batch, then each candidate's `G · shots` split by the
+    estimates, one shots value per call, and `G · final_shots` split the
+    same way), `a_final_shots_batch_does_not_repeat_the_training_noise` and
     `de_trains_h2_to_within_three_sigma_of_fci` in
     `crates/polypus-evaluation/tests/pauli_sum_h2.rs` (new noise for the
     same candidate, and a final batch through `TrainFlow` that does not
@@ -1124,7 +1244,8 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     `OracleErrorSlot` as `EvaluationError::Python`, the run stops at once (no
     further call, no oracle call, no `final_shots` batch) and returns no
     result (C-1 "Failure modes"). Once the slot holds any failure (an oracle,
-    a backend, a Ctrl+C caught between waves), the run stops at the end of
+    a backend, a Ctrl+C the planner caught between waves or during a wave it
+    watches (QMIO, or a long enough native one)), the run stops at the end of
     that iteration without calling the callback. With the interpreter
     unavailable, the call records `InterpreterUnavailable`, raised as
     `KeyboardInterrupt`, without calling Python.
@@ -1164,7 +1285,9 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     `TypeError` for other return values; a callback that never stops leaves
     a seeded result unchanged, also replayed in a fresh interpreter), and the
     SIGINT-with-a-callback tests in `tests/python/test_interrupt.py` (`train`
-    and `Model.fit`). `tests/python/test_determinism_baseline.py` and the
+    and `Model.fit`), and `test_native_training_stops_mid_wave` there (a
+    Ctrl+C inside a long native wave of `train`, ADR 0010).
+    `tests/python/test_determinism_baseline.py` and the
     pinned `"rand1bin"` outcome are unchanged.
 - **DE early stopping — fitness stagnation.** DE stops early on *best-fitness
   stagnation*, not on population-spread collapse. With `fitness_history[g]` the
@@ -1623,9 +1746,12 @@ and `crates/polypus-sim/tests/contracts.rs` (simulator).
     `dimensions >= 1`; `initial_point` is refused (under *Starting point*
     above). `polypus.External` checks, when it is built and when either
     attribute is set, that `max_evaluations` is an integer from 1 to
-    2⁶⁴ − 1 (`ValueError` out of that range, `TypeError` for a value that is
-    not an integer, a `bool` or a `float` included) and that `optimizer` has
-    callable `ask` and `tell` (`TypeError`).
+    2⁶⁴ − 1 (`ValueError` out of that range, naming the integer, a NumPy
+    one by the integer it holds; `TypeError` for a value that is not an
+    integer, a `bool`, NumPy's `bool_` or a `float` included, raised as the
+    argument is read, with the message of every integer argument, C-11
+    **Execution integers**) and that `optimizer` has callable `ask` and
+    `tell` (`TypeError`).
   - Batch `k = 0, 1, …` is one `ask()`. `None` or an empty batch ends the
     run with `converged = true`. A batch of `n` rows with
     `spent + n > max_evaluations` ends it with `converged = false` and is
@@ -1753,6 +1879,13 @@ surfaces as a typed `polypus.EvaluationError` (naming both lengths, or the
 offending index/value), never a `pyo3_runtime.PanicException` and never a
 silently-poisoned result.
 
+PSO's minimum `population_size` is enforced by
+`pso_rejects_an_empty_swarm_before_any_oracle_call` and
+`pso_checks_the_population_first` in
+`crates/polypus-optimizers/tests/optimizers.rs`, and in Python by
+`TestOptimizerMinimumsStayInTrain` in `tests/python/test_builder_integers.py`:
+the object is built, and `train` refuses it before any CUNQA call.
+
 The DE strategies have their own suite,
 `crates/polypus-optimizers/tests/de_strategies.rs`: the pinned `"rand1bin"`
 outcome (`rand1bin_default_matches_its_pinned_outcome`, re-pinned in #410),
@@ -1831,6 +1964,18 @@ over them (C-11):
 their `seed` kwarg and their return shape. (It is distinct from C-1, which
 freezes the *internal* `run_qcs` seam to the `polypus_python` package.)
 
+### Dynamic circuits (ADR 0011)
+
+The native counts of a dynamic circuit depend only on the seed and the
+circuit: not on the thread count, the memory budget or the order in which the
+branch tree is traversed. A run with one seed is byte-identical at 1, 2 and 8
+threads and under a budget that forces recomputation of pending branches and
+one that does not. This is the same guarantee as for a terminal circuit.
+Terminal circuits keep their counts for a given seed. Enforced by
+`polypus-sim` `tests/dynamic.rs`, `polypus-infrastructure`
+`tests/dynamic_native.rs` (thread count) and `src/native.rs`
+`dynamic_counts_do_not_depend_on_max_live` (memory budget).
+
 ### The `seed` kwarg
 
 - **`run_quantum_circuit(..., seed: int | None = None)`** seeds shot sampling
@@ -1860,8 +2005,8 @@ freezes the *internal* `run_qcs` seam to the `polypus_python` package.)
     (`BackendConfig::check_seed`, called by every entry point this contract
     lists); until #393 it reached Aer masked to 63 bits, so two seeds that
     differed only in bit 63 gave the same counts. The 63-bit mask in
-    `local.py` and `cunqa.py` still applies to the seeds Polypus derives: the
-    per-call seeds below and CUNQA's per-QPU `seed + k`. **Enforcing tests:**
+    `local.py` and `cunqa.rs` still applies to the seeds Polypus derives: the
+    per-call seeds below and CUNQA's per-QPU seeds. **Enforcing tests:**
     `tests/python/test_seed_range.py` (every entry point),
     `test_a_seed_of_two_to_the_63_or_more_is_rejected_before_any_qpu` in
     `tests/python/test_cunqa_run_flow.py`, and the `check_seed`/`random_seed`
@@ -1884,26 +2029,42 @@ freezes the *internal* `run_qcs` seam to the `polypus_python` package.)
     that was fixed. Aer and CUNQA receive one seed per call instead (see
     [The seed across the calls of one run](#the-seed-across-the-calls-of-one-run)):
     a `run_quantum_circuit` that is one call gives Aer the base seed
-    unchanged, and CUNQA adds its per-QPU offset below.
-  - With `infrastructure="cunqa"`: the same `seed` kwarg is forwarded across
-    the same seam (`crates/polypus-infrastructure/src/cunqa.rs` mirrors
-    `local.rs`, `polypus_python`'s `cunqa.py` mirrors `local.py`), with a
-    per-QPU offset so distributed shots aren't identical copies: the circuit
-    sent to QPU `k` runs with the call's seed (below) `+ k`, masked to 63
-    bits (so `2**63 - 1 + 1` wraps to `0`; the base seed itself is below
-    `2**63`, see the seed range above). With shots split
+    unchanged, and CUNQA runs QPU 0 with it and derives the others' below.
+  - With `infrastructure="cunqa"`: every QPU gets its own seed, so
+    distributed shots aren't identical copies. The circuit sent to QPU `k`
+    runs with the call's seed `c` (below) on QPU 0 and with output `k` of a
+    SplitMix64 stream started at `stream_seed(c, 0)` on QPU `k >= 1`,
+    `stream_seed(stream_seed(c, 0), k)`, masked to 63 bits (`qpu_seed` in
+    `crates/polypus-infrastructure/src/cunqa.rs`). The Rust side derives them
+    and sends them across the seam as `seeds` (C-1), which `polypus_python`'s
+    `cunqa.py` forwards to each QPU's `run(..., seed=...)` as they are. QPU 0
+    keeps the call's seed, so a run of one call reports the seed QPU 0 ran
+    with. Until #635 QPU `k` ran with `c + k`, so QPU `k` of seed `s` ran with
+    QPU `k - 1` of seed `s + 1`'s seed and repetitions seeded `0, 1, 2, ...`
+    overlapped across QPUs, the overlap #348 removed from the native backend;
+    seeded CUNQA counts on QPUs `k >= 1` changed when that was fixed. The
+    QPUs' stream starts at `stream_seed(c, 0)`, not at `c`, because call `n`
+    of a run is seeded `stream_seed(base, n)` (below): with `stream_seed(c,
+    k)`, QPU `k` of a run's first call would share the seed of its whole call
+    `k`. No two QPUs of a run then share a seed, across calls too, short of a
+    SplitMix64 collision (chance about `2**-63` per pair). With shots split
     across the QPUs, replica `i` runs on QPU `i`, so every replica gets its own
     QPU and seed even when the split is uneven (`shots` not a multiple of
     `n_qpus`) and is sent as one `run_qcs` call per batch size, each carrying
     its first replica's index as `qpu_offset` (C-1; fixed in #370). `tests/python/test_cunqa_run_flow.py` pins the seeds, the counts shape
     and reproducibility end to end against a fake CUNQA, and the opt-in
     `tests/python/test_cunqa_real.py` checks that a seed reproduces and that
-    QPUs differ on a real family (#357; passed on CUNQA 3.0.0).
+    QPUs differ on a real family (#357; passed on CUNQA 3.0.0 with the
+    derived seeds of #635, whose QPUs `k >= 1` receive seeds near `2**63`).
   - With physical hardware (`infrastructure="qmio"`): passing an explicit
     `seed` raises `ValueError`. Real quantum processors rely on physical
     processes and cannot be deterministically seeded, so silently accepting
     a seed would give false confidence in reproducibility. `seed=None`
     behaves exactly as before.
+  - An explicit `seed` is an integer from 0 to 2⁶⁴ − 1 (C-11, **Execution
+    integers**): one outside is a `polypus.ConfigurationError` naming it, a
+    `bool` a `TypeError`. It is checked before the `qmio` refusal, and below
+    `2**63` on Aer and CUNQA (**Seed range** above) after it.
 - **`train(..., seed=None)` / `qml.train(..., seed=None)`** seed the optimizer's
   RNG and are **always accepted**, for every backend, within that backend's
   seed range (see **Seed range** above: on Aer and CUNQA a seed of `2**63` or
@@ -1913,7 +2074,8 @@ freezes the *internal* `run_qcs` seam to the `polypus_python` package.)
   `polypus-optimizers`) is independent of which backend evaluates the oracle.
   Precedence: the explicit `seed` kwarg wins; otherwise the `seed` field pinned
   on the `DE`/`PSO`/`QNG`/`CMAES`/`Adam`/`SPSA`/`Rotosolve` instance; otherwise a fresh OS-entropy
-  value. `External` has no `seed` field (`method_seed` returns nothing for
+  value. The `seed` field is `None` or an integer from 0 to 2⁶⁴ − 1, checked
+  when it is passed or assigned (C-11, **Builder integers**). `External` has no `seed` field (`method_seed` returns nothing for
   it): its library owns its randomness and is seeded where the user builds
   it, so the resolved seed only seeds shot sampling and is reported; with a
   deterministic optimizer a seeded native run reproduces exactly
@@ -1945,11 +2107,17 @@ freezes the *internal* `run_qcs` seam to the `polypus_python` package.)
   call (below), sent after every call of the optimizer, so a seeded run
   gives the same `best_params`, `best_fitness` and `fitness_history` with
   and without it, and the final batch has shot noise of its own, which a
-  seeded run reproduces too.
+  seeded run reproduces too. An explicit `seed` is an integer from 0 to
+  2⁶⁴ − 1 (C-11, **Execution integers**), checked before the optimizer seed
+  is resolved; one outside is a `polypus.ConfigurationError` naming it, a
+  `bool` a `TypeError`.
 - **`qml.predict(..., seed=None)`** seeds shot sampling like
   `run_quantum_circuit`: an explicit seed reproduces the counts, `None` draws one
   from OS entropy, and the effective value is reported. `qmio` is rejected
-  outright, since a QML model is a Qiskit circuit.
+  outright, since a QML model is a Qiskit circuit. An explicit `seed` is an
+  integer from 0 to 2⁶⁴ − 1, as for `run_quantum_circuit` (C-11), checked
+  after the rows, and below `2**63` on Aer and CUNQA (**Seed range** above),
+  checked once the backend's configuration is built.
 - **`Model.fit(..., seed=None)`** follows `train`: the explicit `seed` wins,
   then the optimizer object's field, then OS entropy. The effective seed also
   seeds the shot sampling and the minibatch draws (one subset of the samples
@@ -2021,19 +2189,21 @@ share shot noise, and the same seed replays the whole sequence:
 - The native backend seeds circuit `k` of the run with `circuit_seed(s, k)`
   (above); its calls take consecutive blocks of `k`, so its seeds do not
   depend on how the batches are split.
-- Aer, CUNQA and the subprocess bridge receive one seed per call: the base
+- Aer, CUNQA and the subprocess bridge receive one seed per call (CUNQA then
+  derives one per QPU from it, `qpu_seed` above, and sends those): the base
   seed `s` on call `0` and `stream_seed(s, n)` on call `n >= 1`, the native
   map (`polypus_backend::{stream_seed, CallSeeds}`). Calls are numbered in the
   order the backend receives them, which is the run's: the planners call a
   backend sequentially. Every `run_circuits` call counts, and so does a
   `run_shots_distributed` call on CUNQA, which overrides it; Aer and the
   bridge use the trait's default, one `run_circuits` call per shot group, so
-  an uneven shot split is several calls there. CUNQA adds each QPU's offset to
-  its call's seed. A run of one call, such as a `run_quantum_circuit` with
-  `n_qpus=1` or an even split, therefore seeds Aer exactly as Aer's own
-  `seed_simulator=s` does. On that first call, as before #411, neighbouring
-  base seeds can share streams (on CUNQA, QPU `k+1` of seed `s` is QPU `k` of
-  seed `s+1`); later calls are mixed like the native backend's circuits.
+  an uneven shot split is several calls there. CUNQA runs QPU 0 with its
+  call's seed and derives the other QPUs' from it (`qpu_seed`, above). A run
+  of one call, such as a `run_quantum_circuit` with `n_qpus=1` or an even
+  split, therefore seeds Aer exactly as Aer's own `seed_simulator=s` does,
+  and CUNQA's QPU 0 likewise. On that first call, as before #411, Aer's
+  seeds and CUNQA's QPU-0 seeds of neighbouring base seeds are neighbours
+  (`s` and `s+1`); later calls are mixed like the native backend's circuits.
 - Since a call's seed depends on its index, a seeded Aer or CUNQA run replays
   on the same configuration: the same `n_qpus`, and for a split that depends
   on them, the same memory budget and core count.
@@ -2045,9 +2215,11 @@ Until #411, Aer, CUNQA and the bridge received the base seed on every call,
 so batch slot `i` was sampled with the same random numbers in every
 generation, unlike the native backend; seeded results on those backends
 changed in 0.8.0. A derived per-call seed is a full 64-bit value; Aer and
-CUNQA receive it masked to 63 bits (`local.py`, `cunqa.py`). **Enforcing tests:** `tests/python/test_seed_streams.py`
-(the seeds Aer and the fake CUNQA receive over a `train`, read off the
-`run_qcs` seam, and their replay), `consecutive_calls_get_their_own_streams`
+CUNQA receive it masked to 63 bits (`local.py`, `cunqa.rs`). **Enforcing
+tests:** `tests/python/test_seed_streams.py`
+(the seeds Aer receives over a `train`, read off the `run_qcs` seam, and
+those every QPU of the fake CUNQA runs with, read off its `run` calls, and
+their replay), `consecutive_calls_get_their_own_streams`
 in `crates/polypus-infrastructure/src/native.rs`,
 `crates/polypus-subprocess-backend/tests/seed_streams.rs` (the seeds the
 reference worker receives) and the `CallSeeds` tests in
@@ -2125,14 +2297,18 @@ path and id format (`unique_id_from`)), `crates/polypus/src/exceptions.rs`
 `crates/polypus-infrastructure/src/execution_config.rs` (the fallible draws
 `random_seed_from` / `random_id_bytes_from` and their error messages) and
 `crates/polypus-infrastructure/src/native.rs` (same-seed reproduces /
-omitted-seed differs at the backend level). CUNQA's
-`seed` forwarding follows the same shape as Aer's on the Rust side
-(`crates/polypus-infrastructure/src/cunqa.rs` mirrors `local.rs`) and is pinned
-end to end against a fake CUNQA SDK by `tests/python/test_cunqa_run_flow.py`
-(per-QPU seeds, 63-bit mask, same seed reproduces, reported seed replays). The
+omitted-seed differs at the backend level). CUNQA's seeds are derived on the
+Rust side (`qpu_seed` in `crates/polypus-infrastructure/src/cunqa.rs`) and sent
+as `seeds`, one per circuit, which `cunqa.py` forwards as they are; they are
+pinned end to end against a fake CUNQA SDK by
+`tests/python/test_cunqa_run_flow.py`
+(per-QPU seeds, 63-bit mask, same seed reproduces, reported seed replays) and
+`tests/python/test_seed_streams.py` (every QPU of every call of a `train`), and
+the derivation by the `qpu_seed` tests in
+`crates/polypus-infrastructure/src/cunqa.rs`. The
 `cunqa` package isn't installed in CI; the opt-in
-`tests/python/test_cunqa_real.py` checks the same on a real family and passed
-on CUNQA 3.0.0.
+`tests/python/test_cunqa_real.py` checks the same on a real family; it passed
+on CUNQA 3.0.0 with the derived seeds of #635.
 
 ---
 
@@ -2142,10 +2318,11 @@ on CUNQA 3.0.0.
 each row of `x_train` to the feature-map parameters, and hands the resulting
 circuits to the optimizer, which searches a `dimensions`-wide vector and binds
 it to the ansatz's free parameters. Two shape agreements must hold, and both are
-validated **upfront** with a clear `ValueError` — before any circuit is composed
-or executed — rather than surfacing as a silent truncation or a cryptic Qiskit
-binding error deep inside the oracle. A third agreement governs the optional
-labels.
+validated **upfront** with a clear `ValueError` — before any row is bound or
+anything runs (`dimensions` even before the circuits are composed) — rather
+than surfacing as a silent truncation or a cryptic Qiskit binding error deep
+inside the oracle. The values of the rows and the optional labels are checked
+upfront too.
 
 - **Row width.** Every row of `x_train` must have **exactly
   `len(feature_map.parameters)`** elements. A longer row would silently drop the
@@ -2154,7 +2331,28 @@ labels.
   Qiskit error inside the oracle. Either case is a `ValueError` reporting the
   offending **0-based** row index and both lengths (row features vs.
   `len(feature_map.parameters)`), consistent with how `x_train` is indexed as an
-  array/list on the Python side.
+  array/list on the Python side. The values a row yields when iterated are
+  counted too (reading at most one value more than the feature map expects,
+  so an endless one is refused as well, as having more than
+  `len(feature_map.parameters)` features), so a row whose `__len__` disagrees
+  with them is the same `ValueError` (#638); zipping them would otherwise drop
+  or leave features unbound as well.
+- **Values.** Every value of a row of `x_train` is a real number. A complex
+  one, Python's or NumPy's, whatever its imaginary part and whatever holds it
+  (a list, a NumPy array of complex dtype, an object array, a 0-d array), is a
+  `TypeError` naming it as `x_train[r][c]` (0-based), as `Model.fit` refuses a
+  complex `x` (C-11, #602); a value that reads as a float but is `NaN` or
+  infinite is a `ValueError` (`polypus.ConfigurationError`) naming it the same
+  way, with its value, as the native readers of rows do (C-11, #695). Each
+  row's width is checked first, then its complex values, then its
+  non-finite ones; every row is checked before any is bound (#638). Any other
+  value (a `bool`, an `int`, a NumPy real scalar) is handed to Qiskit as it is,
+  and a value that does not read as a float (`float()` raises `TypeError`,
+  `ValueError` or `OverflowError`: a `str`, an unbound `ParameterExpression`, an
+  `int` too large for a float) is left to Qiskit's binding, as before. Any other
+  exception a value's `__float__` raises (a `LookupError`, a
+  `KeyboardInterrupt`) propagates unchanged, as an `__index__`'s does for the
+  integer arguments.
 - **Dimensions.** `dimensions` must be **exactly `len(ansatz.parameters)`**. This
   mirrors `train`, which validates `dimensions` against the circuit's free
   parameter count (`circuit_source.num_params()`); that symmetry was documented
@@ -2179,9 +2377,13 @@ labels.
 
 **Inference (`polypus.qml.predict`).** The same agreements hold, so a model runs
 the circuit it was trained as: each row of `x` has exactly
-`len(feature_map.parameters)` values (the row-width `ValueError`, naming `x`),
-and `params` has exactly `len(ansatz.parameters)` finite values. An empty `x` is
-rejected too, all before anything runs.
+`len(feature_map.parameters)` values, each a finite real number (the row-width
+`ValueError` and the value checks above, naming `x`), and `params` has exactly
+`len(ansatz.parameters)` finite values. An empty `x` is
+rejected too, all before anything runs. A complex value in `params`, Python's or
+NumPy's, whatever its imaginary part, is a `TypeError` naming its position
+(`params[1]`), raised as the arguments are read, before the checks of `x`
+(#637).
 
 A row whose length cannot be read (e.g. a generator with no `__len__`) is a
 legitimate type error and propagates as-is; it is not masked into the messages
@@ -2195,11 +2397,21 @@ than the feature map, a feature value Qiskit rejects) is raised as
 #218).
 
 **Enforcing test:** `tests/python/test_qml_train_validation.py` (every rejection,
-with nothing executed, NumPy's complex labels included), the `extract_labels_*`
-unit tests in `crates/polypus/src/bindings/extract.rs` (the label checks, a
-complex label included), `tests/python/test_qml_supervised.py` (each sample's
-counts meet its own label; the objective calling convention) and
-`tests/python/test_qml_predict.py` (the inference agreements) and
+with nothing executed, NumPy's complex labels, the complex and non-finite
+values of `x_train` and a row whose `__len__` disagrees with its values, an
+endless one included; a generator of rows still trains), the
+`extract_labels_*` unit tests in `crates/polypus/src/bindings/extract.rs` (the
+label checks, a complex label included), `tests/python/test_qml_supervised.py`
+(each sample's counts meet its own label; the objective calling convention),
+`tests/python/test_qml_predict.py` (the inference agreements, the complex and
+non-finite values of `x` and a row whose `__len__` disagrees with its values,
+an endless one included), `tests/python/test_complex_arguments.py` (a
+complex `params` of `qml.predict` and `initial_point` of `qml.train`, naming
+its position, with the `a_named_reader_*` unit tests in
+`crates/polypus/src/bindings/extract.rs`), `tests/python/test_qml_error_propagation.py`
+(no row bound before every row is checked, a value that does not read as a
+float left to Qiskit, and any other exception from a `__float__` propagated
+unchanged, for both entry points) and
 `tests/python/test_qml_native.py` (native pieces rejected by both).
 
 ---
@@ -2274,7 +2486,7 @@ a test failing).
 (Python: `Circuit.from_qasm3`, `Circuit.to_qasm3(params=None)`,
 `Circuit.param_names`) read and write the **OpenQASM 3 profile with Qiskit
 phase conventions** — never "a subset of OpenQASM 3": the straight-line part of
-OpenQASM 3.0 that carries a parameterised, terminal-measurement circuit. Its
+OpenQASM 3.0 that carries a parameterised circuit without dynamic instructions. Its
 `stdgates.inc` is the one of tag `spec/v3.1.0`
 (`c717508162a0eac892fa32134716fe77a284e835`), whose gate list is that of
 `spec/v3.0.0` (`51c36946c687c8b17000962f6ce735ca1d1c9b3b`) with `pow(1/2)`
@@ -2286,11 +2498,16 @@ written `pow(0.5)`.
 `input float[64] name;` and `input float name;` (both binary64); calls of `U`,
 of the `stdgates.inc` gates and of earlier `gate` declarations (bodies of gate
 calls only); `barrier`; measurements `c[i] = measure q[j];`, `c = measure q;`,
-`measure q -> c;` (C-4 applies unchanged); angle expressions over the inputs
+`measure q -> c;` (a circuit that C-4 classifies as dynamic is not accepted); angle expressions over the inputs
 (in a body, over the gate's parameters): numbers, `pi`/`π`, `tau`/`τ`,
 `euler`/`ℇ`, `+ - * /`, unary minus, `**` (right-associative, binding tighter
 than unary minus), and `sin cos tan arcsin arccos arctan exp log sqrt`;
 Unicode identifiers; `//` and `/* */` comments.
+
+**Dynamic circuits (ADR 0011).** The profile is unchanged: it keeps
+rejecting `if` and `reset`, and `to_qasm3` rejects a dynamic circuit with
+`CircuitError::DynamicCircuit`, whose message names the OpenQASM 2.0 path, so
+import and export stay symmetric.
 
 **Rejected**, each as `CircuitError::Parse` naming the construct and its
 1-based line (a construct both dialects reject is worded as the OpenQASM 2.0
@@ -2878,7 +3095,11 @@ holds, is the same `ValueError` at the call.
 **Execution integers.** `shots`, `n_qpus`, `nodes` and `cores_per_qpu`
 (unsigned 32-bit integers) and `seed` (unsigned 64-bit) of `Model.fit`,
 `TrainedModel.predict`/`run`, `qml.expval`, `qml.jacobian`, `qml.vjp` and
-`qml.kernel_matrix` follow the rule of the counts, at the entry point:
+`qml.kernel_matrix`, and of the Qiskit entry points `run_quantum_circuit`,
+`polypus.train`, `polypus.qml.train` and `polypus.qml.predict`, with
+`dimensions` (unsigned 32-bit) of `train` and `qml.train`, and the `nodes`
+and `cores_per_qpu` of `polypus.Cunqa` when it is built, follow the rule of
+the counts, at the entry point:
 
 - a negative one, or one larger than its type holds (4294967295;
   18446744073709551615 for `seed`), is a `polypus.ConfigurationError` naming
@@ -2890,13 +3111,20 @@ holds, is the same `ValueError` at the call.
   it is `nodes must be an integer >= 0, got -1`. A negative `seed` is `seed
   must be an integer >= 0 or None, got -1`, `polypus.torch`'s words. `nodes`
   and `cores_per_qpu` are refused on every infrastructure, although `0` is
-  refused on `cunqa` only;
+  refused on `cunqa` only. A negative `dimensions` is `dimensions must be an
+  integer >= 0, got -1`, the bound of its type: the binding takes `0`, which
+  some optimizers refuse (C-5);
 - a `bool` (`True` is not one shot), NumPy's `bool_` included, or another
   type (a `float` such as
-  `16.0`, a `str`, `None` except for `seed`) is a `TypeError`, raised as the
+  `16.0`, a `str`, `None` where the argument does not take it) is a
+  `TypeError`, raised as the
   arguments are read, before any check of the call; an object with
   `__index__` (a NumPy integer) is the integer it returns, which an
-  out-of-range message shows;
+  out-of-range message shows. `None` is a valid `seed` everywhere, and a
+  valid `nodes` or `cores_per_qpu` of `run_quantum_circuit` and `qml.predict`
+  (not given: 1 and 2); in `train` and `qml.train`, without `target=`, a
+  `nodes` or `cores_per_qpu` of `None` is still the missing argument's
+  `TypeError`;
 - each range is checked at its place in the order of the checks, one
   argument after the other: `shots`'s range then its `>= 1`, then `n_qpus`'s
   range then its `>= 1`; `nodes`'s range then, on `cunqa`, its `>= 1`, then
@@ -2905,11 +3133,88 @@ holds, is the same `ValueError` at the call.
   and in `fit`, which has no such refusal, after `id` and `loss`, before the
   optimizer seed is resolved (C-7). The narrower range of Aer and CUNQA
   (below `2**63`, C-7 **Seed range**) is checked later, once the backend's
-  configuration is built.
+  configuration is built;
+- on the Qiskit entry points each range takes the place of the same check:
+  - `run_quantum_circuit`: `target=`'s conflicts and the required
+    `infrastructure`, then `shots`, `n_qpus`, `nodes`, `cores_per_qpu` and
+    `walltime` as above, then the circuit (and the rule that keeps a Qiskit
+    one off the native backend and QMIO), then `seed`'s range, then a `seed`
+    on `qmio` refused;
+  - `train`: `target=`'s conflicts and the required `infrastructure`,
+    `nodes` and `cores_per_qpu`, then `id` given, then `shots` to
+    `walltime` as above, then `id`'s charset (C-9), then `seed`'s range
+    before the optimizer seed is resolved, then `dimensions`'s range right
+    before it is compared with the native circuit's parameters, then the
+    optimizer (C-5), `final_shots` and `callback`;
+  - `qml.train`: the same selection and `shots` to `id`'s charset, then the
+    native QML pieces refused, then `seed`'s range before the optimizer seed
+    is resolved, then the rule on the native backend and QMIO, then
+    `dimensions`'s range right before it is compared with the ansatz's
+    parameters, then the optimizer, `final_shots` and `callback`;
+  - `qml.predict`: the selection, `shots` to `walltime`, the native QML
+    pieces and the rule on the native backend and QMIO refused, then
+    `params`, the rows and an empty `x` (C-8), then `seed`'s range;
+  - `polypus.Cunqa(nodes, cores_per_qpu, walltime)`: `nodes`'s range, then
+    its `>= 1`, then the same for `cores_per_qpu`, then `walltime`, all
+    with the messages of `cunqa` above, as the `_target_of` test helper
+    checks its own `infrastructure`.
+
+  With `target=`, a `nodes` or `cores_per_qpu` given at all, even out of
+  range, is the conflict with `target=` (C-1), never its range.
+  `final_shots` (C-5) and `polypus.External`'s `max_evaluations` read their
+  integers the same way: a `bool` or another type is a `TypeError` as the
+  arguments are read, and `0`, a negative or an oversized one is refused at
+  its place with `{name} must be an integer >= 1, got …` or `{name} must be
+  at most {max}, got …`, showing the integer.
 
 `Dataset.train_test_split(seed=…)` follows the same rule as a builder: an
 out-of-range `seed` is a plain `ValueError` with the same message, a `bool` a
 `TypeError`, a NumPy integer the integer it holds.
+
+**Builder integers.** The rule above also covers the integers of the
+builders (#681). For the optimizers `DE`, `PSO`, `QNG`, `CMAES`, `Adam`,
+`SPSA` and `Rotosolve`, that is every integer setting: the counts and
+`population_size` are unsigned 32-bit integers, and `seed` is an unsigned
+64-bit one. These settings are checked both when passed to the constructor
+and when assigned. It also covers every integer of `polypus.Circuit`:
+`num_qubits`, each qubit and classical bit of a gate or `measure`,
+`barrier`'s and `compose`'s `qubits`, and `draw`'s `fold`. And it covers
+`Param(index)`, `qft(num_qubits)`, `shor_order_finding(a, modulus,
+counting_qubits)` (`a` and `modulus` are 64-bit), and `num_vars` and each
+index of the terms of `Qubo` and `Ising`. The `usize` integers are as wide as
+the platform's `usize`: 2⁶⁴ − 1 on the 64-bit platforms Polypus ships wheels
+for. For all of them:
+
+- a `bool` (NumPy's `bool_` included) or a value of another type (a `float`,
+  `None` where the integer does not take it) is a `TypeError`, raised as the
+  arguments are read; an object with `__index__` (a NumPy integer) is the
+  integer it returns;
+- a negative value, or one larger than its type holds, is refused with a
+  message that names the argument and shows the integer, never with PyO3's
+  `OverflowError`: `generations must be an integer >= 0, got -1`,
+  `generations must be at most 4294967295, got 4294967296`. An optimizer's
+  `seed` and `CMAES.population_size`, which also take `None`, say `must be
+  an integer >= 0 or None`. An integer inside a list or a term is named by
+  its position as Python indexes it (`qubits[1]`, `linear[0][0]`,
+  `quadratic[2][1]`);
+- the class of the error is the object's own: `polypus.ConfigurationError`
+  on an optimizer, as for its `strategy` and `rule`, and a plain `ValueError`
+  on a circuit, a template or an observable, as for their other checks;
+- an optimizer constructor checks the ranges in the order of its signature,
+  after the `TypeError`s and before its `strategy`, `rule` and rates; a
+  refused integer leaves the circuit unchanged (its gates, parameters and
+  classical bits), and a refused assignment leaves the setting as it was
+  (`del` of a setting is still an `AttributeError`);
+- only the bound of the type is checked here. An optimizer setting's own
+  minimum (`max_iters >= 1`, DE `population_size >= 4`, …) is still a C-5
+  precondition, checked when `train`, `qml.train` or `Model.fit` starts:
+  `Adam(max_iters=0)` is built and then refused there. DE has no minimum of
+  `generations`, so `DE(generations=0)` runs its first population only;
+- `polypus.shor.factor`, which reads its integers in Python, raises
+  `ValueError` for `shots >= 2**32` and for a `seed` outside `[0, 2**64)`.
+
+The signatures keep showing their literal defaults (`generations=100`). The
+`.pyi` stubs still type these integers as `int`.
 
 **Training (`Model.fit`).** `fit(x, y=None, *, method, loss=None, …)`; every
 argument after `y` is keyword-only and `method` is required. It returns a
@@ -2932,7 +3237,22 @@ is also a `ValueError` (#418), as `train`'s do:
   losing its imaginary part (#602).
   The same holds for every native reader of rows (`predict`, `run`,
   `qml.Dataset`, the primitives, `qml.kernel_matrix`) and, naming the index,
-  for the labels of `y` and of `qml.Dataset(x, y)`.
+  for the labels of `y` and of `qml.Dataset(x, y)`. It holds too, naming the
+  argument and the position, for `params` (`Model.bind`, `Model.circuit`,
+  `qml.expval`, `qml.jacobian`, `qml.vjp`), `fit`'s `initial_point`, the
+  coefficients of `qml.Observable` (`terms[1][0]`), `Readout`'s `threshold`
+  and the real arguments of `Dataset` (`train_test_split`'s `test_fraction`,
+  and the `lo`, `hi` and `ranges` of `scale_features_to` and
+  `scale_features_with`): a complex value there is a `TypeError`, raised as
+  the arguments are read, before any `float()` (#637).
+  A value that reads as a float but is `NaN` or infinite is named the same
+  way, with its value, as C-8 names one of `x_train`: `x[r][c] is NaN; every
+  feature must be a finite number` (`x1`/`x2` for `qml.kernel_matrix`), the
+  first in row-major order; a label of `qml.Dataset(x, y)` as `y[i] is NaN;
+  labels must be finite numbers`, as `fit`'s `y` already is (C-8). Only the
+  message is shared: each reader keeps its exception
+  (`polypus.ConfigurationError`, a plain `ValueError` for `qml.Dataset`)
+  (#695).
 - **Labels and loss.** With labels, `loss` is required and is a supervised
   loss; `"expectation"` (which ignores labels) is an error. Without
   labels (`y=None`, or a `Dataset` built without them), `loss=None` means
@@ -2982,7 +3302,9 @@ is also a `ValueError` (#418), as `train`'s do:
   their integers the **Execution integers** rule above.
 
 **Inference.** `model.bind(params)` checks that `params` has exactly
-`num_params` finite values (`ValueError` otherwise) and returns an immutable
+`num_params` finite values (`ValueError` otherwise), each a real number (a
+complex one is a `TypeError` naming its position, as in **Data**), and
+returns an immutable
 `TrainedModel`; the `Model` is unchanged. `TrainedModel.predict(x, *, …)`
 returns one decision per row: an `int` for `"sign"` and `"threshold"` (±1) and
 for `"argmax"` (the class index), a `float` for `"raw"` (the expectation).
@@ -3004,13 +3326,15 @@ fixed, the trainable layers, the readout's basis change and the terminal
 `measure_all`. It is the model's only circuit, since the readout resolves to a
 single basis group. Without `params` the trainable angles stay free:
 `num_params` equals the model's and `param_names` are `theta_0`, `theta_1`, …,
-in the order of `best_params`. With `params` (checked as `bind` checks them) it
+in the order of `best_params`. With `params` (checked as `bind` checks them: a
+complex value is a `TypeError` naming its position) it
 is `model.bind(params).circuit(x)`, every angle fixed and `num_params == 0`.
 The bound circuit is the one `run` and `predict` execute for that row: run on
 the native simulator with the same seed and shots it gives `run([x])`'s counts,
 and its statevector gives `run([x], exact=True)`'s probabilities. `x` is
 checked as a row of `fit`: a feature count the encoders cannot carry, a
-non-finite value or, for the amplitude encoder, a zero sample is a
+non-finite value (named `x[c] is NaN; every feature must be a finite number`,
+its 0-based position in `x`) or, for the amplitude encoder, a zero sample is a
 `ValueError`; several rows or a `Dataset` is a `TypeError`, and so is a
 complex value, naming its 0-based position in `x` as a row's does (not the
 `TypeError` for what is not one sample). These are plain
@@ -3094,7 +3418,10 @@ Python, for a training loop of the caller's own:
   waves, and, during an exact block's adjoint runs, inside the block: the
   calling thread, the one a Ctrl+C can be seen on, polls the run's interrupt
   guard while they run on rayon's threads and stops them, with the same
-  `KeyboardInterrupt`. The result does not depend on the blocks: rows come back in row
+  `KeyboardInterrupt`. With shots on the native backend the planner does the
+  same inside a wave long enough to be watched (ADR 0010), so Ctrl+C also
+  stops such a wave in flight. The
+  result does not depend on the blocks: rows come back in row
   order, and a call on some rows equals the concatenation of calls on chunks
   of them (for `vjp`'s `"params"`, which sums over the rows, their sum, to
   rounding: the rows are summed in row order whatever the blocks).
@@ -3111,7 +3438,8 @@ Python, for a training loop of the caller's own:
   `x`); the model and rows against `wrt` ((g)'s errors); the range of `seed`,
   then a `seed` on `qmio`, then a `seed` of `2**63` or more on Aer or CUNQA
   (C-7). The `TypeError` for `model` comes first, and before it, as the
-  arguments are read, that of an execution integer that is not an integer (a
+  arguments are read, in their order: that of a complex value in `params`
+  (#637), then that of an execution integer that is not an integer (a
   `bool` included). Only
   NumPy's `ValueError` becomes the cotangent's `ConfigurationError`; any other
   exception of NumPy's (a `MemoryError`) propagates as it is.
@@ -3155,7 +3483,9 @@ seed=None, exact=False)` exposes (h) to Python:
   `qraise` on CUNQA — closed on every way out, errors and Ctrl+C included. The
   pairs run in sequential blocks sized like `qml.expval`'s rows
   (`candidate_window_size`, one circuit per pair), with the GIL released for
-  the whole loop; Ctrl+C raises `KeyboardInterrupt` between blocks and waves.
+  the whole loop; Ctrl+C raises `KeyboardInterrupt` between blocks and waves
+  and, with shots on the native backend, inside a wave long enough to be
+  watched, which the planner stops in flight (ADR 0010).
   The exact kernel is one call that bounds its own memory (no blocks), on
   either of its routes, watched from the calling thread like an exact
   `qml.jacobian` block, so Ctrl+C stops it in flight with the same
@@ -3180,7 +3510,8 @@ seed=None, exact=False)` exposes (h) to Python:
   amplitude encoding, a non-binary one for basis encoding); the same for
   `x2`, whose rows must be as wide as `x1`'s; a matrix too large; the range
   of `seed`, then a `seed` on `qmio`, then a `seed` of `2**63` or more on Aer
-  or CUNQA (C-7). The messages name `x1` or `x2`.
+  or CUNQA (C-7). The messages name `x1` or `x2` (a non-finite value as
+  `x1[r][c] is …`, with no `x1:` prefix).
 
 **The PyTorch layer (`polypus.torch`).** `polypus.torch.QuantumLayer(model, *,
 initial_params=None, <qml.expval's execution arguments>)` is a
@@ -3342,7 +3673,11 @@ reads, a JSON file shared with the `polypus-qml` crate's `TrainedModel`:
     (`a_backend_*`, `the_lift_*`, `many_circuits_per_item_*`,
     `the_window_is_never_zero`): `qml.expval`/`qml.jacobian`/`qml.vjp`/
     `qml.kernel_matrix`'s
-    execution.
+    execution;
+  - the `a_named_reader_*` tests in `crates/polypus/src/bindings/extract.rs`:
+    the readers of the real arguments refuse a complex value (Python's, or one
+    of `numbers.Complex` that is not `numbers.Real`) naming its position, and
+    otherwise read what PyO3 reads, with its errors.
 - **Python:** `tests/python/test_qml_native.py` (construction, the option
   sets, every construction check, `Dataset` splits and scaling, the
   `qml.train`/`qml.predict` rejection), `test_qml_native_layers.py` (what each
@@ -3372,6 +3707,16 @@ reads, a JSON file shared with the `polypus-qml` crate's `TrainedModel`:
   `x`, `x1`/`x2` and `y`, in every container, whatever its imaginary part;
   `x` read before the cotangent; a `bool` still 0 or 1; the other rejections
   of `x` unchanged),
+  `test_complex_arguments.py` (a complex value refused with a `TypeError`
+  naming the argument and its position, and no `ComplexWarning`, in `params`,
+  `fit`'s `initial_point`, the coefficients of `qml.Observable`, `Readout`'s
+  `threshold` and `Dataset`'s real arguments, in every container, whatever its
+  imaginary part; `params` before every other error of the primitives; real
+  values, `None` and PyO3's other errors unchanged),
+  `test_qml_native_non_finite.py` (a `NaN` or infinite value named with its
+  position and value by every native reader of `x`, `x1`/`x2` and
+  `qml.Dataset`'s `y`, in a list and a NumPy array, each reader keeping its
+  exception),
   `test_qml_native_kernel.py` (`qml.kernel_matrix`: types, shape and
   contiguity, every encoder against a NumPy closed form and Qiskit's own
   statevectors, symmetry bit for bit, the executed diagonal, PSD, the circuits
@@ -3400,7 +3745,9 @@ reads, a JSON file shared with the `polypus-qml` crate's `TrainedModel`:
   native QML cases of `test_interrupt.py` (Ctrl+C during `fit`, with and
   without a `callback`, during `qml.jacobian` and `qml.vjp`, exact and
   sampled, and inside one long exact block, and during `qml.kernel_matrix`,
-  exact and sampled; the minibatch rescore runs with the GIL released),
+  exact and sampled; `test_qml_expval_with_shots_stops_mid_wave`: inside a
+  long sampled wave on the native backend; the minibatch rescore runs with
+  the GIL released),
   `test_qml_adjoint.py` (the adjoint and the parameter-shift fallback give the
   same `qml.jacobian`, `qml.vjp` and `fit` with Adam, the fallback logged, and
   no memory for one statevector the exact path's error; the same comparison
@@ -3423,7 +3770,33 @@ reads, a JSON file shared with the `polypus-qml` crate's `TrainedModel`:
   CUNQA and its type's bound elsewhere, the signatures still showing their
   defaults, and
   `Dataset.train_test_split`'s `seed`: a plain `ValueError`, a `TypeError`
-  for a `bool`, NumPy's too, a NumPy seed giving the same split), and
+  for a `bool`, NumPy's too, a NumPy seed giving the same split),
+  `TestQiskitExecutionIntegers` in `test_configuration_errors.py` and
+  `test_qiskit_execution_ints.py` (the same rule on `run_quantum_circuit`,
+  `train`, `qml.train` and `qml.predict`, `dimensions` included: every
+  out-of-range value a `polypus.ConfigurationError` by name and value and
+  every `bool` or other type a `TypeError`, before any CUNQA call; the
+  order of the checks of each, `target=`'s conflict before a range; `None`,
+  `0` off CUNQA, NumPy integers and the largest values still taken; the
+  signatures still showing their defaults; and `final_shots`'s `TypeError`
+  before the optimizer's checks), `test_targets.py` (`polypus.Cunqa` and
+  `_target_of`: the ranges, the `bool`, the order and the signatures),
+  `test_final_shots.py`, `test_qml_native_initial_point_final_shots.py`
+  and `test_external.py` (`final_shots` and `max_evaluations`: the `bool`'s
+  `TypeError` and an out-of-range NumPy integer shown as the integer),
+  `test_builder_integers.py` (**Builder integers**: every integer setting of
+  the seven optimizers, passed and assigned, every gate of `polypus.Circuit`
+  through a table checked against its methods and signatures, `measure`,
+  `barrier`, `compose`, `draw`, `Param`, `qft`, `shor_order_finding`, `Qubo`
+  and `Ising`: each out-of-range value refused by name and value with the
+  object's class, the `bool`, NumPy's `bool_` and a `float` a `TypeError`,
+  NumPy integers and the largest values taken, the object unchanged after a
+  refusal, the order of the checks, the signatures, and C-5's minimums still
+  refused by `train` only), the `de-generations` and `adam-max_iters-set`
+  cases of `TestConfigurationErrorClass` in `test_configuration_errors.py`,
+  the `crates/polypus/src/bindings/extract.rs` test of the readers
+  (`a_builder_integer_out_of_its_type_is_refused_by_name_with_its_class`),
+  and
   the `Model.fit` cases of `test_callback.py` (its
   `callback`'s `TypeError` before the CUNQA seam and after `final_shots`, one
   call per iteration for every optimizer, Adam's `evaluations`, a stop that

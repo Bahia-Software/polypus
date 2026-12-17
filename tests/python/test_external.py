@@ -221,34 +221,43 @@ class TestTheObject:
         with pytest.raises(TypeError):
             polypus.External()
 
-    @pytest.mark.parametrize(
-        ("value", "shown", "error"),
-        [
-            (0, "0", ValueError),
-            (-1, "-1", ValueError),
-            # Not an integer: a TypeError, as for an integer argument.
-            (2.5, "2.5", TypeError),
-            (10.0, "10.0", TypeError),
-            (True, "True", TypeError),
-            ("10", "'10'", TypeError),
-            (None, "None", TypeError),
-            ([10], "[10]", TypeError),
-        ],
-    )
-    def test_max_evaluations_must_be_a_positive_integer(self, value, shown, error):
+    @pytest.mark.parametrize(("value", "shown"), [(0, "0"), (-1, "-1")])
+    def test_max_evaluations_must_be_at_least_one(self, value, shown):
         import polypus
 
         message = f"max_evaluations must be an integer >= 1, got {shown}"
-        with pytest.raises(error, match=re.escape(message)) as raised:
+        with pytest.raises(polypus.ConfigurationError, match=re.escape(message)):
             polypus.External(RandomSearch(DIMENSIONS), value)
         method = polypus.External(RandomSearch(DIMENSIONS), 3)
-        with pytest.raises(error, match=re.escape(message)):
+        with pytest.raises(polypus.ConfigurationError, match=re.escape(message)):
             method.max_evaluations = value
         assert method.max_evaluations == 3
-        # Only the out-of-range integers are configuration errors.
-        assert isinstance(raised.value, polypus.ConfigurationError) == (
-            error is ValueError
-        )
+
+    @pytest.mark.parametrize("value", [2.5, 10.0, "10", None, [10]])
+    def test_max_evaluations_that_is_not_an_integer_is_a_type_error(self, value):
+        # As for every integer argument: PyO3's own `TypeError`, never a
+        # configuration error (C-11).
+        import polypus
+
+        with pytest.raises(TypeError) as raised:
+            polypus.External(RandomSearch(DIMENSIONS), value)
+        assert not isinstance(raised.value, polypus.ConfigurationError)
+        method = polypus.External(RandomSearch(DIMENSIONS), 3)
+        with pytest.raises(TypeError):
+            method.max_evaluations = value
+        assert method.max_evaluations == 3
+
+    @pytest.mark.parametrize("value", [True, False, np.True_, np.False_], ids=str)
+    def test_a_bool_max_evaluations_is_the_type_error_of_every_integer(self, value):
+        import polypus
+
+        message = f"expected an integer, got a bool ({value})"
+        with pytest.raises(TypeError, match=re.escape(message)):
+            polypus.External(RandomSearch(DIMENSIONS), value)
+        method = polypus.External(RandomSearch(DIMENSIONS), 3)
+        with pytest.raises(TypeError, match=re.escape(message)):
+            method.max_evaluations = value
+        assert method.max_evaluations == 3
 
     def test_max_evaluations_fits_in_64_bits(self):
         import polypus
@@ -261,6 +270,14 @@ class TestTheObject:
             ),
         ):
             polypus.External(RandomSearch(1), 2**64)
+        # A NumPy integer by the integer it holds, not its `repr` (#672).
+        method = polypus.External(RandomSearch(1), np.uint64(7))
+        assert method.max_evaluations == 7
+        with pytest.raises(
+            polypus.ConfigurationError,
+            match=r"^max_evaluations must be an integer >= 1, got -1$",
+        ):
+            method.max_evaluations = np.int64(-1)
 
     @pytest.mark.parametrize("raised", [LookupError, KeyboardInterrupt])
     def test_an_exception_from_index_propagates_unchanged(self, raised):

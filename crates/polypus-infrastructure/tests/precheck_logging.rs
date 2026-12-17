@@ -51,7 +51,7 @@ fn check_circuit_logs_nothing_while_execution_logs_the_rejection() {
 
     let rejected = BoundCircuit::Qasm2(
         "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\ncreg c[1];\n\
-         reset q[0];\nmeasure q[0] -> c[0];\n"
+         if (c == 0) x q[0];\nmeasure q[0] -> c[0];\n"
             .to_string(),
     );
     let accepted = BoundCircuit::Qasm2(
@@ -89,7 +89,7 @@ fn check_circuit_logs_nothing_while_execution_logs_the_rejection() {
     );
     assert!(
         errors[0].contains("native backend could not parse OpenQASM 2.0")
-            && errors[0].contains("'reset' is not supported"),
+            && errors[0].contains("this 'if' form is not supported"),
         "{errors:?}"
     );
 }

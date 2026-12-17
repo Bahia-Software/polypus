@@ -143,7 +143,9 @@ boundary stays out-of-process and explicit; see
   whole `optimize()` call, and the `Planner` runs a **host-interrupt check**
   between execution waves (inside `execute`) — the one place that boundary now
   lives, so both the VQC and QML oracles stay interruptible without their own
-  signal loop.
+  signal loop. For a backend that can stop a call in flight (native, QMIO) the
+  planner also runs it *during* a long enough wave, from the calling thread
+  (below).
   - **The `Planner` itself no longer names `py.check_signals()` — it moved to the
     edge.** The planner and all its types now live in the pyo3-free
     `polypus-backend` crate, so between waves it calls a small injected guard, the
@@ -160,6 +162,28 @@ boundary stays out-of-process and explicit; see
     token (`Scheduler::run`) and the check is a no-op — which is why `run` is
     documented as **not** interruptible and is never used on a Python-facing
     path.
+  - **Inside a wave, the planner watches from the calling thread (issue #438,
+    ADR 0010).** While a wave runs, the calling thread — the one
+    `check_signals` serves — is blocked inside the backend's call (the native
+    simulation runs on rayon's threads; QMIO's request is driven by `block_on`
+    until its reply or timeout), so it never reaches a poll. For a wave the
+    backend asks to be watched
+    (`QuantumBackend::interrupts_mid_wave`, asked per wave with its tasks: every
+    QMIO wave, and a native one whose estimated work makes the cost of watching
+    it negligible; never Aer or CUNQA, whose Python must stay on the
+    calling thread to process signals), the
+    planner makes the wave's call on a scoped thread (`std::thread::scope`,
+    joined before it moves on; a panic is resumed on the caller) and polls the
+    token from the calling thread every 25 ms. On a Ctrl+C it calls
+    `QuantumBackend::cancel()` — the native backend stops its simulations at
+    their next checkpoint, QMIO abandons its request without resending it — and
+    raises the consumed `KeyboardInterrupt`, never the backend's error; on a
+    cooperative cancel, `Cancelled`. The worker unparks the calling thread as it
+    ends, so a short wave does not wait for a poll. It watches only where the
+    guard can see a signal: `Interrupt::can_observe_on_current_thread`, which
+    `SignalInterrupt` answers `true` on Python's main thread only (recorded at
+    module initialisation). A run on another thread makes no attach during a
+    wave, as before; the between-wave poll is unchanged everywhere.
   The resulting `PyErr` — a `KeyboardInterrupt`, or an error raised by the user
   `expectation_function` / variance callback / `polypus.External` optimizer's
   `ask()` or `tell()` (which also call `py.check_signals()` before the user's
@@ -178,7 +202,9 @@ boundary stays out-of-process and explicit; see
   `backend.capabilities_for(tasks).max_concurrency`, a **batch-aware** companion
   to the frozen, argument-free `QuantumBackend::capabilities()`. The native and
   local backends cap their real concurrency by a statevector memory budget scaled
-  by the batch's *widest* circuit (`mem_budget::max_statevector_concurrency`);
+  by the batch's *widest* circuit (`mem_budget::max_statevector_concurrency`),
+  counting a dynamic circuit as the statevectors its branch tree holds
+  (`polypus_sim::statevectors_per_circuit`, ADR 0011);
   they override `capabilities_for` to expose that cap **only when the whole batch
   cannot be held in the budget at once** — the high-qubit regime — so a high-qubit
   batch is split into several waves and the between-wave interrupt check (the
@@ -231,7 +257,8 @@ boundary stays out-of-process and explicit; see
 - The same discipline applies to `run_quantum_circuit`: it releases the GIL
   around the whole `scheduler.run_cancellable(flow, &token)` call, where `token`
   carries the edge's `SignalInterrupt` guard; the `Planner` runs that guard between
-  execution waves (in `execute`), and the counts are converted to a Python object
+  execution waves (in `execute`) and, from the main thread, during a QMIO wave
+  or a long enough native one, and the counts are converted to a Python object
   back at the edge — GIL re-acquired — only after the run returns. A pending Ctrl+C surfaces there as a `KeyboardInterrupt`
   propagated verbatim through the function's `Result`, never swallowed or retyped.
 - `statevector` follows the same rule at a smaller scale: it releases the GIL
@@ -410,12 +437,16 @@ boundary stays out-of-process and explicit; see
 ## 5. `unsafe` policy
 
 - `unsafe` is allowed **only** in the `polypus-sim` kernels
-  (`crates/polypus-sim/src/kernels.rs`), where raw-pointer access to the
-  statevector is performance-critical, and in the one **signed-off exception**
-  below.
+  (`crates/polypus-sim/src/kernels.rs`), the one place where raw-pointer access
+  to the statevector could be worth it for performance, and in the one
+  **signed-off exception** below. The kernels hold no `unsafe` today: since
+  #427 they walk the buffer through disjoint slices. Bringing it back there
+  takes what any new site takes: a benchmark that justifies it
+  (`benchmarks/bench_kernels.py` times the dense kernels), the `// SAFETY:`
+  comment and explicit maintainer sign-off.
 - **Every** `unsafe` block keeps its `// SAFETY: ...` comment justifying the
-  invariants (indices `< 2^n = data.len()`; the amplitude pair does not
-  alias). Do not weaken those invariants.
+  invariants (for a kernel: indices `< 2^n = data.len()`, and no two tasks
+  touching the same amplitude). Do not weaken those invariants.
 - Adding `unsafe` anywhere else requires a benchmark that justifies it, the
   same `// SAFETY:` documentation, and explicit maintainer sign-off in the PR.
 - **Signed-off exception — `polypus-subprocess-backend`'s `pre_exec`.** The
@@ -446,13 +477,12 @@ boundary stays out-of-process and explicit; see
   sign-off.
 - **Enforcement.** The root `Cargo.toml` denies `unsafe_code` and
   `clippy::undocumented_unsafe_blocks` for every crate (`[workspace.lints]`).
-  Each authorised site carries its own block-scoped `#[allow(unsafe_code)]`:
-  the two blocks in `kernels.rs` (`apply_pairs`, shared by the dense and the
-  controlled 1-qubit kernels, and `apply_2q`) and the `pre_exec` above. So the
-  repository has exactly three of them, and any other `unsafe`, even a third
-  one in `kernels.rs`, fails to compile. A new site still needs the benchmark,
-  the `// SAFETY:` comment and the sign-off above. Its `allow` goes on that one
-  block, never on a module or a crate.
+  Each authorised site carries its own block-scoped `#[allow(unsafe_code)]`;
+  today there is one, the `pre_exec` above (the two blocks `kernels.rs` had
+  went with #427). So any other `unsafe`, in `kernels.rs` too, fails to
+  compile. A new site still needs the benchmark, the `// SAFETY:` comment and
+  the sign-off above. Its `allow` goes on that one block, never on a module or
+  a crate.
   The order is fixed: `#[allow(unsafe_code)]`, then the `// SAFETY:` comment,
   then the block. With the attribute between the comment and the block,
   `undocumented_unsafe_blocks` no longer sees the comment and reports the block
@@ -599,7 +629,12 @@ polypus.ParamExpr`), and since PyO3 0.29 the argument is named in an exception n
 3.10 the argument name is not reported at all. This is accepted, not a
 contract; `test_argument_conversion_error_format` in
 `tests/python/test_native_circuit.py` pins it so the next PyO3 bump cannot
-change it silently.
+change it silently. The exception is a complex value in a real argument or
+settable attribute that #637 lists (not yet an operand of `Param`/`ParamExpr`
+arithmetic): `RealReader` refuses it with its own `TypeError`, which names
+the argument and the value's position in the message on every Python version
+(`params[2]`, `bounds[1]`; `angle` for a gate angle, whose parameter only the
+note names) (#602, #637).
 
 **`Drop` must be panic-free.** No `Drop` impl may panic under any circumstance:
 a panic while another panic is already unwinding aborts the whole process,
@@ -645,7 +680,8 @@ and CUNQA `run_circuits`, `LocalBackend::capabilities_for`, CUNQA's `raise_qpus`
 parameter binding, `PyCallbackObservable`, the supervised objectives,
 `PyVarianceOracle`, the External bridge (`PyAskTell`), the training callback
 (`PyTrainObserver`, which calls `py.check_signals()` before the user's code, as
-`PyAskTell` does) and the planner's between-wave guard (`SignalInterrupt`). The
+`PyAskTell` does) and the planner's interrupt guard (`SignalInterrupt`, polled
+between waves and, from the main thread, during a watched one). The
 `attach_or` "unavailable" branch of each of these sites returns
 `polypus_infrastructure::InterpreterUnavailable` (in `attach.rs`), an error that
 holds nothing from Python and so can be formatted, logged or dropped anywhere.
@@ -775,9 +811,10 @@ the §2 `pyo3` bans.
 - [ ] If it touches the simulator: statevector normalized, gates unitary, and
       parallel == sequential with tests? (§4)
 - [ ] Deterministic given a seed? (§4)
-- [ ] Any new `unsafe`? Only in `sim/kernels.rs` (with `// SAFETY:` and a
-      benchmark) or the signed-off `pre_exec` exception in
-      `polypus-subprocess-backend`; anything else needs the same sign-off. (§5)
+- [ ] Any new `unsafe`? Only in `sim/kernels.rs` (with `// SAFETY:`, a
+      benchmark and maintainer sign-off; it has none today) or the signed-off
+      `pre_exec` exception in `polypus-subprocess-backend`; anything else needs
+      the same sign-off. (§5)
 - [ ] If it touches circuits: byte-identical round-trip and Qiskit
       compatibility preserved? (§7, contract C-2)
 - [ ] Heavy dependencies behind an opt-in feature? Default build lean? (§6)

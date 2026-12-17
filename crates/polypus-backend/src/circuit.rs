@@ -74,8 +74,10 @@ pub enum BoundCircuit {
 
 impl BoundCircuit {
     /// Cheap copy. Only the `Foreign` variant needs any provider machinery
-    /// (delegated to [`ForeignCircuit::clone_boxed`], e.g. a GIL-held ref-count
-    /// bump for Qiskit); the `Native` and `Qasm2` variants are plain Rust clones.
+    /// (delegated to [`ForeignCircuit::clone_boxed`]); the `Native` and `Qasm2`
+    /// variants are plain Rust clones, and a `Native` clone shares the
+    /// circuit's instruction list rather than copying it (see
+    /// [`ConcreteCircuit`]), so it costs the same whatever the circuit's size.
     pub fn duplicate(&self) -> BoundCircuit {
         match self {
             BoundCircuit::Native(circuit) => BoundCircuit::Native(circuit.clone()),
@@ -106,6 +108,9 @@ impl BoundCircuit {
     ///   parsed (an unsupported construct, a non-native program) or the
     ///   transpiled circuit cannot be re-emitted, the original text is returned
     ///   untouched rather than panicking.
+    /// - A dynamic circuit (ADR 0011) is returned untouched, in either variant,
+    ///   unless the transpiler [preserves dynamic
+    ///   instructions](Transpiler::preserves_dynamic_instructions).
     /// - [`Foreign`](Self::Foreign) is returned as-is: a provider transpiles its
     ///   own object internally, and rewriting one here would require reading its
     ///   gates through the provider SDK, crossing the deliberate native/foreign
@@ -114,7 +119,8 @@ impl BoundCircuit {
         // A guaranteed no-op transpiler changes nothing, so skip the parse →
         // transpile → re-emit round trip (Qasm2) and the trait-dispatch clone
         // (Native) entirely, keeping only the cheap representation-preserving
-        // copy. `Foreign` is already a passthrough via `duplicate`.
+        // copy (a `Native` one shares the instruction list). `Foreign` is
+        // already a passthrough via `duplicate`.
         if transpiler.is_identity() {
             return match self {
                 BoundCircuit::Native(cc) => BoundCircuit::Native(cc.clone()),
@@ -122,13 +128,28 @@ impl BoundCircuit {
                 BoundCircuit::Foreign(_) => self.duplicate(),
             };
         }
+        // A dynamic circuit only reaches a transpiler that declares it keeps
+        // dynamic instructions (ADR 0011): one that does not could drop a
+        // condition and leave its gate unconditional.
+        let hand_over =
+            |cc: &ConcreteCircuit| !cc.is_dynamic() || transpiler.preserves_dynamic_instructions();
         match self {
-            BoundCircuit::Native(cc) => BoundCircuit::Native(transpiler.transpile(cc, opts)),
+            BoundCircuit::Native(cc) if hand_over(cc) => {
+                BoundCircuit::Native(transpiler.transpile(cc, opts))
+            }
+            BoundCircuit::Native(cc) => BoundCircuit::Native(cc.clone()),
             BoundCircuit::Qasm2(qasm) => {
                 match polypus_circuit::ParameterizedCircuit::from_qasm2(qasm)
                     .and_then(|pc| pc.assign_parameters(&[]))
-                    .and_then(|cc| transpiler.transpile(&cc, opts).try_to_qasm2())
-                {
+                    .and_then(|cc| {
+                        if hand_over(&cc) {
+                            transpiler.transpile(&cc, opts).try_to_qasm2()
+                        } else {
+                            Err(polypus_circuit::CircuitError::DynamicCircuit {
+                                operation: "to_qasm2",
+                            })
+                        }
+                    }) {
                     Ok(transpiled) => BoundCircuit::Qasm2(transpiled),
                     // QASM that cannot be parsed, or whose transpiled circuit
                     // cannot be re-emitted, is left intact (best-effort, no panic).
@@ -265,6 +286,53 @@ mod tests {
         {
             BoundCircuit::Qasm2(text) => assert_eq!(text, original),
             _ => panic!("expected the original Qasm2 variant"),
+        }
+    }
+
+    /// The planner `duplicate`s every bound circuit for every wave, and the
+    /// Python-backed backends pass each one through an identity transpile:
+    /// neither copies a native circuit's instruction list (#430).
+    #[test]
+    fn duplicate_and_identity_transpile_share_a_native_gate_list() {
+        let native = BoundCircuit::Native(
+            ParameterizedCircuit::new(2)
+                .h(0)
+                .cx(0, 1)
+                .measure_all()
+                .assign_parameters(&[])
+                .unwrap(),
+        );
+        let gates = |circuit: &BoundCircuit| match circuit {
+            BoundCircuit::Native(cc) => cc.gates().as_ptr(),
+            _ => panic!("expected the Native variant"),
+        };
+        assert!(std::ptr::eq(gates(&native), gates(&native.duplicate())));
+        let transpiled = native.transpiled(&IdentityTranspiler, &TranspileOptions::default());
+        assert!(std::ptr::eq(gates(&native), gates(&transpiled)));
+    }
+
+    /// A dynamic circuit is never handed to a transpiler that does not declare
+    /// it keeps dynamic instructions (ADR 0011): it could drop a condition and
+    /// leave the gate unconditional. The circuit is returned as it is, as an
+    /// unparseable program is.
+    #[test]
+    fn a_dynamic_circuit_skips_a_transpiler_that_does_not_keep_it() {
+        struct DropsConditions;
+        impl Transpiler for DropsConditions {
+            fn transpile(&self, c: &ConcreteCircuit, _: &TranspileOptions) -> ConcreteCircuit {
+                panic!("handed a dynamic circuit: {:?}", c.gates())
+            }
+        }
+        let dynamic = polypus_circuit::ParameterizedCircuit::new(1)
+            .measure(0, 0)
+            .x(0)
+            .assign_parameters(&[])
+            .unwrap();
+        match BoundCircuit::Native(dynamic.clone())
+            .transpiled(&DropsConditions, &TranspileOptions::default())
+        {
+            BoundCircuit::Native(out) => assert_eq!(out, dynamic),
+            _ => panic!("expected the original Native variant"),
         }
     }
 }

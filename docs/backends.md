@@ -179,13 +179,17 @@ widest circuit), override `capabilities_for` instead and leave `capabilities()`
 alone — it is a frozen seam paired against planners up front.
 
 The built-in native and local backends do exactly that with
-`max_statevector_concurrency(widest_qubits, threads)` / `wave_concurrency`, which
-read the **active memory budget**: `POLYPUS_MEM_BUDGET` when valid (a byte count
+`max_statevector_concurrency(widest_qubits, threads, statevectors_per_circuit)` /
+`wave_concurrency`, which read the **active memory budget**: `POLYPUS_MEM_BUDGET` when valid (a byte count
 with an optional base-1024 `K`/`M`/`G`/`T` suffix — `32G`, `512M`), else the
 detected `MemAvailable`/cgroup limit minus a reserve, else a 16 GiB fallback
 (`mem_budget::active_budget()` reports the value and its `BudgetSource`). The cap
 throttles only; refusing a statevector that cannot fit even alone is
-`check_statevector_fits` (see `InsufficientMemory` above). Who refuses what, among
+`check_statevector_fits` (see `InsufficientMemory` above). `statevectors_per_circuit`
+is 1 for a terminal circuit; a dynamic one (ADR 0011) holds up to
+`polypus_sim::statevectors_per_circuit` statevectors, and when they do not fit the
+native backend recomputes branches instead of refusing, with the same counts. Who
+refuses what, among
 the built-in backends: native, `polypus.statevector` and Aer with
 `sim_method="statevector"` refuse in Rust on the `16 · 2^n` model; Aer with any
 other method receives the known budget as `max_memory_mb` and refuses by itself
@@ -272,12 +276,12 @@ next ask(), took ... Raise `walltime` or lower the max_evaluations.").
 
 ### Cancellation
 
-Three things interact, by design:
+Four things interact, by design:
 
-1. **Between waves (cooperative).** A wave (one `run_circuits` call) is *atomic*.
-   The `Planner` checks a `CancelToken` and runs a host-interrupt guard *between*
-   waves, so a Ctrl+C or a cooperative cancel takes effect at the next wave
-   boundary. You get this for free.
+1. **Between waves (cooperative).** The `Planner` checks a `CancelToken` and runs
+   a host-interrupt guard *between* waves (a wave is one `run_circuits` or
+   `run_shots_distributed` call), so a Ctrl+C or a cooperative cancel takes effect
+   at the next wave boundary. You get this for free.
 2. **A call aborted by a signal → `BackendError::Aborted`.** If your backend can
    tell that its in-flight call was interrupted by an external signal — the clearest
    case is a subprocess worker that catches a terminal Ctrl+C delivered to the
@@ -295,22 +299,45 @@ Three things interact, by design:
    blocked call unblocks and returns (typically `Aborted`). Polling a token from
    inside the blocked call cannot work — the thread never reaches a poll point — which
    is why this is a separate, asynchronous hook. Both default to no-op/`false`, so the
-   four built-in backends spawn no watcher thread and are unchanged.
+   four built-in backends spawn no scheduler watcher thread.
 
-   > **What triggers `cancel()` today.** The watcher lives in
-   > `Scheduler::run_cancellable` and fires when the run's `CancelToken` is
-   > **explicitly cancelled** — i.e. someone holding the token calls `.cancel()` from
-   > another thread. That is a **programmatic** path, available to a Rust embedder.
-   > **Polypus does not currently expose a cancellation handle from Python**, so a
-   > `pip install polypus` user cannot trigger this path; it is groundwork for a
-   > future Python cancel API, not a user-facing feature of this phase.
+   > **What triggers this watcher.** It lives in `Scheduler::run_cancellable` and
+   > fires when the run's `CancelToken` is **explicitly cancelled** — i.e. someone
+   > holding the token calls `.cancel()` from another thread. That is a
+   > **programmatic** path, available to a Rust embedder. **Polypus does not
+   > currently expose a cancellation handle from Python**, so a
+   > `pip install polypus` user cannot trigger this path.
    >
-   > The watcher deliberately does **not** try to detect a raw Ctrl+C itself: the
+   > This watcher deliberately does **not** try to detect a raw Ctrl+C itself: the
    > host-interrupt guard is CPython's `PyErr_CheckSignals`, which is a guaranteed
-   > no-op on any non-main thread, and the watcher runs on a spawned thread. A
-   > terminal Ctrl+C instead reaches a subprocess backend directly through the OS
-   > process group (mechanism 2 above) and comes back as `Aborted` →
-   > `KeyboardInterrupt`.
+   > no-op on any non-main thread, and the watcher runs on a spawned thread. It also
+   > sleeps 50 ms between checks and is joined when the run ends, so it can add up
+   > to 50 ms to every run. A terminal Ctrl+C reaches a subprocess backend directly
+   > through the OS process group (mechanism 2 above); for a backend whose calls
+   > run in this process, mechanism 4 below is the one that sees it.
+4. **Inside a wave — `fn interrupts_mid_wave(&self, tasks: &[CircuitTask<'_>]) -> bool`.**
+   If a call can run for long and your `cancel` can stop it (mechanism 3),
+   override this to return `true` for the waves worth watching; it is asked once
+   per wave, with that wave's tasks. When it is `true` and the run's
+   `CancelToken` carries a host-interrupt guard that can see an interrupt from
+   the calling thread (the Polypus edge's guard can on Python's main thread,
+   where Ctrl+C is delivered), the planner makes the wave's call on a scoped
+   thread and polls the token from the calling thread every 25 ms. On a
+   Ctrl+C it calls your `cancel()` once, waits for the call to return, and ends
+   the run with the interrupt's own error (`KeyboardInterrupt` in Python), whatever
+   your call returned; on a cooperative cancel, with `Cancelled`. The thread is
+   joined before the planner moves on, a panic in your call reaches the caller as
+   itself, and the worker wakes the calling thread as it ends, so a short wave
+   does not wait for a poll. Watching costs a thread created and joined per
+   wave (ADR 0010 has the measurement), so answer `false` for waves too short
+   to matter. Only
+   opt in if your calls may run on a thread other than the caller's (a backend
+   that must run Python on the caller's thread, as the Aer and CUNQA backends
+   do, must not). The default is `false`. QMIO asks for every wave (it abandons
+   the request, never resending one that may have reached the QPU); the native
+   backend asks for a wave whose estimated work makes that cost negligible (its
+   simulations stop at their next checkpoint). See
+   [ADR 0010](adr/0010-planner-watches-interrupts-mid-wave.md).
 
 ## Registering a backend from Rust
 
@@ -624,8 +651,9 @@ Two paths reach the worker, and both end the run as `KeyboardInterrupt`:
   FFI edge raises as `KeyboardInterrupt`. This works for a `pip install polypus`
   user today.
 - **Programmatic cancel (Rust embedder / future work).** `SubprocessBackend` sets
-  `wants_cancel_watcher() == true`, so a cancellable run spawns the planner watcher
-  (see [Cancellation](#cancellation) above). If someone holding the run's
+  `wants_cancel_watcher() == true`, so a cancellable run spawns the scheduler's
+  watcher (see [Cancellation](#cancellation) above; it does not opt into
+  `interrupts_mid_wave`, since the terminal's Ctrl+C already reaches its worker). If someone holding the run's
   `CancelToken` calls `.cancel()` from another thread, the watcher calls `cancel()`,
   which sends the worker `SIGINT` via `nix::sys::signal::kill` (no `unsafe`); the
   worker aborts, replies `aborted`, and stays alive and reusable, and the run ends as
@@ -800,9 +828,10 @@ CUNQA 3.0.0 family with `tests/python/test_cunqa_real.py`.
 
 ### Which backend can run a circuit: `polypus.backend_compatibility`
 
-The native backend runs terminal-measurement circuits only (contract C-4,
-[ADR 0001](adr/0001-terminal-measurements.md)); Aer also runs dynamic ones (`reset`,
-mid-circuit measurement, `if`), and only Aer runs a Qiskit `QuantumCircuit`. Aer does
+The native backend runs a dynamic `polypus.Circuit` (a mid-circuit measurement, a
+`reset` or an `if_bit`; contract C-4, [ADR 0011](adr/0011-dynamic-circuits.md)), but
+not yet the same program as OpenQASM 2.0 text; Aer runs dynamic Qiskit circuits, and
+only Aer runs a Qiskit `QuantumCircuit`. Aer does
 not unroll instructions outside its basis (`ch`, `u0`, `rccx`, declared gates, …), but
 the local backend lowers them with `qiskit.transpile` before running, so they are
 not a reason to prefer one backend. `polypus.backend_compatibility`
@@ -817,15 +846,16 @@ include "qelib1.inc";
 qreg q[1];
 creg c[1];
 x q[0];
-reset q[0];
+measure q[0] -> c[0];
+if (c == 0) x q[0];
 measure q[0] -> c[0];
 """
 report = polypus.backend_compatibility(qasm)
 # {"aer": [],
-#  "polypus": ["native backend could not parse OpenQASM 2.0: ... 'reset' is not supported ..."],
-#  "cunqa": [],  # with CUNQA installed
+#  "polypus": ["native backend could not parse OpenQASM 2.0: ... only `== 1` is supported ..."],
+#  "cunqa": ['infrastructure="cunqa" does not run dynamic circuits ...'],
 #  "qmio": ["the 'qmio' infrastructure requires compiling polypus with --features qmio",
-#           "could not build a circuit for QMIO: ... 'reset' is not supported ..."]}
+#           "could not build a circuit for QMIO: QMIO runs terminal circuits only ..."]}
 backend = "polypus" if not report["polypus"] else "aer"
 result = polypus.run_quantum_circuit(
     qasm, shots=1000, infrastructure="local", backend=backend
@@ -854,22 +884,25 @@ the same in the check and the run. A circuit with free parameters, a `polypus.Ci
 or a Qiskit `QuantumCircuit`, is rejected by the run with a `ValueError` ("unbound
 parameters") before any backend sees it, and every entry gives that message first.
 
-The CUNQA entry (issue #254) follows the CUNQA path up to the point where it would send
-the circuit: the seal prepares it as a run does (parsed, lowered into what CUNQA
+The CUNQA entry (issue #254) rejects a dynamic circuit, in any form, with the
+`polypus.CunqaError` message its entry points raise before `qraise`: CUNQA's dynamic
+executor drops conditions and resets without an error (ADR 0011), so the CUNQA path
+refuses them until its opt-in real test passes. Otherwise it follows the CUNQA path up
+to the point where it would send the circuit: the seal prepares it as a run does (parsed, lowered into what CUNQA
 converts, read out in full when it measures nothing) and hands it to CUNQA's own
 converter (`cunqa.circuit.ir.to_ir`, CUNQA 3.x), as CUNQA's `run` does first, so a
-rejection is the error the run would raise: CUNQA 3.0.0 takes an `if` only with
-condition value 1 and no `else`, for instance. If CUNQA cannot be imported (it is a
+rejection is the error the run would raise. If CUNQA cannot be imported (it is a
 site-installed dependency, see `POLYPUS_CUNQA_PATH`), that is the reason. No QPU is
 raised, so a QPU's size is not checked.
 
 The QMIO entry reports what the QMIO path refuses before it sends a program: every
 circuit in a build without the `qmio` feature (the default wheel), a Qiskit
-`QuantumCircuit`, and a program that cannot be built as a terminal-measurement circuit
-(`reset`, `if`, a gate after a measurement, a syntax error), with the message the QIR
-program formats raise. QMIO targets the QIR Base Profile (ADR 0001); the default
-OpenQASM format forwards OpenQASM text as it is, so with it such a program reaches
-QMIO's compiler without this check.
+`QuantumCircuit`, a dynamic circuit (a `polypus.Circuit`, or a program with `reset`,
+`if` or a gate after a measurement), and a program that does not parse. QMIO targets
+the QIR Base Profile, so every program format refuses a dynamic circuit before it is
+sent, with the same message as this entry. The default OpenQASM format forwards other
+OpenQASM text as it is, so a program with a syntax error reaches QMIO's compiler
+without this check.
 
 The check runs and connects to nothing. By default it is **structural**, so an accepted
 circuit can still fail for lack of resources. With `resources=True`, a circuit the

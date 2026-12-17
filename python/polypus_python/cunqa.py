@@ -78,6 +78,53 @@ def _lower_to_cunqa_basis(qc):
         return transpile(qc, basis_gates=basis_gates, optimization_level=0)
 
 
+# Why the CUNQA path refuses a dynamic circuit (contract C-4, ADR 0011): the
+# text of `CUNQA_REJECTS_DYNAMIC` in crates/polypus-infrastructure/src/cunqa.rs,
+# which the entry points raise before `qraise`. This seal refuses one again for
+# a circuit that reaches it without them (the circuits of a QML model).
+_REJECTS_DYNAMIC = (
+    'infrastructure="cunqa" does not run dynamic circuits (a mid-circuit '
+    "measurement, a reset or a classically controlled gate) yet: CUNQA's dynamic "
+    "executor drops conditions and resets without an error; see "
+    "docs/adr/0011-dynamic-circuits.md"
+)
+
+# Qiskit's classical control flow; each makes a dynamic circuit.
+_CONTROL_FLOW = ("if_else", "while_loop", "for_loop", "switch_case")
+
+
+def _is_dynamic(qc):
+    """Whether the Qiskit circuit ``qc`` is dynamic, as
+    ``polypus_circuit::is_dynamic`` and ``dynamic_features`` in
+    ``crates/polypus/src/bindings/compatibility.rs`` classify it: a ``reset``,
+    classical control flow, a legacy ``c_if`` condition, or a gate on a qubit
+    after its measurement (a ``barrier`` and a second ``measure`` are not)."""
+    measured = set()
+    for instruction in qc.data:
+        operation = instruction.operation
+        name = operation.name
+        if name in _CONTROL_FLOW or name == "reset":
+            return True
+        if getattr(operation, "condition", None) is not None:
+            return True
+        qubits = {qc.find_bit(q).index for q in instruction.qubits}
+        if name == "measure":
+            measured |= qubits
+        elif name != "barrier" and qubits & measured:
+            return True
+    return False
+
+
+def _reject_dynamic(qc):
+    if _is_dynamic(qc):
+        # Imported here, not at module level: `polypus` (the extension)
+        # imports this package at runtime, so a top-level import would be
+        # circular.
+        from polypus import CunqaError
+
+        raise CunqaError(_REJECTS_DYNAMIC)
+
+
 def _prepare(qc):
     """The circuit ``run_qcs`` sends for ``qc`` and the classical bits to read
     its counts from (``_with_full_readout``).
@@ -89,9 +136,12 @@ def _prepare(qc):
     Contract C-3 reads a circuit without measurements out on the full quantum
     register. CUNQA's vQPUs return no counts for one (CUNQA 3.0.0 fails the job
     with "key 'counts' not found", #253), so the read-out is added here as on
-    the local Aer path, after lowering."""
+    the local Aer path, after lowering.
+
+    A dynamic circuit raises ``polypus.CunqaError`` (``_reject_dynamic``)."""
     if isinstance(qc, str):
         qc = QuantumCircuit.from_qasm_str(qc)
+    _reject_dynamic(qc)
     return _with_full_readout(_lower_to_cunqa_basis(qc))
 
 
@@ -178,15 +228,23 @@ class Cunqa(Infraestructure):
         qcs = [qc for qc, _ in prepared]
         shots = args["shots"]
 
-        # This call's seed: the Rust side gives every call of a run its own
-        # (contract C-7), so successive waves and generations do not share
-        # shot noise.
-        seed = args.get("seed", None)
+        # One seed per circuit, the one its QPU runs with, or absent when the
+        # run is unseeded. The Rust side derives them (contract C-7, #635):
+        # every call of a run has its own seed, and QPU `k` of a call runs
+        # with the call's seed on QPU 0 and a SplitMix64 stream of it on the
+        # others, already masked to the 63 bits Aer takes; this side forwards
+        # them as they are.
+        seeds = args.get("seeds", None)
+        if seeds is not None and len(seeds) != len(qcs):
+            raise ValueError(
+                f"run_qcs got {len(seeds)} seed(s) for {len(qcs)} circuit(s) "
+                "(contract C-1)"
+            )
 
         # Where these circuits start among the family's QPUs: circuit `i` runs on
-        # QPU `qpu_offset + i` with seed `seed + qpu_offset + i`. The Rust side
-        # sends one call per batch size when the shots split unevenly across the
-        # QPUs, and this keeps every replica on its own QPU and seed (#370).
+        # QPU `qpu_offset + i`. The Rust side sends one call per batch size when
+        # the shots split unevenly across the QPUs, and this keeps every replica
+        # on its own QPU, with its QPU's seed (#370).
         qpu_offset = args.get("qpu_offset", 0)
 
         # Simulation method for the vQPUs' Aer backend. The Rust side always
@@ -214,26 +272,18 @@ class Cunqa(Infraestructure):
             qjobs = []
             for i, qc in enumerate(qcs):
                 k = qpu_offset + i
-                if seed is not None:
+                if seeds is not None:
                     # `seed` (not `seed_simulator`) is the kwarg CUNQA's own
-                    # docs name (reference/api/run_configuration.html).
-                    # Offset by QPU index so each QPU gets a distinct,
-                    # deterministic seed instead of every QPU reproducing the
-                    # exact same counts; masked to the 63-bit range Aer
-                    # accepts, since CUNQA's simulated QPUs are Aer-based (same
-                    # reason as local.py's mask) (contract C-7). The base seed
-                    # is below 2**63 (#393); `+ k` and the derived per-call
-                    # seeds can reach past it, and wrap.
+                    # docs name (reference/api/run_configuration.html). Each
+                    # QPU gets its own deterministic seed, so the QPUs do not
+                    # reproduce each other's counts (contract C-7).
                     #
                     # Pinned against a fake CUNQA (tests/python/
-                    # test_cunqa_run_flow.py) and checked on CUNQA 3.0.0
-                    # (tests/python/test_cunqa_real.py, opt-in).
-                    qjob = run(
-                        qc,
-                        qpus[k],
-                        seed=(seed + k) & 0x7FFFFFFFFFFFFFFF,
-                        **run_kwargs,
-                    )
+                    # test_cunqa_run_flow.py). The opt-in
+                    # tests/python/test_cunqa_real.py passed on CUNQA 3.0.0
+                    # with the derived seeds of #635, which give QPUs k >= 1
+                    # seeds near 2**63.
+                    qjob = run(qc, qpus[k], seed=seeds[i], **run_kwargs)
                 else:
                     qjob = run(qc, qpus[k], **run_kwargs)
                 qjobs.append(qjob)

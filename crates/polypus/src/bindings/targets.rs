@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
-use super::backend_config::{reject_aer_only_args, validate_cunqa_allocation};
+use super::backend_config::{checked_allocation, reject_aer_only_args};
+use super::extract::UnsignedArg;
 use super::options::OptionsArg;
 use crate::exceptions::configuration_error;
 use crate::infrastructure::OptionValue;
@@ -558,20 +559,31 @@ pub(crate) struct Selection {
 
 /// The provider arguments an entry point takes next to the `infrastructure`
 /// and `backend` strings. `None` means "not given"; an entry point without
-/// `fusion` passes `None`.
+/// `fusion` passes `None`. `nodes` and `cores_per_qpu` are kept as read, in
+/// range or not, until [`Selection::validate_allocation`] checks them.
 struct StringArgs {
     sim_method: String,
     noise_model: Option<Py<PyAny>>,
     fusion: Option<bool>,
-    nodes: Option<u32>,
-    cores_per_qpu: Option<u32>,
+    nodes: Option<UnsignedArg<u32>>,
+    cores_per_qpu: Option<UnsignedArg<u32>>,
     walltime: Option<String>,
+}
+
+/// The CUNQA allocation of a string selection once
+/// [`Selection::validate_allocation`] has checked it: `nodes` and
+/// `cores_per_qpu` in range, defaults filled in. Only that check builds one,
+/// so [`Selection::resolve`] never sees an unchecked value.
+pub(crate) struct Allocation {
+    nodes: u32,
+    cores_per_qpu: u32,
 }
 
 impl Selection {
     /// With `target`, any of `infrastructure`, `noise_model`, `fusion`,
     /// `nodes`, `cores_per_qpu` or `walltime` given, or `backend`/`sim_method`
-    /// off its default, is a `ConfigurationError` naming each one.
+    /// off its default, is a `ConfigurationError` naming each one: a given
+    /// `nodes` or `cores_per_qpu` is a conflict even when it is out of range.
     pub(crate) fn new(
         func: &str,
         target: Option<&Bound<'_, PyAny>>,
@@ -580,8 +592,8 @@ impl Selection {
         sim_method: &str,
         noise_model: Option<Bound<'_, PyAny>>,
         fusion: Option<bool>,
-        nodes: Option<u32>,
-        cores_per_qpu: Option<u32>,
+        nodes: Option<UnsignedArg<u32>>,
+        cores_per_qpu: Option<UnsignedArg<u32>>,
         walltime: Option<String>,
     ) -> PyResult<Self> {
         let strings = StringArgs {
@@ -634,21 +646,36 @@ impl Selection {
     /// default: the string path still requires both.
     pub(crate) fn require_allocation(&self, func: &str) -> PyResult<()> {
         if self.typed.is_none() {
-            require_arg(func, "nodes", self.strings.nodes)?;
-            require_arg(func, "cores_per_qpu", self.strings.cores_per_qpu)?;
+            require_arg(func, "nodes", self.strings.nodes.as_ref())?;
+            require_arg(func, "cores_per_qpu", self.strings.cores_per_qpu.as_ref())?;
         }
         Ok(())
     }
 
     /// Check the CUNQA allocation (defaults where not given), as before
-    /// targets; a `Cunqa` target checked its own when built.
-    pub(crate) fn validate_allocation(&self) -> PyResult<()> {
-        validate_cunqa_allocation(
+    /// targets, with [`checked_allocation`]: `nodes`, then `cores_per_qpu`,
+    /// each its range and then its `>= 1` on `cunqa`, then `walltime`. A
+    /// `Cunqa` target checked its own when built (and with it no `nodes` or
+    /// `cores_per_qpu` is given, so the defaults pass). The checked values
+    /// are what [`resolve`](Self::resolve) builds the target with.
+    pub(crate) fn validate_allocation(&self) -> PyResult<Allocation> {
+        let (default_nodes, default_cores) = (
+            UnsignedArg::of(DEFAULT_NODES),
+            UnsignedArg::of(DEFAULT_CORES_PER_QPU),
+        );
+        let (nodes, cores_per_qpu) = checked_allocation(
             &self.infrastructure,
-            self.strings.nodes.unwrap_or(DEFAULT_NODES),
-            self.strings.cores_per_qpu.unwrap_or(DEFAULT_CORES_PER_QPU),
+            self.strings.nodes.as_ref().unwrap_or(&default_nodes),
+            self.strings
+                .cores_per_qpu
+                .as_ref()
+                .unwrap_or(&default_cores),
             self.strings.walltime.as_deref(),
-        )
+        )?;
+        Ok(Allocation {
+            nodes,
+            cores_per_qpu,
+        })
     }
 
     /// Whether the selection names the native simulator: a `Native` target,
@@ -664,24 +691,25 @@ impl Selection {
         }
     }
 
-    /// The final target: the typed one with `options` added, or the strings'.
-    pub(crate) fn resolve(self, options: Option<HashMap<String, OptionValue>>) -> PyResult<Target> {
+    /// The final target: the typed one with `options` added, or the strings',
+    /// with the `allocation` [`validate_allocation`](Self::validate_allocation)
+    /// checked.
+    pub(crate) fn resolve(
+        self,
+        allocation: Allocation,
+        options: Option<HashMap<String, OptionValue>>,
+    ) -> PyResult<Target> {
         if let Some(target) = self.typed {
             return with_options(target, options);
         }
-        let (nodes, cores_per_qpu, walltime) = (
-            self.strings.nodes.unwrap_or(DEFAULT_NODES),
-            self.strings.cores_per_qpu.unwrap_or(DEFAULT_CORES_PER_QPU),
-            self.strings.walltime.as_deref(),
-        );
         target_from_strings(
             &self.infrastructure,
             &self.backend,
             &self.strings.sim_method,
             self.strings.noise_model,
-            nodes,
-            cores_per_qpu,
-            walltime,
+            allocation.nodes,
+            allocation.cores_per_qpu,
+            self.strings.walltime.as_deref(),
             self.strings.fusion,
             options,
         )
@@ -806,6 +834,13 @@ impl Native {
 }
 
 /// CUNQA's simulated QPUs, raised through SLURM (`infrastructure="cunqa"`).
+///
+/// Checked when built, as `run_quantum_circuit(..., infrastructure="cunqa")`
+/// checks the same arguments (contract C-11, **Execution integers**):
+/// `nodes`, then `cores_per_qpu`, each an integer from 1 to 4294967295, then
+/// `walltime` (`"HH:MM:SS"`). Each refusal is a `polypus.ConfigurationError`
+/// naming the argument and the value; a `bool`, or a value that is not an
+/// integer, is a `TypeError`.
 #[pyclass(module = "polypus", frozen)]
 pub struct Cunqa {
     #[pyo3(get)]
@@ -821,14 +856,23 @@ pub struct Cunqa {
 #[pymethods]
 impl Cunqa {
     #[new]
-    #[pyo3(signature = (nodes=1, cores_per_qpu=2, walltime=None, sim_method="automatic"))]
+    #[pyo3(
+        signature = (
+            nodes=UnsignedArg::of(DEFAULT_NODES),
+            cores_per_qpu=UnsignedArg::of(DEFAULT_CORES_PER_QPU),
+            walltime=None,
+            sim_method="automatic",
+        ),
+        text_signature = "(nodes=1, cores_per_qpu=2, walltime=None, sim_method=\"automatic\")"
+    )]
     fn new(
-        nodes: u32,
-        cores_per_qpu: u32,
+        nodes: UnsignedArg<u32>,
+        cores_per_qpu: UnsignedArg<u32>,
         walltime: Option<String>,
         sim_method: &str,
     ) -> PyResult<Self> {
-        validate_cunqa_allocation("cunqa", nodes, cores_per_qpu, walltime.as_deref())?;
+        let (nodes, cores_per_qpu) =
+            checked_allocation("cunqa", &nodes, &cores_per_qpu, walltime.as_deref())?;
         Ok(Self {
             nodes,
             cores_per_qpu,
@@ -928,21 +972,31 @@ impl Registered {
 }
 
 /// Test helper: the target the strings select, or the error the entry points
-/// raise for them.
-#[pyfunction(name = "_target_of", signature = (infrastructure, backend="aer", sim_method="automatic", noise_model=None, nodes=1, cores_per_qpu=2, walltime=None, fusion=None, options=None))]
+/// raise for them (`nodes` and `cores_per_qpu` checked as theirs are).
+#[pyfunction(
+    name = "_target_of",
+    signature = (
+        infrastructure, backend="aer", sim_method="automatic", noise_model=None,
+        nodes=UnsignedArg::of(DEFAULT_NODES), cores_per_qpu=UnsignedArg::of(DEFAULT_CORES_PER_QPU),
+        walltime=None, fusion=None, options=None,
+    ),
+    text_signature = "(infrastructure, backend=\"aer\", sim_method=\"automatic\", \
+        noise_model=None, nodes=1, cores_per_qpu=2, walltime=None, fusion=None, options=None)"
+)]
 fn target_of(
     py: Python<'_>,
     infrastructure: &str,
     backend: &str,
     sim_method: &str,
     noise_model: Option<Py<PyAny>>,
-    nodes: u32,
-    cores_per_qpu: u32,
+    nodes: UnsignedArg<u32>,
+    cores_per_qpu: UnsignedArg<u32>,
     walltime: Option<String>,
     fusion: Option<bool>,
     options: Option<OptionsArg>,
 ) -> PyResult<Py<PyAny>> {
-    validate_cunqa_allocation(infrastructure, nodes, cores_per_qpu, walltime.as_deref())?;
+    let (nodes, cores_per_qpu) =
+        checked_allocation(infrastructure, &nodes, &cores_per_qpu, walltime.as_deref())?;
     target_from_strings(
         infrastructure,
         backend,

@@ -203,6 +203,7 @@ class TestInitialPointValidation:
         [
             ("de", "population_size must be at least 4"),
             ("pso", "bounds must be a non-empty interval"),
+            ("pso-population", "invalid population_size: must be at least 1"),
             ("qng", "invalid max_iters"),
             ("cmaes", "invalid sigma0"),
             ("adam", "invalid finite_difference_step"),
@@ -219,6 +220,7 @@ class TestInitialPointValidation:
         method = {
             "de": lambda: polypus.DE(population_size=2),
             "pso": lambda: polypus.PSO(bounds=(1.0, 0.0)),
+            "pso-population": lambda: polypus.PSO(population_size=0),
             "qng": lambda: polypus.QNG(lambda theta, a: 1.0, max_iters=0),
             "cmaes": lambda: polypus.CMAES(sigma0=0.0),
             "adam": lambda: polypus.Adam(finite_difference_step=0.0),
@@ -424,27 +426,43 @@ class TestWarmStart:
 class TestFinalShotsValidation:
     """Rejected before a backend exists, as ``train`` rejects it."""
 
-    @pytest.mark.parametrize(
-        ("value", "shown", "error"),
-        [
-            (0, "0", ValueError),
-            (-1, "-1", ValueError),
-            # Not an integer: a TypeError, as for shots.
-            (4096.0, "4096.0", TypeError),
-            (True, "True", TypeError),
-            ("10", "'10'", TypeError),
-        ],
-    )
-    def test_a_value_that_is_not_a_positive_integer(
-        self, seam_calls, value, shown, error
-    ):
+    @pytest.mark.parametrize(("value", "shown"), [(0, "0"), (-1, "-1")])
+    def test_an_integer_below_one(self, seam_calls, value, shown):
         import polypus
 
         with pytest.raises(
-            error,
+            polypus.ConfigurationError,
             match=re.escape(f"final_shots must be an integer >= 1, got {shown}"),
         ):
             _fit_on_cunqa(polypus.DE(), final_shots=value)
+        assert seam_calls == []
+
+    @pytest.mark.parametrize("value", [4096.0, "10"])
+    def test_a_value_that_is_not_an_integer(self, seam_calls, value):
+        # Not an integer: PyO3's TypeError, as for shots (C-11).
+        with pytest.raises(TypeError):
+            _fit_on_cunqa(_method("adam"), final_shots=value)
+        assert seam_calls == []
+
+    @pytest.mark.parametrize("value", [True, np.True_], ids=["True", "np.True_"])
+    def test_a_bool_is_refused_as_the_arguments_are_read(self, seam_calls, value):
+        # Before any check of the call, the optimizer's included (#672).
+        import polypus
+
+        with pytest.raises(
+            TypeError, match=re.escape("expected an integer, got a bool (True)")
+        ):
+            _fit_on_cunqa(polypus.DE(population_size=3), final_shots=value)
+        assert seam_calls == []
+
+    def test_an_oversized_numpy_integer_is_shown_as_the_integer(self, seam_calls):
+        import polypus
+
+        with pytest.raises(
+            polypus.ConfigurationError,
+            match=r"^final_shots must be at most 4294967295, got 4294967296$",
+        ):
+            _fit_on_cunqa(polypus.DE(), final_shots=np.int64(2**32))
         assert seam_calls == []
 
     def test_a_value_above_a_circuits_shots(self, seam_calls):
@@ -482,9 +500,17 @@ class TestFinalShotsWithExact:
         ):
             _model().fit(ROW, method=polypus.Adam(), exact=True, final_shots=value)
 
-    @pytest.mark.parametrize(("value", "error"), [(0, ValueError), (4096.0, TypeError)])
-    def test_a_malformed_value_fails_its_own_check_first(self, value, error):
-        with pytest.raises(error, match="final_shots must be an integer >= 1"):
+    @pytest.mark.parametrize(
+        ("value", "error", "match"),
+        [
+            (0, ValueError, "final_shots must be an integer >= 1"),
+            (True, TypeError, "got a bool"),
+            # PyO3's own message.
+            (4096.0, TypeError, None),
+        ],
+    )
+    def test_a_malformed_value_fails_its_own_check_first(self, value, error, match):
+        with pytest.raises(error, match=match):
             _model().fit(ROW, method=_method("adam"), exact=True, final_shots=value)
 
     def test_exacts_own_check_comes_first(self, seam_calls):

@@ -23,6 +23,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
 
+use super::extract::is_numpy_bool;
 use crate::evaluation::{EvaluationError, OracleErrorSlot};
 use crate::infrastructure::{attach_or, InterpreterUnavailable};
 use crate::orchestration::{TrainObserver, TrainProgress as Progress};
@@ -168,15 +169,6 @@ fn answer(returned: &Bound<'_, PyAny>) -> PyResult<ControlFlow<()>> {
     } else {
         ControlFlow::Continue(())
     })
-}
-
-/// Whether `value` is a NumPy boolean scalar (`numpy.bool_`, named
-/// `numpy.bool` from NumPy 2), recognised by its type without importing NumPy.
-fn is_numpy_bool(value: &Bound<'_, PyAny>) -> bool {
-    let kind = value.get_type();
-    let module = kind.module().map(|m| m.to_string()).unwrap_or_default();
-    let name = kind.name().map(|n| n.to_string()).unwrap_or_default();
-    module == "numpy" && (name == "bool_" || name == "bool")
 }
 
 /// `value`'s `repr` and type for an error message, or a fixed text when the
