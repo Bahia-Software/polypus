@@ -100,8 +100,10 @@ def _seed_foreign_thread_count_cache(cache_home) -> None:
     key that cannot match this machine (thread count ``999999`` on a made-up CPU
     fingerprint), so the map is populated but has no entry for the current key.
 
-    The schema must be the current one: an older schema is treated as absent
-    (``NotCalibrated``), which would silently turn this into the empty-cache test.
+    The layout must be the current one: an older schema, or a ``schema:4`` entry
+    holding a single threshold instead of a map of window sizes (issue #593), is
+    treated as absent (``NotCalibrated``), which would silently turn this into
+    the empty-cache test.
     The key follows the
     ``"{threads}|cpus={allowed cpus}|{model}|{cache size}|{sockets}|code={build}"``
     shape of ``cache_key`` in ``calibration.rs``, so it is a well-formed foreign
@@ -116,7 +118,7 @@ def _seed_foreign_thread_count_cache(cache_home) -> None:
     d.mkdir(parents=True, exist_ok=True)
     (d / "parallel_threshold.json").write_text(
         '{"schema":4,"entries":{"999999|cpus=999999|Foreign CPU @ 1.00GHz|1 KB|1'
-        '|code=0123456789abcdef":14}}'
+        '|code=0123456789abcdef":{"1":14,"2":16}}}'
     )
 
 
@@ -166,6 +168,23 @@ print("DONE")
     assert r.returncode == 0, r.stderr
     assert "DONE" in r.stdout
     assert CAL_MARKER not in r.stderr, r.stderr
+
+    # The quiet run above is quiet for the right reason: the seeded file was
+    # read as a populated cache, not as an unreadable one (``NotCalibrated``,
+    # quiet too), which a seed in a stale layout would silently become. The
+    # resolution says which, in a record only a log sink shows; this second
+    # child installs one, on stdout.
+    code = """
+import logging, sys
+logging.basicConfig(stream=sys.stdout, format="%(name)s: %(message)s")
+logging.getLogger("polypus").setLevel(logging.INFO)
+import polypus
+polypus.log_to_python()
+polypus.statevector(polypus.Circuit(2).h(0).cx(0, 1))
+"""
+    r = _run_child(code, tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "other keys are calibrated" in r.stdout, f"stdout={r.stdout!r}"
 
 
 def test_no_warning_when_calibrated(tmp_path):

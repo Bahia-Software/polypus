@@ -14,6 +14,8 @@ Each test redirects the cache to a temporary ``XDG_CACHE_HOME`` so it never
 reads or writes the real user cache.
 """
 
+import json
+
 import pytest
 
 polypus = pytest.importorskip("polypus")
@@ -49,6 +51,10 @@ def test_force_measures_and_persists_then_reuse_hits_the_cache(monkeypatch, tmp_
     cache_file = tmp_path / "polypus" / "parallel_threshold.json"
     assert cache_file.is_file(), "force=True must persist the cache"
     assert fresh["cache_path"] == str(cache_file)
+    # The cache holds one threshold per window size (issue #593); the one
+    # returned is the lone run's.
+    (windows,) = json.loads(cache_file.read_text())["entries"].values()
+    assert windows["1"] == fresh["threshold"]
 
     # force=False now finds a cache valid for this hardware and reuses it as-is:
     # no measurement (duration 0), same threshold.

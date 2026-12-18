@@ -90,7 +90,7 @@ pub use adjoint::AdjointGradient;
 #[cfg(feature = "parallel")]
 pub use calibration::{
     calibrate_and_cache, calibrate_parallel_threshold, resolved_fallback_reason,
-    CalibrationOutcome, CalibrationResult, FallbackReason,
+    window_parallel_threshold, CalibrationOutcome, CalibrationResult, FallbackReason,
 };
 pub use dynamic::engine::{live_statevectors, statevectors_per_circuit};
 pub use error::SimError;

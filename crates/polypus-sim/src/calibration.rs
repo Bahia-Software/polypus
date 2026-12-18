@@ -63,10 +63,28 @@
 //! single noisy session cannot swing the result. That extra layer is what let
 //! the per-session margin ([`MIN_SPEEDUP`]) shrink from a wide 25% — needed when
 //! one session was the whole decision — to a tighter 15%, without a slightly
-//! unlucky run latching parallelism on. Time budget: `CALIBRATION_SESSIONS`
-//! sessions × well under a second each stays comfortably below the ~10s that
-//! passes unnoticed inside `install.sh` (measured, not assumed — see the crate
-//! benchmarks).
+//! unlucky run latching parallelism on. A session stops at the first size where
+//! parallel wins: [`select_threshold`] picks the smallest winning size, so the
+//! larger ones cannot change its decision.
+//!
+//! ## Window sizes
+//!
+//! The native backend runs a *window* of `k` circuits at once in one `par_iter`,
+//! and the gate kernels of each one then share the rayon pool with the other
+//! `k − 1` (issue #593). The crossover moves with `k`, so [`calibrate_and_cache`]
+//! measures one threshold per window size: `k = 1` and every power of two below
+//! the thread count ([`calibrated_window_sizes`]), each with `k` buffers in one
+//! `par_iter`. A window of `k ≥` threads runs its gates sequentially and is not
+//! measured. The thresholds are stored as a `k → threshold` map under the cache
+//! key, made non-decreasing in `k` ([`monotone_thresholds`]), and the session of
+//! a `k` starts at the threshold of the previous one, which that rule would
+//! raise it to anyway. [`window_parallel_threshold`] reads the map for a window;
+//! [`calibrate_parallel_threshold`], [`CalibrationOutcome`] and the per-process
+//! default threshold give the threshold of `k = 1`.
+//!
+//! Time budget: every window size together stays below the ~10s that passes
+//! unnoticed inside `install.sh` on the 16-thread node it was measured on
+//! (issue #593); a wider pool measures more window sizes.
 //!
 //! ## Visibility
 //!
@@ -75,7 +93,7 @@
 //! from Python, `polypus.init_logger()` or `polypus.log_to_python()` once per
 //! process.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -84,6 +102,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{gates, kernels, C64, DEFAULT_PARALLEL_THRESHOLD};
@@ -129,6 +148,12 @@ const MIN_SPEEDUP: f64 = 1.15;
 /// while keeping the total time budget well under `install.sh`'s ~10s window.
 const CALIBRATION_SESSIONS: usize = 3;
 
+/// Sessions per window size `k ≥ 2` (see "Window sizes" in the module docs),
+/// combined by median like [`CALIBRATION_SESSIONS`]. Its own constant so the
+/// time budget can be met by measuring fewer sessions for the windows without
+/// touching the lone run's.
+const WINDOW_CALIBRATION_SESSIONS: usize = 3;
+
 /// Schema version of the on-disk cache. A file written by a different layout is
 /// ignored (treated as absent) rather than mis-parsed. Bumped to `2` when the
 /// payload changed from a single flat `(threshold, num_threads)` to a
@@ -153,6 +178,12 @@ const CALIBRATION_SESSIONS: usize = 3;
 /// Same cost again: at worst one recalibration per key. Entries of older
 /// builds that write `schema = 4` are not pruned: like another node's, they
 /// stay in the map without matching any key of this build.
+///
+/// In the same bump, before any release wrote it, each entry's value changed
+/// from one threshold to a window size → threshold map (`{"1": 16, "2": 16,
+/// "4": 18}`, see "Window sizes" in the module docs). A file whose values are
+/// single thresholds — written only by builds of that unreleased branch — does
+/// not parse, so it is treated as absent like any other unknown layout.
 const CACHE_SCHEMA: u32 = 4;
 
 /// How long a writer waits for the cache lock **without seeing any progress**
@@ -277,13 +308,19 @@ impl CalibrationOutcome {
     }
 }
 
+/// The thresholds calibrated for one cache key: window size `k` → the
+/// gate-parallel threshold of a window of `k` runs (see "Window sizes" in the
+/// module docs). Every map read from the cache or calibrated holds `k = 1`.
+type WindowThresholds = BTreeMap<usize, usize>;
+
 /// On-disk cache payload. Small and forward-guarded by `schema`.
 ///
 /// [`entries`](Self::entries) maps a key ([`cache_key`]: the rayon thread count,
 /// the allowed CPU count, a CPU fingerprint and the simulator's code
-/// fingerprint) to the gate-parallel threshold calibrated for it, e.g.
-/// `{"16|cpus=16|13th Gen Intel(R) Core(TM) i9-13900|36864 KB|1|code=1422dcf9c2e81a7f": 16}`
-/// on disk.
+/// fingerprint) to the thresholds calibrated for it, one per window size, e.g.
+/// `{"16|cpus=16|13th Gen Intel(R) Core(TM) i9-13900|36864 KB|1|code=1422dcf9c2e81a7f": {"1": 16, "2": 16, "4": 18, "8": 18}}`
+/// on disk. It is read through [`RawCache`], which lets a malformed window
+/// size drop alone.
 ///
 /// The thread count is in the key because a single SLURM node hands its jobs
 /// different CPU allotments (`--cpus-per-task`), and `rayon::current_num_threads()`
@@ -310,11 +347,21 @@ impl CalibrationOutcome {
 /// changed the kernels (or by a build with other kernels) was reused for
 /// ever. With it, a new build simply finds no entry and the first native run
 /// of a process recalibrates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct CachedCalibration {
     schema: u32,
-    /// [`cache_key`] → calibrated gate-parallel threshold.
-    entries: HashMap<String, usize>,
+    /// [`cache_key`] → calibrated gate-parallel threshold per window size.
+    entries: HashMap<String, WindowThresholds>,
+}
+
+/// [`CachedCalibration`] as it is parsed, before [`read_cache_quietly`] checks
+/// it: the window sizes are still the JSON object's string keys, so one that is
+/// not a number drops alone instead of failing the whole file. A value that is
+/// not a map (the layout of the unreleased first `schema = 4`) still fails it.
+#[derive(Deserialize)]
+struct RawCache {
+    schema: u32,
+    entries: HashMap<String, BTreeMap<String, usize>>,
 }
 
 /// The canonical cache key for `num_threads` rayon threads, with `allowed_cpus`
@@ -523,38 +570,64 @@ fn apply_probe_sequence(data: &mut [C64], n: usize, parallel: bool) {
     kernels::apply_2q(data, n, 0, 1, &gates::swap(), parallel);
 }
 
-/// Median (per-sequence) nanoseconds to apply the representative probe sequence
-/// ([`apply_probe_sequence`]) to a `2^n` buffer on the given path. One buffer is
-/// reused across samples; the sequence is unitary, so amplitudes stay bounded
-/// with no drift to renormalise between samples.
-fn measure_median_ns(n: usize, parallel: bool) -> f64 {
+/// Median nanoseconds to apply the representative probe sequence
+/// ([`apply_probe_sequence`]) once to each of `window` buffers of `2^n`
+/// amplitudes, on the given path: [`measure_median_ns_with`] on the probe.
+fn measure_median_ns(n: usize, window: usize, parallel: bool) -> f64 {
+    measure_median_ns_with(n, window, &|data: &mut [C64]| {
+        apply_probe_sequence(data, n, parallel)
+    })
+}
+
+/// Median nanoseconds to run `apply` once on each of `window` buffers of `2^n`
+/// amplitudes. A lone buffer is driven from the calling thread, as the probe
+/// always did. A window runs its buffers in one `par_iter`, as the native
+/// backend runs a window of circuits, so the parallel kernels of each buffer
+/// share the pool with the other buffers. The buffers are reused across
+/// samples; the probe sequence is unitary, so amplitudes stay bounded with no
+/// drift to renormalise between samples. `apply` is a parameter so a test can
+/// see which buffers it gets and on which threads.
+fn measure_median_ns_with(n: usize, window: usize, apply: &(impl Fn(&mut [C64]) + Sync)) -> f64 {
     let dim = 1usize << n;
-    let mut data = vec![C64::new(0.0, 0.0); dim];
-    data[0] = C64::new(1.0, 0.0);
+    let mut buffers: Vec<Vec<C64>> = (0..window.max(1))
+        .map(|_| {
+            let mut data = vec![C64::new(0.0, 0.0); dim];
+            data[0] = C64::new(1.0, 0.0);
+            data
+        })
+        .collect();
     let mut samples = Vec::with_capacity(CALIBRATION_SAMPLES);
     for _ in 0..CALIBRATION_SAMPLES {
-        samples.push(sample_sequence_ns(&mut data, n, parallel));
+        samples.push(sample_sequence_ns(&mut buffers, apply));
     }
     median(&mut samples)
 }
 
-/// One timing sample: apply the probe sequence enough times to fill
-/// [`SAMPLE_WINDOW`], then return nanoseconds per sequence. The repeat count is
-/// discovered by doubling, so a single window constant fits every size and
-/// machine. Both paths use the same unit (ns per sequence), so the crossover
-/// decision in [`select_threshold`] — a ratio — is unaffected by the change from
-/// per-gate to per-sequence timing.
-fn sample_sequence_ns(data: &mut [C64], n: usize, parallel: bool) -> f64 {
+/// One timing sample: run `apply` on every buffer enough times to fill
+/// [`SAMPLE_WINDOW`], then return nanoseconds per call — per round of one call
+/// on every buffer, for a window. The repeat count is discovered
+/// by doubling, so a single window constant fits every size and machine. Both
+/// paths use the same unit, so the crossover decision in [`select_threshold`]
+/// — a ratio — does not depend on it.
+fn sample_sequence_ns(buffers: &mut [Vec<C64>], apply: &(impl Fn(&mut [C64]) + Sync)) -> f64 {
     let mut reps: u32 = 1;
     loop {
         let start = Instant::now();
-        for _ in 0..reps {
-            apply_probe_sequence(data, n, parallel);
+        if let [data] = &mut *buffers {
+            for _ in 0..reps {
+                apply(data);
+            }
+        } else {
+            buffers.par_iter_mut().for_each(|data| {
+                for _ in 0..reps {
+                    apply(data);
+                }
+            });
         }
         let elapsed = start.elapsed();
-        // Keep the optimiser from hoisting the timed loop: the buffer is observed
-        // here and carried into the next sample.
-        std::hint::black_box(&data[0]);
+        // Keep the optimiser from hoisting the timed loop: the buffers are
+        // observed here and carried into the next sample.
+        std::hint::black_box(&*buffers);
         if elapsed >= SAMPLE_WINDOW {
             return elapsed.as_secs_f64() * 1e9 / f64::from(reps);
         }
@@ -569,23 +642,117 @@ fn median(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// One calibration session: probe [`CALIBRATION_SIZES`] on both paths (median of
-/// [`CALIBRATION_SAMPLES`] samples each, over the representative
-/// [`apply_probe_sequence`]) and pick the crossover. This is the unit the outer
-/// cross-session median in [`calibrate_parallel_threshold`] is taken over.
-fn measure_session_threshold() -> usize {
-    let timings: Vec<SizeTiming> = CALIBRATION_SIZES
-        .iter()
-        .map(|&n| SizeTiming {
+/// One calibration session for windows of `window` runs: probe the
+/// [`CALIBRATION_SIZES`] from `floor` up on both paths through `measure`
+/// (`(n, window, parallel)` → nanoseconds; [`measure_median_ns`] outside the
+/// tests) and pick the crossover with [`select_threshold`]. This is the unit
+/// the cross-session median is taken over.
+///
+/// Two prunings save time:
+/// * the session stops at the first size where parallel wins. That never
+///   changes its decision: `select_threshold` picks the smallest winning size.
+/// * sizes below `floor` are not probed. [`calibrate_windows_with`] passes the
+///   previous window size's threshold, to which [`monotone_thresholds`] would
+///   raise a smaller crossover anyway. That leaves the decision unchanged
+///   unless parallel wins at a size below `floor` and loses at `floor` itself,
+///   where it can only come out higher. A `floor` above every size (the
+///   never-parallel threshold) probes nothing.
+fn session_threshold(
+    window: usize,
+    floor: usize,
+    measure: &mut impl FnMut(usize, usize, bool) -> f64,
+) -> usize {
+    let mut timings = Vec::new();
+    for &n in CALIBRATION_SIZES.iter().filter(|&&n| n >= floor) {
+        timings.push(SizeTiming {
             n,
-            seq_ns: measure_median_ns(n, false),
-            par_ns: measure_median_ns(n, true),
-        })
-        .collect();
-    select_threshold(&timings)
+            seq_ns: measure(n, window, false),
+            par_ns: measure(n, window, true),
+        });
+        let threshold = select_threshold(&timings);
+        if threshold != PARALLELISM_DISABLED {
+            return threshold;
+        }
+    }
+    PARALLELISM_DISABLED
 }
 
-/// Measure the gate-parallelism crossover on this machine.
+/// The window sizes calibrated for a pool of `threads` threads: `1`, then every
+/// power of two strictly below `threads`. A window of `threads` runs or more
+/// runs its gates sequentially and is not measured, so a pool of one or two
+/// threads calibrates the lone run only. Derived from the pool, so no hardware
+/// constant is involved.
+fn calibrated_window_sizes(threads: usize) -> Vec<usize> {
+    std::iter::once(1)
+        .chain(
+            std::iter::successors(Some(2usize), |k| k.checked_mul(2)).take_while(|&k| k < threads),
+        )
+        .collect()
+}
+
+/// `measured` made non-decreasing in the window size: each threshold is raised
+/// to the largest one of a smaller window. A window shares the pool with more
+/// runs than a smaller one, so its gates are expected to gain less from the
+/// parallel kernels; a smaller measured crossover is taken as noise, and the
+/// higher one is the safe side. The never-parallel threshold, the largest valid one, therefore
+/// carries over to every larger window. Pure, so it is unit-tested directly.
+fn monotone_thresholds(measured: &WindowThresholds) -> WindowThresholds {
+    let mut floor = 0;
+    measured
+        .iter()
+        .map(|(&window, &threshold)| {
+            floor = floor.max(threshold);
+            (window, floor)
+        })
+        .collect()
+}
+
+/// The thresholds of every window size a pool of `threads` threads calibrates
+/// ([`calibrated_window_sizes`]), in increasing order of size, each the median
+/// of its sessions ([`CALIBRATION_SESSIONS`] for the lone run,
+/// [`WINDOW_CALIBRATION_SESSIONS`] for a window) and each session starting at
+/// the previous size's threshold, then made non-decreasing
+/// ([`monotone_thresholds`]). `measure` is [`session_threshold`]'s.
+fn calibrate_windows_with(
+    threads: usize,
+    measure: &mut impl FnMut(usize, usize, bool) -> f64,
+) -> WindowThresholds {
+    let mut measured = WindowThresholds::new();
+    let mut floor = 0;
+    for window in calibrated_window_sizes(threads) {
+        let sessions = if window == 1 {
+            CALIBRATION_SESSIONS
+        } else {
+            WINDOW_CALIBRATION_SESSIONS
+        };
+        let mut thresholds: Vec<usize> = (0..sessions)
+            .map(|_| session_threshold(window, floor, &mut *measure))
+            .collect();
+        let threshold = median_threshold(&mut thresholds);
+        measured.insert(window, threshold);
+        floor = floor.max(threshold);
+    }
+    monotone_thresholds(&measured)
+}
+
+/// The threshold of a lone run in `thresholds`. Every map this module builds or
+/// keeps from the cache holds one ([`read_cache_quietly`] drops an entry
+/// without it); were one ever missing, the answer is the never-parallel
+/// threshold, a slower run rather than a panic.
+fn lone_run_threshold(thresholds: &WindowThresholds) -> usize {
+    thresholds.get(&1).copied().unwrap_or(PARALLELISM_DISABLED)
+}
+
+/// `thresholds` for a log record: `window 1: 16, window 2: 16, …` in qubits.
+fn describe_windows(thresholds: &WindowThresholds) -> String {
+    thresholds
+        .iter()
+        .map(|(window, threshold)| format!("window {window}: {threshold}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Measure the gate-parallelism crossover of a lone run on this machine.
 ///
 /// Runs `CALIBRATION_SESSIONS` independent sessions — each probing
 /// `CALIBRATION_SIZES` with the representative kernel sequence
@@ -594,15 +761,16 @@ fn measure_session_threshold() -> usize {
 /// `MIN_SPEEDUP`× faster — and returns the **median** of the thresholds they
 /// chose, so one noisy session cannot swing the result (a parallelism-disabling
 /// threshold is returned when the sessions agree nothing wins). **Pure
-/// measurement**: it does not read or write the cache (see [`calibrate_and_cache`])
-/// and, with the default parameters, takes well under `install.sh`'s ~10s window.
+/// measurement**: it does not read or write the cache (see [`calibrate_and_cache`],
+/// which also measures the thresholds of the windows of runs that share the
+/// pool, see "Window sizes" in the module docs).
 ///
 /// Diagnostics go through the `log` facade and need a log sink to be visible
 /// (from Python, `polypus.init_logger()` or `polypus.log_to_python()`).
 pub fn calibrate_parallel_threshold() -> CalibrationResult {
     let start = Instant::now();
     let mut thresholds: Vec<usize> = (0..CALIBRATION_SESSIONS)
-        .map(|_| measure_session_threshold())
+        .map(|_| session_threshold(1, 0, &mut measure_median_ns))
         .collect();
     let threshold = median_threshold(&mut thresholds);
     let num_threads = rayon::current_num_threads();
@@ -616,6 +784,22 @@ pub fn calibrate_parallel_threshold() -> CalibrationResult {
         num_threads,
         duration,
     }
+}
+
+/// Measure the thresholds of every window size this pool calibrates, for
+/// [`calibrate_and_cache`]: [`calibrate_windows_with`] on the real probe. Also
+/// returns the thread count they were measured with and the time it took.
+fn calibrate_windows() -> (WindowThresholds, usize, Duration) {
+    let start = Instant::now();
+    let num_threads = rayon::current_num_threads();
+    let thresholds = calibrate_windows_with(num_threads, &mut measure_median_ns);
+    let duration = start.elapsed();
+    log::info!(
+        "calibrated gate-parallel thresholds ({}, in qubits) for {num_threads} thread(s) \
+         in {duration:?}",
+        describe_windows(&thresholds)
+    );
+    (thresholds, num_threads, duration)
 }
 
 /// Directory holding Polypus caches, from the first of these variables that is
@@ -658,46 +842,104 @@ fn cache_file() -> Option<PathBuf> {
 
 /// Parse a cache file. Any problem — missing, unreadable, malformed, wrong
 /// schema — yields `None` (run uncached), never an error: a broken cache must
-/// degrade to the default, never break simulation. An entry whose threshold is
-/// out of range ([`is_valid_threshold`], e.g. a tampered `0`) is dropped, so its
-/// key is a cache miss, and the next write for any key drops it from disk.
+/// degrade to the default, never break simulation. Within an entry, a window
+/// size that is not a positive integer written as one, or whose threshold is
+/// out of range ([`is_valid_threshold`], e.g. a tampered `0`), is dropped
+/// alone; an entry left without the lone run's threshold (`"1"`) is dropped
+/// whole, so its key is a cache miss. The next write for any key drops them
+/// from disk.
 fn read_cache_from(path: &Path) -> Option<CachedCalibration> {
     let (cached, dropped) = read_cache_quietly(path);
     warn_dropped_entries(&dropped);
     cached
 }
 
-/// [`read_cache_from`] without its warnings: the dropped out-of-range entries
-/// (`key`, `threshold`) come back instead, for a caller that must emit them
-/// only after leaving a one-time initialiser ([`resolution`]).
-fn read_cache_quietly(path: &Path) -> (Option<CachedCalibration>, Vec<(String, usize)>) {
+/// Something [`read_cache_quietly`] dropped from a cache file, for its warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Dropped {
+    /// A window size that is not a positive integer written as one.
+    Window { key: String, window: String },
+    /// A threshold outside [`is_valid_threshold`]'s range.
+    Threshold {
+        key: String,
+        window: usize,
+        threshold: usize,
+    },
+    /// An entry left without the lone run's threshold.
+    Entry { key: String },
+}
+
+/// [`read_cache_from`] without its warnings: what it dropped comes back
+/// instead, for a caller that must emit them only after leaving a one-time
+/// initialiser ([`resolution`]).
+fn read_cache_quietly(path: &Path) -> (Option<CachedCalibration>, Vec<Dropped>) {
     let mut dropped = Vec::new();
     let Some(bytes) = std::fs::read(path).ok() else {
         return (None, dropped);
     };
-    let Some(mut cached) = serde_json::from_slice::<CachedCalibration>(&bytes).ok() else {
+    let Some(raw) = serde_json::from_slice::<RawCache>(&bytes).ok() else {
         return (None, dropped);
     };
-    if cached.schema != CACHE_SCHEMA {
+    if raw.schema != CACHE_SCHEMA {
         return (None, dropped);
     }
-    cached.entries.retain(|key, &mut threshold| {
-        let valid = is_valid_threshold(threshold);
-        if !valid {
-            dropped.push((key.clone(), threshold));
+    let mut entries = HashMap::with_capacity(raw.entries.len());
+    for (key, windows) in raw.entries {
+        let mut thresholds = WindowThresholds::new();
+        for (window, threshold) in windows {
+            let parsed = window
+                .parse::<usize>()
+                .ok()
+                .filter(|&k| k >= 1 && k.to_string() == window);
+            match parsed {
+                None => dropped.push(Dropped::Window {
+                    key: key.clone(),
+                    window,
+                }),
+                Some(k) if !is_valid_threshold(threshold) => dropped.push(Dropped::Threshold {
+                    key: key.clone(),
+                    window: k,
+                    threshold,
+                }),
+                Some(k) => {
+                    thresholds.insert(k, threshold);
+                }
+            }
         }
-        valid
-    });
+        if thresholds.contains_key(&1) {
+            entries.insert(key, thresholds);
+        } else {
+            dropped.push(Dropped::Entry { key });
+        }
+    }
+    let cached = CachedCalibration {
+        schema: raw.schema,
+        entries,
+    };
     (Some(cached), dropped)
 }
 
-/// The warning for each cache entry [`read_cache_quietly`] dropped.
-fn warn_dropped_entries(dropped: &[(String, usize)]) {
-    for (key, threshold) in dropped {
-        log::warn!(
-            "ignoring out-of-range cached gate-parallel threshold {threshold} for cache \
-             key {key:?}"
-        );
+/// The warning for each thing [`read_cache_quietly`] dropped.
+fn warn_dropped_entries(dropped: &[Dropped]) {
+    for item in dropped {
+        match item {
+            Dropped::Window { key, window } => log::warn!(
+                "ignoring cached gate-parallel threshold for invalid window size {window:?} \
+                 under cache key {key:?}"
+            ),
+            Dropped::Threshold {
+                key,
+                window,
+                threshold,
+            } => log::warn!(
+                "ignoring out-of-range cached gate-parallel threshold {threshold} for windows \
+                 of {window} run(s) under cache key {key:?}"
+            ),
+            Dropped::Entry { key } => log::warn!(
+                "ignoring cache key {key:?}: it holds no valid gate-parallel threshold for a \
+                 lone run"
+            ),
+        }
     }
 }
 
@@ -920,7 +1162,7 @@ fn acquire_cache_lock(
     }
 }
 
-/// Fold `key → threshold` into the cache at `path`, under the cache lock.
+/// Fold `key → thresholds` into the cache at `path`, under the cache lock.
 ///
 /// The whole read-merge-write runs while holding the exclusive lock on the
 /// sibling `.lock` file ([`acquire_cache_lock`], giving up on it only after
@@ -937,17 +1179,17 @@ fn acquire_cache_lock(
 fn persist_entry(
     path: &Path,
     key: String,
-    threshold: usize,
+    thresholds: WindowThresholds,
     lock_timeout: Duration,
 ) -> std::io::Result<()> {
-    persist_entry_with(path, key, threshold, lock_timeout, &mut SystemClock)
+    persist_entry_with(path, key, thresholds, lock_timeout, &mut SystemClock)
 }
 
 /// [`persist_entry`] waiting for the lock on an explicit [`LockClock`].
 fn persist_entry_with(
     path: &Path,
     key: String,
-    threshold: usize,
+    thresholds: WindowThresholds,
     lock_timeout: Duration,
     clock: &mut impl LockClock,
 ) -> std::io::Result<()> {
@@ -961,7 +1203,7 @@ fn persist_entry_with(
     // with the GIL released, and the wait gives up after `lock_timeout`, so a
     // sink that blocks on the GIL cannot close a cycle through it.
     let _lock = acquire_cache_lock(&lock_path_for(path), lock_timeout, clock);
-    let cached = merged_cache(read_cache_from(path), key, threshold);
+    let cached = merged_cache(read_cache_from(path), key, thresholds);
     write_cache_to(path, &cached)
 }
 
@@ -970,7 +1212,7 @@ fn read_cache() -> Option<CachedCalibration> {
     read_cache_from(&cache_file()?)
 }
 
-/// Fold a freshly measured `key → threshold` result ([`cache_key`]) into whatever
+/// Fold a freshly measured `key → thresholds` result ([`cache_key`]) into whatever
 /// the cache already holds, inserting or updating **only** that key's entry and
 /// preserving every other. `existing = None` — no cache, or one whose schema
 /// this build does not understand (e.g. the flat `schema = 1` layout, or the
@@ -980,10 +1222,10 @@ fn read_cache() -> Option<CachedCalibration> {
 fn merged_cache(
     existing: Option<CachedCalibration>,
     key: String,
-    threshold: usize,
+    thresholds: WindowThresholds,
 ) -> CachedCalibration {
     let mut entries = existing.map(|c| c.entries).unwrap_or_default();
-    entries.insert(key, threshold);
+    entries.insert(key, thresholds);
     CachedCalibration {
         schema: CACHE_SCHEMA,
         entries,
@@ -1024,9 +1266,10 @@ pub enum FallbackReason {
 
 /// The runtime resolution, pure over `(cache, current thread count)` so it is
 /// unit-tested without disk or timing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Decision {
-    Cached(usize),
+    /// The thresholds calibrated for the current key, one per window size.
+    Cached(WindowThresholds),
     /// The cache holds thresholds for other keys but none for the current one —
     /// routine on a shared node whose jobs get different CPU allotments, and on
     /// a shared-`$HOME` cluster whose other nodes calibrated first. The static
@@ -1046,8 +1289,8 @@ enum Decision {
 /// case).
 fn decide(cache: Option<CachedCalibration>, current_key: &str) -> Decision {
     match cache {
-        Some(c) => match c.entries.get(current_key) {
-            Some(&threshold) => Decision::Cached(threshold),
+        Some(mut c) => match c.entries.remove(current_key) {
+            Some(thresholds) => Decision::Cached(thresholds),
             None if c.entries.is_empty() => Decision::Fallback(FallbackReason::NotCalibrated),
             None => Decision::SizeUncalibrated,
         },
@@ -1061,12 +1304,17 @@ fn decide(cache: Option<CachedCalibration>, current_key: &str) -> Decision {
 /// are calibrated but this one is not; `Some` = the serious fallback to the
 /// static default, with the reason).
 ///
-/// Both fields are computed together in one place so a caller reading the reason
-/// ([`resolved_fallback_reason`]) can never observe a threshold that disagrees
-/// with it — the two answers come from the same cache read and the same decision.
-#[derive(Debug, Clone, Copy)]
+/// All fields are computed together in one place so a caller reading the reason
+/// ([`resolved_fallback_reason`]) or a window's threshold
+/// ([`window_parallel_threshold`]) can never observe a threshold that disagrees
+/// with them — the answers come from the same cache read and the same decision.
+#[derive(Debug, Clone)]
 struct Resolution {
+    /// The lone run's threshold, as stored (`31` = never).
     threshold: usize,
+    /// The thresholds per window size of the cache entry in force, with the
+    /// thread count they were calibrated for; `None` without one.
+    windows: Option<(usize, WindowThresholds)>,
     fallback: Option<FallbackReason>,
 }
 
@@ -1080,7 +1328,8 @@ static RESOLUTION: OnceLock<Resolution> = OnceLock::new();
 /// It reads the on-disk cache and looks up this machine's [`cache_key`] (the
 /// current `rayon::current_num_threads()`, the allowed CPU count, the CPU
 /// fingerprint and this build's code fingerprint) in it:
-/// * entry present → the calibrated threshold, no fallback;
+/// * entry present → the calibrated threshold of a lone run, no fallback, and
+///   the entry's thresholds per window size for [`window_parallel_threshold`];
 /// * entries exist but not for this key → [`DEFAULT_PARALLEL_THRESHOLD`] plus an
 ///   `info!` and **no** fallback reason. A shared SLURM node serves jobs sized by
 ///   `--cpus-per-task`, and a shared `$HOME` serves every node one file, so a
@@ -1108,9 +1357,9 @@ static RESOLUTION: OnceLock<Resolution> = OnceLock::new();
 /// `warn_if_using_default_threshold`), so a record emitted inside it could
 /// deadlock the two (docs/ENGINEERING.md §9). Only the thread that ran the
 /// initialiser emits them, so they still appear once per process.
-fn resolution() -> Resolution {
+fn resolution() -> &'static Resolution {
     let mut announcement = None;
-    let resolved = *RESOLUTION.get_or_init(|| {
+    let resolved = RESOLUTION.get_or_init(|| {
         let (resolved, records) = resolve();
         announcement = Some(records);
         resolved
@@ -1124,8 +1373,8 @@ fn resolution() -> Resolution {
 /// The records of one [`resolve`], emitted by [`resolution`] once it has left
 /// the one-time initialiser.
 struct ResolutionRecords {
-    /// Out-of-range cache entries the read dropped.
-    dropped: Vec<(String, usize)>,
+    /// What the cache read dropped.
+    dropped: Vec<Dropped>,
     /// Rayon threads in this process.
     current: usize,
     /// This machine's [`cache_key`].
@@ -1144,9 +1393,11 @@ impl ResolutionRecords {
         } = self;
         warn_dropped_entries(&dropped);
         match decision {
-            Decision::Cached(threshold) => log::debug!(
-                "using cached gate-parallel threshold {threshold} qubit(s) for \
-                 {current} thread(s) (cache key {key:?})"
+            Decision::Cached(thresholds) => log::debug!(
+                "using cached gate-parallel threshold {} qubit(s) for {current} thread(s) \
+                 ({}; cache key {key:?})",
+                lone_run_threshold(&thresholds),
+                describe_windows(&thresholds)
             ),
             // Routine on a shared node or shared $HOME: other thread counts,
             // nodes or builds are calibrated, this one is simply new. Informational only —
@@ -1186,18 +1437,21 @@ fn resolve() -> (Resolution, ResolutionRecords) {
         None => (None, Vec::new()),
     };
     let decision = decide(cache, &key);
-    let resolved = match decision {
-        Decision::Cached(threshold) => Resolution {
-            threshold,
+    let resolved = match &decision {
+        Decision::Cached(thresholds) => Resolution {
+            threshold: lone_run_threshold(thresholds),
+            windows: Some((current, thresholds.clone())),
             fallback: None,
         },
         Decision::SizeUncalibrated => Resolution {
             threshold: DEFAULT_PARALLEL_THRESHOLD,
+            windows: None,
             fallback: None,
         },
         Decision::Fallback(reason) => Resolution {
             threshold: DEFAULT_PARALLEL_THRESHOLD,
-            fallback: Some(reason),
+            windows: None,
+            fallback: Some(*reason),
         },
     };
     let records = ResolutionRecords {
@@ -1215,6 +1469,53 @@ pub(crate) fn resolve_threshold() -> usize {
     effective_threshold(resolution().threshold)
 }
 
+/// The gate-parallel threshold for each simulation in a window of `window_len`
+/// runs that share a rayon pool of `threads` threads in one `par_iter`, as the
+/// native backend runs them (issue #593), or `None` when this process has no
+/// calibrated thresholds for its windows.
+///
+/// It reads the cache entry of the same once-per-process resolution as the
+/// default simulator's threshold ([`StatevectorSimulator::new`](crate::StatevectorSimulator::new)),
+/// so the two always come from one read. With that entry:
+/// * `window_len ≥ threads` → `Some(usize::MAX)`: the sequential kernels, the
+///   window's `par_iter` alone fills the pool. A `window_len` of `0` counts as
+///   `1`, so with a one-thread pool a lone run gets `usize::MAX` too;
+/// * otherwise → `Some` of the threshold calibrated for the smallest window
+///   size at least `window_len`, or of the largest calibrated size when
+///   `window_len` is above them all, with *never* as `usize::MAX`
+///   (see [`CalibrationResult::parallel_threshold`]).
+///
+/// `None` when the process resolved to the static default (no cache entry for
+/// this machine, see [`resolved_fallback_reason`]), and when `threads` is not
+/// the thread count the entry was calibrated for (a call from inside a pool of
+/// another size): the caller then applies its own rule.
+pub fn window_parallel_threshold(window_len: usize, threads: usize) -> Option<usize> {
+    let (calibrated_threads, thresholds) = resolution().windows.as_ref()?;
+    window_threshold_in(thresholds, *calibrated_threads, window_len, threads)
+}
+
+/// [`window_parallel_threshold`] over an explicit entry, calibrated for
+/// `calibrated_threads` threads. Pure, so the rounding is unit-tested directly.
+fn window_threshold_in(
+    thresholds: &WindowThresholds,
+    calibrated_threads: usize,
+    window_len: usize,
+    threads: usize,
+) -> Option<usize> {
+    if threads != calibrated_threads {
+        return None;
+    }
+    let window = window_len.max(1);
+    if window >= threads {
+        return Some(usize::MAX);
+    }
+    let (_, &threshold) = thresholds
+        .range(window..)
+        .next()
+        .or_else(|| thresholds.iter().next_back())?;
+    Some(effective_threshold(threshold))
+}
+
 /// Why the process-wide threshold fell back to the static default in a way worth
 /// surfacing, or `None` when there is nothing to warn about — either a cache
 /// entry valid for this hardware and thread count, or the routine case where
@@ -1229,33 +1530,44 @@ pub fn resolved_fallback_reason() -> Option<FallbackReason> {
     resolution().fallback
 }
 
-/// The threshold to reuse without measuring, or `None` if a fresh measurement is
-/// required. Reuse is per [`cache_key`]: only the entry calibrated for
+/// The thresholds to reuse without measuring, or `None` if a fresh measurement
+/// is required. Reuse is per [`cache_key`]: only the entry calibrated for
 /// `current_key` counts as a hit, so a new job size on an already-calibrated
 /// node — or a node another one calibrated beside on a shared `$HOME` —
-/// recalibrates just that key. Pure, so the `force`/reuse logic is unit-tested
-/// directly.
+/// recalibrates just that key. An entry that lacks any window size a pool of
+/// `threads` threads calibrates ([`calibrated_window_sizes`]; e.g. one of them
+/// was dropped as out of range) is measured again too. Pure, so the
+/// `force`/reuse logic is unit-tested directly.
 fn threshold_to_reuse(
     force: bool,
     cache: Option<CachedCalibration>,
     current_key: &str,
-) -> Option<usize> {
+    threads: usize,
+) -> Option<WindowThresholds> {
     if force {
         return None;
     }
-    cache?.entries.get(current_key).copied()
+    let thresholds = cache?.entries.remove(current_key)?;
+    calibrated_window_sizes(threads)
+        .iter()
+        .all(|window| thresholds.contains_key(window))
+        .then_some(thresholds)
 }
 
 /// Calibrate if needed and persist the result — the entry point behind
 /// `polypus.calibrate_parallel_threshold(force=...)` and `install.sh`.
 ///
 /// With `force = false` a cache entry already valid for the current hardware and
-/// thread count is reused as-is: nothing is measured and `duration` is zero.
-/// Otherwise the crossover is measured and merged into the cache — the freshly
+/// thread count, holding every window size this pool calibrates, is reused
+/// as-is: nothing is measured and `duration` is zero. Otherwise the thresholds
+/// of every window size are measured (see "Window sizes" in the module docs)
+/// and merged into the cache — the freshly
 /// measured key's entry is inserted or updated while every other key's entry is
 /// preserved (see `merged_cache`), so calibrating one job size or node never
 /// drops another's, even when several processes calibrate at once (the merge is
-/// lock-protected and the write atomic, see `persist_entry`). This runs on
+/// lock-protected and the write atomic, see `persist_entry`). The outcome
+/// reports the lone run's threshold, and `duration` the time every window size
+/// took. This runs on
 /// whichever process calls it, including a secondary MPI/SLURM rank: skipping
 /// those is the job of the *implicit* auto-calibration the `polypus` bindings
 /// run before the first native simulation of a process
@@ -1273,9 +1585,11 @@ pub fn calibrate_and_cache(force: bool) -> CalibrationOutcome {
     let current = rayon::current_num_threads();
     let cache_path = cache_file().map(|p| p.display().to_string());
 
-    if let Some(threshold) = threshold_to_reuse(force, read_cache(), &hardware_key(current)) {
+    if let Some(thresholds) =
+        threshold_to_reuse(force, read_cache(), &hardware_key(current), current)
+    {
         return CalibrationOutcome {
-            threshold,
+            threshold: lone_run_threshold(&thresholds),
             num_threads: current,
             duration: Duration::ZERO,
             reused_cache: true,
@@ -1284,13 +1598,14 @@ pub fn calibrate_and_cache(force: bool) -> CalibrationOutcome {
         };
     }
 
-    let result = calibrate_parallel_threshold();
+    let (thresholds, num_threads, duration) = calibrate_windows();
+    let threshold = lone_run_threshold(&thresholds);
     // Re-read and merge under the cache lock so this key's entry is updated in
     // place without clobbering the thresholds calibrated for other thread counts
     // or nodes — including ones another process wrote while we were measuring.
-    let key = hardware_key(result.num_threads);
+    let key = hardware_key(num_threads);
     let cache_written = match cache_file() {
-        Some(path) => match persist_entry(&path, key, result.threshold, LOCK_TIMEOUT) {
+        Some(path) => match persist_entry(&path, key, thresholds, LOCK_TIMEOUT) {
             Ok(()) => true,
             Err(e) => {
                 log::warn!(
@@ -1311,9 +1626,9 @@ pub fn calibrate_and_cache(force: bool) -> CalibrationOutcome {
     };
 
     CalibrationOutcome {
-        threshold: result.threshold,
-        num_threads: result.num_threads,
-        duration: result.duration,
+        threshold,
+        num_threads,
+        duration,
         reused_cache: false,
         cache_path,
         cache_written,
@@ -1324,12 +1639,21 @@ pub fn calibrate_and_cache(force: bool) -> CalibrationOutcome {
 mod tests {
     use super::*;
 
-    /// Build a cache from `(key, threshold)` entries — the on-disk map, spelled
-    /// out for a test.
+    /// The thresholds of an entry calibrated for a lone run only (a pool of one
+    /// or two threads): `{1: threshold}`.
+    fn lone(threshold: usize) -> WindowThresholds {
+        WindowThresholds::from([(1, threshold)])
+    }
+
+    /// Build a cache from `(key, threshold)` entries of lone-run thresholds
+    /// ([`lone`]) — the on-disk map, spelled out for a test.
     fn cached(entries: &[(&str, usize)]) -> CachedCalibration {
         CachedCalibration {
             schema: CACHE_SCHEMA,
-            entries: entries.iter().map(|&(k, t)| (k.to_owned(), t)).collect(),
+            entries: entries
+                .iter()
+                .map(|&(k, t)| (k.to_owned(), lone(t)))
+                .collect(),
         }
     }
 
@@ -1469,8 +1793,14 @@ core id\t\t: 0
     fn decide_uses_the_entry_for_the_current_key() {
         let cache = cached(&[(XEON_8, 16), (XEON_32, 18)]);
         // A key with an entry uses it.
-        assert_eq!(decide(Some(cache.clone()), XEON_8), Decision::Cached(16));
-        assert_eq!(decide(Some(cache.clone()), XEON_32), Decision::Cached(18));
+        assert_eq!(
+            decide(Some(cache.clone()), XEON_8),
+            Decision::Cached(lone(16))
+        );
+        assert_eq!(
+            decide(Some(cache.clone()), XEON_32),
+            Decision::Cached(lone(18))
+        );
         // A key absent from a populated cache — here the same thread count on
         // *different hardware* — is the routine size-uncalibrated case, NOT a
         // warnable fallback, and never borrows the other CPU's threshold.
@@ -1491,21 +1821,24 @@ core id\t\t: 0
     fn reuse_requires_no_force_and_an_entry_for_the_current_key() {
         let cache = cached(&[(XEON_8, 14)]);
         // force=True always recalibrates, even with a perfectly valid entry.
-        assert_eq!(threshold_to_reuse(true, Some(cache.clone()), XEON_8), None);
+        assert_eq!(
+            threshold_to_reuse(true, Some(cache.clone()), XEON_8, 1),
+            None
+        );
         // An entry for the current key reuses without measuring.
         assert_eq!(
-            threshold_to_reuse(false, Some(cache.clone()), XEON_8),
-            Some(14)
+            threshold_to_reuse(false, Some(cache.clone()), XEON_8, 1),
+            Some(lone(14))
         );
         // A thread count without an entry recalibrates (only that size) ...
         assert_eq!(
-            threshold_to_reuse(false, Some(cache.clone()), XEON_32),
+            threshold_to_reuse(false, Some(cache.clone()), XEON_32, 1),
             None
         );
         // ... and so does the same thread count on different hardware.
-        assert_eq!(threshold_to_reuse(false, Some(cache), EPYC_8), None);
+        assert_eq!(threshold_to_reuse(false, Some(cache), EPYC_8, 1), None);
         // No cache recalibrates.
-        assert_eq!(threshold_to_reuse(false, None, XEON_8), None);
+        assert_eq!(threshold_to_reuse(false, None, XEON_8, 1), None);
     }
 
     #[test]
@@ -1513,27 +1846,36 @@ core id\t\t: 0
         // Calibrating key B must not drop the entry calibrated for A: calibrate
         // A (8 threads on a Xeon → 16), then B (8 threads on an EPYC → 18, the
         // clobbering pair under the old thread-count-only key), and confirm both.
-        let after_a = merged_cache(None, XEON_8.to_owned(), 16);
-        let after_b = merged_cache(Some(after_a), EPYC_8.to_owned(), 18);
-        assert_eq!(decide(Some(after_b.clone()), XEON_8), Decision::Cached(16));
-        assert_eq!(decide(Some(after_b.clone()), EPYC_8), Decision::Cached(18));
+        let after_a = merged_cache(None, XEON_8.to_owned(), lone(16));
+        let after_b = merged_cache(Some(after_a), EPYC_8.to_owned(), lone(18));
+        assert_eq!(
+            decide(Some(after_b.clone()), XEON_8),
+            Decision::Cached(lone(16))
+        );
+        assert_eq!(
+            decide(Some(after_b.clone()), EPYC_8),
+            Decision::Cached(lone(18))
+        );
 
         // Recalibrating A (force, same key) updates only A's entry and leaves B
         // untouched.
-        let after_a_again = merged_cache(Some(after_b), XEON_8.to_owned(), 20);
+        let after_a_again = merged_cache(Some(after_b), XEON_8.to_owned(), lone(20));
         assert_eq!(
             decide(Some(after_a_again.clone()), XEON_8),
-            Decision::Cached(20)
+            Decision::Cached(lone(20))
         );
-        assert_eq!(decide(Some(after_a_again), EPYC_8), Decision::Cached(18));
+        assert_eq!(
+            decide(Some(after_a_again), EPYC_8),
+            Decision::Cached(lone(18))
+        );
     }
 
     #[test]
     fn merged_cache_starts_fresh_from_an_unreadable_or_absent_cache() {
         // A `None` (absent, or an incompatible older schema `read_cache` rejected)
         // yields a single-entry map, never an error and never a lost write.
-        let fresh = merged_cache(None, XEON_8.to_owned(), 16);
-        assert_eq!(decide(Some(fresh), XEON_8), Decision::Cached(16));
+        let fresh = merged_cache(None, XEON_8.to_owned(), lone(16));
+        assert_eq!(decide(Some(fresh), XEON_8), Decision::Cached(lone(16)));
     }
 
     #[test]
@@ -1621,10 +1963,19 @@ core id\t\t: 0
             decide(Some(cache.clone()), &key_b),
             Decision::SizeUncalibrated
         );
-        assert_eq!(threshold_to_reuse(false, Some(cache.clone()), &key_b), None);
+        assert_eq!(
+            threshold_to_reuse(false, Some(cache.clone()), &key_b, 1),
+            None
+        );
         // ... while the build that measured it still uses it.
-        assert_eq!(decide(Some(cache.clone()), &key_a), Decision::Cached(12));
-        assert_eq!(threshold_to_reuse(false, Some(cache), &key_a), Some(12));
+        assert_eq!(
+            decide(Some(cache.clone()), &key_a),
+            Decision::Cached(lone(12))
+        );
+        assert_eq!(
+            threshold_to_reuse(false, Some(cache), &key_a, 1),
+            Some(lone(12))
+        );
     }
 
     #[test]
@@ -1921,7 +2272,7 @@ core id\t\t: 0
         let path = dir.join("parallel_threshold.json");
         std::fs::create_dir_all(&dir).unwrap();
         let json = format!(
-            r#"{{"schema":{CACHE_SCHEMA},"entries":{{"{XEON_8}":0,"{EPYC_8}":1,"{XEON_32}":16,"64":{},"128":{}}}}}"#,
+            r#"{{"schema":{CACHE_SCHEMA},"entries":{{"{XEON_8}":{{"1":0}},"{EPYC_8}":{{"1":1}},"{XEON_32}":{{"1":16}},"64":{{"1":{}}},"128":{{"1":{}}}}}}}"#,
             PARALLELISM_DISABLED,
             PARALLELISM_DISABLED + 1
         );
@@ -1936,12 +2287,12 @@ core id\t\t: 0
             decide(Some(cache.clone()), XEON_8),
             Decision::SizeUncalibrated
         );
-        assert_eq!(threshold_to_reuse(false, Some(cache), XEON_8), None);
+        assert_eq!(threshold_to_reuse(false, Some(cache), XEON_8, 1), None);
 
         // A file holding only bad entries is the "never calibrated" fallback.
         std::fs::write(
             &path,
-            format!(r#"{{"schema":{CACHE_SCHEMA},"entries":{{"{XEON_8}":0}}}}"#),
+            format!(r#"{{"schema":{CACHE_SCHEMA},"entries":{{"{XEON_8}":{{"1":0}}}}}}"#),
         )
         .unwrap();
         assert_eq!(
@@ -1962,12 +2313,17 @@ core id\t\t: 0
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             &path,
-            format!(r#"{{"schema":{CACHE_SCHEMA},"entries":{{"{XEON_8}":31,"{XEON_32}":16}}}}"#),
+            format!(
+                r#"{{"schema":{CACHE_SCHEMA},"entries":{{"{XEON_8}":{{"1":31}},"{XEON_32}":{{"1":16}}}}}}"#
+            ),
         )
         .unwrap();
         let cache = read_cache_from(&path).expect("an old cache is still read");
-        assert_eq!(decide(Some(cache.clone()), XEON_8), Decision::Cached(31));
-        assert_eq!(decide(Some(cache), XEON_32), Decision::Cached(16));
+        assert_eq!(
+            decide(Some(cache.clone()), XEON_8),
+            Decision::Cached(lone(31))
+        );
+        assert_eq!(decide(Some(cache), XEON_32), Decision::Cached(lone(16)));
         // … and a simulator never reaches it, whatever the ceiling.
         assert_eq!(effective_threshold(31), usize::MAX);
         assert!(effective_threshold(31) > crate::MAX_QUBITS);
@@ -2043,7 +2399,7 @@ core id\t\t: 0
         std::fs::write(&file, b"x").unwrap();
         let path = file.join("sub").join("parallel_threshold.json");
         assert!(write_cache_to(&path, &cached(&[(XEON_8, 14)])).is_err());
-        assert!(persist_entry(&path, XEON_8.to_owned(), 14, LOCK_TIMEOUT).is_err());
+        assert!(persist_entry(&path, XEON_8.to_owned(), lone(14), LOCK_TIMEOUT).is_err());
         let _ = std::fs::remove_file(&file);
     }
 
@@ -2052,8 +2408,8 @@ core id\t\t: 0
         let dir = temp_dir("persist");
         let _ = std::fs::remove_dir_all(&dir); // debris from an aborted earlier run
         let path = dir.join("parallel_threshold.json");
-        persist_entry(&path, XEON_8.to_owned(), 16, LOCK_TIMEOUT).expect("writable");
-        persist_entry(&path, EPYC_8.to_owned(), 18, LOCK_TIMEOUT).expect("writable");
+        persist_entry(&path, XEON_8.to_owned(), lone(16), LOCK_TIMEOUT).expect("writable");
+        persist_entry(&path, EPYC_8.to_owned(), lone(18), LOCK_TIMEOUT).expect("writable");
         assert_eq!(
             read_cache_from(&path),
             Some(cached(&[(XEON_8, 16), (EPYC_8, 18)]))
@@ -2093,8 +2449,13 @@ core id\t\t: 0
         std::fs::create_dir_all(&dir).unwrap();
         let _held = acquire_cache_lock(&lock_path_for(&path), LOCK_TIMEOUT, &mut SystemClock)
             .expect("lock");
-        persist_entry(&path, XEON_8.to_owned(), 16, Duration::from_millis(20))
-            .expect("degraded write still succeeds");
+        persist_entry(
+            &path,
+            XEON_8.to_owned(),
+            lone(16),
+            Duration::from_millis(20),
+        )
+        .expect("degraded write still succeeds");
         assert_eq!(read_cache_from(&path), Some(cached(&[(XEON_8, 16)])));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2121,7 +2482,7 @@ core id\t\t: 0
                         persist_entry(
                             path,
                             format!("{i}|{writer}"),
-                            valid_threshold(i),
+                            lone(valid_threshold(i)),
                             LOCK_TIMEOUT,
                         )
                         .expect("temp dir is writable");
@@ -2139,7 +2500,7 @@ core id\t\t: 0
             for i in 0..PER_WRITER {
                 assert_eq!(
                     cache.entries.get(&format!("{i}|{writer}")),
-                    Some(&valid_threshold(i))
+                    Some(&lone(valid_threshold(i)))
                 );
             }
         }
@@ -2237,13 +2598,19 @@ core id\t\t: 0
                 holder_keys.push(format!("holder-{}", holder_keys.len()));
                 let mut next = snapshot.clone();
                 for key in &holder_keys {
-                    next.entries.insert(key.clone(), 2);
+                    next.entries.insert(key.clone(), lone(2));
                 }
                 write_cache_to(&path, &next).expect("temp dir is writable");
             }
         });
-        persist_entry_with(&path, WAITER_KEY.to_owned(), 7, lock_timeout, &mut clock)
-            .expect("temp dir is writable");
+        persist_entry_with(
+            &path,
+            WAITER_KEY.to_owned(),
+            lone(7),
+            lock_timeout,
+            &mut clock,
+        )
+        .expect("temp dir is writable");
         let waited = clock.elapsed;
         assert!(
             lock.is_none(),
@@ -2256,7 +2623,7 @@ core id\t\t: 0
         let cache = read_cache_from(&path).expect("final cache parses");
         assert_eq!(
             cache.entries.get(WAITER_KEY),
-            Some(&7),
+            Some(&lone(7)),
             "waiter's entry lost"
         );
         assert!(!holder_keys.is_empty());
@@ -2292,7 +2659,7 @@ core id\t\t: 0
                 let next = CachedCalibration {
                     schema: CACHE_SCHEMA,
                     entries: (0..rounds as usize)
-                        .map(|i| (format!("holder-{i}"), i))
+                        .map(|i| (format!("holder-{i}"), lone(i)))
                         .collect(),
                 };
                 write_cache_to(&path, &next).expect("temp dir is writable");
@@ -2380,7 +2747,7 @@ core id\t\t: 0
             let mut c = cached(&[]);
             for i in 0..200 {
                 c.entries
-                    .insert(format!("{i}|{XEON_8}"), valid_threshold(t));
+                    .insert(format!("{i}|{XEON_8}"), lone(valid_threshold(t)));
             }
             c
         };
@@ -2391,7 +2758,7 @@ core id\t\t: 0
                 let mut reads = 0usize;
                 while !done.load(Ordering::Acquire) {
                     let bytes = std::fs::read(&path).expect("the cache always exists");
-                    let parsed: Result<CachedCalibration, _> = serde_json::from_slice(&bytes);
+                    let parsed: Result<RawCache, _> = serde_json::from_slice(&bytes);
                     assert!(
                         parsed.is_ok(),
                         "reader saw a torn cache ({} bytes)",
@@ -2410,5 +2777,367 @@ core id\t\t: 0
         assert!(reads > 0, "the reader must actually have raced the writer");
         assert_eq!(read_cache_from(&path), Some(big(200)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Window sizes (issue #593) ----
+
+    /// A key for a 16-thread pool, whose entries hold window sizes 1, 2, 4 and 8.
+    const XEON_16: &str =
+        "16|cpus=16|Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz|49152 KB|2|code=0123456789abcdef";
+
+    /// A `window → threshold` map, spelled out for a test.
+    fn windows(pairs: &[(usize, usize)]) -> WindowThresholds {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn calibrated_window_sizes_are_one_and_the_powers_of_two_below_the_pool() {
+        assert_eq!(calibrated_window_sizes(1), vec![1]);
+        assert_eq!(calibrated_window_sizes(2), vec![1]);
+        assert_eq!(calibrated_window_sizes(3), vec![1, 2]);
+        assert_eq!(calibrated_window_sizes(12), vec![1, 2, 4, 8]);
+        assert_eq!(calibrated_window_sizes(16), vec![1, 2, 4, 8]);
+        assert_eq!(calibrated_window_sizes(17), vec![1, 2, 4, 8, 16]);
+        // An absurd pool ends at the last power of two that fits, never wraps.
+        let widest = calibrated_window_sizes(usize::MAX);
+        assert_eq!(widest.last(), Some(&(1usize << (usize::BITS - 1))));
+    }
+
+    /// The buffers the window probe hands its work and the threads it runs it
+    /// on: `(address, length, on a pool thread)` of every call, for
+    /// [`measure_median_ns_with`] called from this (non-pool) test thread.
+    fn probe_calls(n: usize, window: usize) -> HashSet<(usize, usize, bool)> {
+        let calls = std::sync::Mutex::new(HashSet::new());
+        measure_median_ns_with(n, window, &|data: &mut [C64]| {
+            let on_pool = rayon::current_thread_index().is_some();
+            calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((data.as_ptr() as usize, data.len(), on_pool));
+        });
+        calls
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn a_window_probe_runs_its_own_buffers_together_on_the_pool() {
+        // A window of 3: three distinct buffers of 2^2 amplitudes, every call
+        // on a pool thread, as the native backend runs a window of circuits.
+        let window = probe_calls(2, 3);
+        let buffers: HashSet<usize> = window.iter().map(|&(address, _, _)| address).collect();
+        assert_eq!(buffers.len(), 3, "{window:?}");
+        assert!(
+            window.iter().all(|&(_, len, on_pool)| len == 4 && on_pool),
+            "{window:?}"
+        );
+        // A lone run: one buffer, driven from the calling thread.
+        let lone = probe_calls(2, 1);
+        assert_eq!(lone.len(), 1, "{lone:?}");
+        assert!(
+            lone.iter().all(|&(_, len, on_pool)| len == 4 && !on_pool),
+            "{lone:?}"
+        );
+    }
+
+    #[test]
+    fn window_thresholds_are_made_non_decreasing() {
+        // A larger window that measured a smaller crossover takes the previous
+        // one's: it shares the pool with more runs, so it cannot gain more.
+        assert_eq!(
+            monotone_thresholds(&windows(&[(1, 16), (2, 14), (4, 18)])),
+            windows(&[(1, 16), (2, 16), (4, 18)])
+        );
+        // *Never* carries over to every larger window.
+        assert_eq!(
+            monotone_thresholds(&windows(&[
+                (1, 16),
+                (2, PARALLELISM_DISABLED),
+                (4, 18),
+                (8, 16)
+            ])),
+            windows(&[
+                (1, 16),
+                (2, PARALLELISM_DISABLED),
+                (4, PARALLELISM_DISABLED),
+                (8, PARALLELISM_DISABLED)
+            ])
+        );
+        // An already non-decreasing map is left as it is.
+        let rising = windows(&[(1, 12), (2, 14), (4, 14), (8, 18)]);
+        assert_eq!(monotone_thresholds(&rising), rising);
+    }
+
+    /// A measurer with fixed timings: parallel loses by far below
+    /// `crossover(window)` and wins by far from it up, and every request is
+    /// recorded as `(n, window, parallel)`.
+    fn scripted_measurer<'a>(
+        crossover: impl Fn(usize) -> usize + 'a,
+        requests: &'a mut Vec<(usize, usize, bool)>,
+    ) -> impl FnMut(usize, usize, bool) -> f64 + 'a {
+        move |n, window, parallel| {
+            requests.push((n, window, parallel));
+            match (parallel, n >= crossover(window)) {
+                (false, _) => 100.0,
+                (true, true) => 50.0,
+                (true, false) => 120.0,
+            }
+        }
+    }
+
+    /// The sizes a run of requests probed, for `window`, in order and without
+    /// repeats, checking that each one was timed on both paths.
+    fn probed_sizes(requests: &[(usize, usize, bool)], window: usize) -> Vec<usize> {
+        let mut sizes: Vec<usize> = Vec::new();
+        for &(n, w, _) in requests.iter().filter(|r| r.1 == window) {
+            assert!(requests.contains(&(n, w, false)) && requests.contains(&(n, w, true)));
+            if !sizes.contains(&n) {
+                sizes.push(n);
+            }
+        }
+        sizes
+    }
+
+    #[test]
+    fn a_session_stops_at_the_first_size_that_wins_and_chooses_as_before() {
+        // Parallel wins from 14 on: the session probes 10, 12 and 14, no more,
+        // and picks what `select_threshold` picks over every size.
+        let mut requests = Vec::new();
+        let threshold = session_threshold(1, 0, &mut scripted_measurer(|_| 14, &mut requests));
+        assert_eq!(threshold, 14);
+        assert_eq!(probed_sizes(&requests, 1), vec![10, 12, 14]);
+        let all: Vec<SizeTiming> = CALIBRATION_SIZES
+            .iter()
+            .map(|&n| SizeTiming {
+                n,
+                seq_ns: 100.0,
+                par_ns: if n >= 14 { 50.0 } else { 120.0 },
+            })
+            .collect();
+        assert_eq!(select_threshold(&all), threshold);
+
+        // A near tie (under the margin) does not stop it: 12 is 10% faster
+        // only, so it goes on to 14.
+        let mut requests = Vec::new();
+        let mut near_tie = |n: usize, window: usize, parallel: bool| {
+            requests.push((n, window, parallel));
+            match (parallel, n) {
+                (false, _) => 100.0,
+                (true, 12) => 91.0,
+                (true, n) if n >= 14 => 50.0,
+                (true, _) => 120.0,
+            }
+        };
+        assert_eq!(session_threshold(1, 0, &mut near_tie), 14);
+        assert_eq!(probed_sizes(&requests, 1), vec![10, 12, 14]);
+
+        // Nothing wins: every size is probed and the answer is *never*.
+        let mut requests = Vec::new();
+        let threshold =
+            session_threshold(1, 0, &mut scripted_measurer(|_| usize::MAX, &mut requests));
+        assert_eq!(threshold, PARALLELISM_DISABLED);
+        assert_eq!(probed_sizes(&requests, 1), CALIBRATION_SIZES.to_vec());
+    }
+
+    #[test]
+    fn each_window_size_starts_at_the_previous_threshold() {
+        // Crossovers 14, 16, 16 and 18 for windows 1, 2, 4 and 8: each window
+        // probes from the previous one's threshold up to its own, nothing else.
+        let crossover = |window: usize| match window {
+            1 => 14,
+            2 | 4 => 16,
+            _ => 18,
+        };
+        let mut requests = Vec::new();
+        let thresholds =
+            calibrate_windows_with(16, &mut scripted_measurer(crossover, &mut requests));
+        assert_eq!(thresholds, windows(&[(1, 14), (2, 16), (4, 16), (8, 18)]));
+        assert_eq!(probed_sizes(&requests, 1), vec![10, 12, 14]);
+        assert_eq!(probed_sizes(&requests, 2), vec![14, 16]);
+        assert_eq!(probed_sizes(&requests, 4), vec![16]);
+        assert_eq!(probed_sizes(&requests, 8), vec![16, 18]);
+        // Only the windows of a 16-thread pool, and every session of each.
+        let windows_seen: HashSet<usize> = requests.iter().map(|r| r.1).collect();
+        assert_eq!(windows_seen, HashSet::from([1, 2, 4, 8]));
+        let sessions_of =
+            |window: usize, n: usize| requests.iter().filter(|&&r| r == (n, window, true)).count();
+        assert_eq!(sessions_of(1, 14), CALIBRATION_SESSIONS);
+        assert_eq!(sessions_of(8, 18), WINDOW_CALIBRATION_SESSIONS);
+
+        // A window that never wins makes every larger one *never* without
+        // probing a single size.
+        let mut requests = Vec::new();
+        let never_from_2 = |window: usize| if window == 1 { 14 } else { usize::MAX };
+        let thresholds =
+            calibrate_windows_with(16, &mut scripted_measurer(never_from_2, &mut requests));
+        assert_eq!(
+            thresholds,
+            windows(&[
+                (1, 14),
+                (2, PARALLELISM_DISABLED),
+                (4, PARALLELISM_DISABLED),
+                (8, PARALLELISM_DISABLED)
+            ])
+        );
+        assert!(probed_sizes(&requests, 4).is_empty());
+        assert!(probed_sizes(&requests, 8).is_empty());
+
+        // A one-thread pool measures the lone run only.
+        let mut requests = Vec::new();
+        assert_eq!(
+            calibrate_windows_with(1, &mut scripted_measurer(|_| 14, &mut requests)),
+            windows(&[(1, 14)])
+        );
+        assert!(requests.iter().all(|r| r.1 == 1));
+    }
+
+    #[test]
+    fn a_window_takes_the_threshold_of_the_next_calibrated_size() {
+        let table = windows(&[(1, 12), (2, 14), (4, 16), (8, 18)]);
+        let at = |window: usize| window_threshold_in(&table, 16, window, 16);
+        // The lone run, and an empty window counted as one.
+        assert_eq!(at(1), Some(12));
+        assert_eq!(at(0), Some(12));
+        // Calibrated sizes, and the ones between, rounded up.
+        assert_eq!(at(2), Some(14));
+        assert_eq!(at(3), Some(16));
+        assert_eq!(at(5), Some(18));
+        assert_eq!(at(8), Some(18));
+        // Above the largest calibrated size but below the pool: the largest.
+        assert_eq!(at(9), Some(18));
+        assert_eq!(at(15), Some(18));
+        // As many runs as threads or more: the sequential kernels.
+        assert_eq!(at(16), Some(usize::MAX));
+        assert_eq!(at(17), Some(usize::MAX));
+        assert_eq!(at(usize::MAX), Some(usize::MAX));
+        // *Never* reaches a simulator as `usize::MAX`.
+        let never = windows(&[(1, 16), (2, PARALLELISM_DISABLED)]);
+        assert_eq!(window_threshold_in(&never, 16, 2, 16), Some(usize::MAX));
+        assert_eq!(window_threshold_in(&never, 16, 1, 16), Some(16));
+        // A pool of another size than the one calibrated has no table.
+        assert_eq!(window_threshold_in(&table, 16, 2, 8), None);
+        assert_eq!(window_threshold_in(&table, 16, 20, 32), None);
+    }
+
+    #[test]
+    fn a_window_map_round_trips_through_disk() {
+        let dir = temp_dir("window-roundtrip");
+        let _ = std::fs::remove_dir_all(&dir); // debris from an aborted earlier run
+        let path = dir.join("parallel_threshold.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = windows(&[(1, 16), (2, 16), (4, 18), (8, PARALLELISM_DISABLED)]);
+        let original = CachedCalibration {
+            schema: CACHE_SCHEMA,
+            entries: HashMap::from([(XEON_16.to_owned(), table.clone())]),
+        };
+        write_cache_to(&path, &original).expect("temp dir is writable");
+        assert_eq!(read_cache_from(&path), Some(original));
+        // On disk each value is an object keyed by window size.
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["schema"], CACHE_SCHEMA);
+        assert_eq!(json["entries"][XEON_16]["1"], 16);
+        assert_eq!(json["entries"][XEON_16]["8"], PARALLELISM_DISABLED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_schema_4_file_with_single_thresholds_is_absent() {
+        // The layout of the unreleased first `schema = 4`: one threshold per key.
+        let dir = temp_dir("schema-4-flat");
+        let path = dir.join("parallel_threshold.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            format!(r#"{{"schema":4,"entries":{{"{XEON_16}":16}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(read_cache_from(&path), None);
+        assert_eq!(
+            decide(read_cache_from(&path), XEON_16),
+            Decision::Fallback(FallbackReason::NotCalibrated)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_window_drops_alone_and_a_bad_lone_run_drops_its_entry() {
+        let dir = temp_dir("window-drops");
+        let path = dir.join("parallel_threshold.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"schema":{CACHE_SCHEMA},"entries":{{
+                    "{XEON_16}":{{"1":16,"2":0,"4":18,"8":{},"x":16,"0":16,"01":16,"-1":16,"+2":16}},
+                    "{XEON_8}":{{"1":0,"2":16}},
+                    "{EPYC_8}":{{"2":16}},
+                    "{XEON_32}":{{"1":14}}
+                }}}}"#,
+                PARALLELISM_DISABLED + 1
+            ),
+        )
+        .unwrap();
+        let (cache, dropped) = read_cache_quietly(&path);
+        let cache = cache.expect("the file itself is well formed");
+        // The out-of-range and malformed window sizes go, the others stay.
+        assert_eq!(cache.entries[XEON_16], windows(&[(1, 16), (4, 18)]));
+        // Without a valid lone run the whole entry goes: its key is a miss.
+        assert!(!cache.entries.contains_key(XEON_8));
+        assert!(!cache.entries.contains_key(EPYC_8));
+        assert_eq!(cache.entries[XEON_32], windows(&[(1, 14)]));
+        assert_eq!(decide(Some(cache), XEON_8), Decision::SizeUncalibrated);
+        // Each one is reported.
+        for window in ["x", "0", "01", "-1", "+2"] {
+            assert!(dropped.contains(&Dropped::Window {
+                key: XEON_16.to_owned(),
+                window: window.to_owned()
+            }));
+        }
+        for (window, threshold) in [(2, 0), (8, PARALLELISM_DISABLED + 1)] {
+            assert!(dropped.contains(&Dropped::Threshold {
+                key: XEON_16.to_owned(),
+                window,
+                threshold
+            }));
+        }
+        assert!(dropped.contains(&Dropped::Entry {
+            key: XEON_8.to_owned()
+        }));
+        assert!(dropped.contains(&Dropped::Entry {
+            key: EPYC_8.to_owned()
+        }));
+        assert_eq!(dropped.len(), 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_entry_missing_a_window_size_of_this_pool_is_measured_again() {
+        let complete = windows(&[(1, 16), (2, 16), (4, 18), (8, 18)]);
+        let cache = |table: &WindowThresholds| CachedCalibration {
+            schema: CACHE_SCHEMA,
+            entries: HashMap::from([(XEON_16.to_owned(), table.clone())]),
+        };
+        assert_eq!(
+            threshold_to_reuse(false, Some(cache(&complete)), XEON_16, 16),
+            Some(complete.clone())
+        );
+        // One window size short (say it was dropped as out of range).
+        let mut short = complete.clone();
+        short.remove(&8);
+        assert_eq!(
+            threshold_to_reuse(false, Some(cache(&short)), XEON_16, 16),
+            None
+        );
+        // A pool of 17 threads also calibrates 16.
+        assert_eq!(
+            threshold_to_reuse(false, Some(cache(&complete)), XEON_16, 17),
+            None
+        );
+        // `force` measures whatever the entry holds.
+        assert_eq!(
+            threshold_to_reuse(true, Some(cache(&complete)), XEON_16, 16),
+            None
+        );
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! `polypus.calibrate_parallel_threshold(force=False)` measures the qubit count
 //! at which the native statevector simulator's gate kernels should switch to the
-//! rayon parallel path on *this* machine, caches it on disk keyed by the rayon
+//! rayon parallel path on *this* machine — for a lone run, and for each window
+//! size of runs that share the pool (issue #593) — caches it on disk keyed by the rayon
 //! thread count, the number of CPUs the process may run on, a CPU fingerprint
 //! *and* a fingerprint of the simulator's code (so nodes sharing one `$HOME`
 //! keep separate entries, and the first native run after an upgrade that
@@ -97,7 +98,8 @@ fn autocalibration_allowed(var: impl Fn(&str) -> Option<String>) -> bool {
 /// process and only when [`autocalibration_allowed`] permits it.
 ///
 /// `force = false`: a cache entry valid for this hardware is reused in ~0s; a
-/// cold or hardware-changed cache is measured (<1s) and persisted. A read-only
+/// cold or hardware-changed cache is measured (a few seconds: every window
+/// size, see `polypus_sim::calibration`) and persisted. A read-only
 /// cache dir is not an error (the result is just not persisted). Calibration is
 /// a pure performance optimisation — the parallel and sequential paths are
 /// numerically identical — so a panic inside it is contained and the simulator
@@ -201,7 +203,8 @@ fn warn_if_using_default_threshold(py: Python<'_>) -> PyResult<()> {
 /// With `force=False` (default) a cache entry already valid for the current
 /// hardware and build (same rayon thread count, number of allowed CPUs, CPU
 /// fingerprint *and* simulator code fingerprint) is reused unchanged and nothing
-/// is measured; with `force=True` the crossover is re-measured and that one
+/// is measured; with `force=True` the crossovers — a lone run's and those of the
+/// windows of runs that share the pool (issue #593) — are re-measured and that one
 /// entry replaced — entries for other thread counts, other nodes or other builds
 /// are preserved. A polypus version whose simulator code differs, or a rebuild
 /// with other kernels or at another optimisation level, finds no entry of its
@@ -212,13 +215,16 @@ fn warn_if_using_default_threshold(py: Python<'_>) -> PyResult<()> {
 /// SLURM/OpenMPI ranks included, and ignores `POLYPUS_NO_AUTOCALIBRATE`.
 ///
 /// Returns a `dict` describing the outcome:
-/// * `threshold` (int) — qubit count at/above which gates go parallel; `31`
-///   means *never* (parallelism paid at no probed size; the value is kept from
-///   when the qubit ceiling was 30, so caches keep their meaning, issue #428);
+/// * `threshold` (int) — qubit count at/above which a lone run's gates go
+///   parallel; `31` means *never* (parallelism paid at no probed size; the
+///   value is kept from when the qubit ceiling was 30, so caches keep their
+///   meaning, issue #428). The thresholds of the windows are cached, not
+///   returned;
 /// * `num_threads` (int) — rayon threads detected (one part of the cache key,
 ///   alongside the allowed CPU count, the CPU fingerprint and the code
 ///   fingerprint, which are not returned);
-/// * `duration_secs` (float) — measurement time (`0.0` when reused);
+/// * `duration_secs` (float) — measurement time of every window size (`0.0`
+///   when reused);
 /// * `reused_cache` (bool) — whether a valid cache was reused as-is;
 /// * `cache_path` (str | None) — where the cache lives / would live;
 /// * `cache_written` (bool) — whether this call persisted a fresh result.

@@ -5,8 +5,9 @@ A ``pip install polypus-quantum`` of a published wheel has no post-install hook,
 and the CI machine that *builds* the wheel is not the one that *runs* it, so the
 threshold is measured on the runtime hardware: ``calibrate_parallel_threshold(
 force=False)`` runs once per process, reusing a valid on-disk cache in ~0s and
-only measuring on a cold/changed cache (<1s). Since #351 it runs on the first
-native statevector run of a process, not at ``import polypus``.
+only measuring on a cold/changed cache (a few seconds: one threshold per window
+size, issue #593). Since #351 it runs on the first native statevector run of a
+process, not at ``import polypus``.
 
 Contract exercised here:
   * ``import polypus`` measures nothing and writes nothing;
@@ -231,16 +232,24 @@ def test_optout_set_after_import_is_honoured(tmp_path):
     assert "AFTER_RUN False" in out, out
 
 
-# Caches of earlier key layouts, each with the one key they hold. Both are
-# treated as absent, so the first run recalibrates and rewrites the file as a
-# ``schema:4`` map holding only this build's entry.
+# Caches of earlier layouts, each with the one key they hold and a single
+# threshold as its value. All are treated as absent, so the first run
+# recalibrates and rewrites the file as a ``schema:4`` map holding only this
+# build's entry.
 #   * ``schema:2`` (issue #214) keys by bare thread count, so on a shared $HOME
 #     it may hold another node's measurement;
 #   * ``schema:3`` (issue #593) keys by thread count and CPU but not by the
-#     simulator build, so it may hold a threshold measured with older kernels.
+#     simulator build, so it may hold a threshold measured with older kernels;
+#   * ``schema:4`` with a single threshold per key, the layout of an unreleased
+#     build of issue #593, before each value became a map of window sizes.
 _OLD_SCHEMA_CACHES = [
     pytest.param(2, "999999", id="schema-2-thread-count-only"),
     pytest.param(3, "999999|Foreign CPU @ 1.00GHz|1 KB|1", id="schema-3-no-build"),
+    pytest.param(
+        4,
+        "999999|cpus=999999|Foreign CPU @ 1.00GHz|1 KB|1|code=0123456789abcdef",
+        id="schema-4-single-threshold",
+    ),
 ]
 
 
@@ -261,6 +270,15 @@ def test_first_run_replaces_an_old_schema_cache(tmp_path, schema, key):
     (new_key,) = data["entries"]
     assert "|code=" in new_key, new_key
     assert "|cpus=" in new_key, new_key
+    # Its value maps window sizes to thresholds, the lone run's ("1") among
+    # them, non-decreasing in the window size (issue #593).
+    windows = data["entries"][new_key]
+    assert isinstance(windows, dict), windows
+    assert "1" in windows, windows
+    sizes = sorted(int(size) for size in windows)
+    assert [str(size) for size in sizes] == sorted(windows, key=int), windows
+    thresholds = [windows[str(size)] for size in sizes]
+    assert thresholds == sorted(thresholds), windows
     # No torn-write or temp debris next to the cache: only it and its lock file.
     assert sorted(p.name for p in cache_file.parent.iterdir()) == [
         "parallel_threshold.json",
