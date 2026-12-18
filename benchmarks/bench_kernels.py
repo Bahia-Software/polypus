@@ -33,10 +33,11 @@ Families (the gate, and the kernel it reaches):
   * ``cx``, ``cu`` — `apply_controlled_1q` (X, and a complex 2×2 with a phase);
   * ``rxx``, ``swap`` — `apply_2q` (a rotation, and a permutation).
 
-The diagonal kernels are not timed here: #427 leaves them as they were (the
-fused diagonal run's tile index keeps its checked ``+``, see
-`block_diagonal_1q`). ``bench_fusion.py``'s ``qft`` and ``trotter`` families
-exercise them.
+The diagonal kernels are not timed here; ``bench_fusion.py`` times them: its
+``qft`` and ``trotter`` families reach the single-gate kernels
+(`apply_diagonal_1q` / `apply_diagonal_2q`) with ``fusion=False`` and the
+fused diagonal run (`apply_diagonal_run`, walked in constant-factor runs
+since #696, see `block_diagonal_1q`) with ``fusion=True``.
 
 Positions (the operands every gate of the circuit uses):
 
