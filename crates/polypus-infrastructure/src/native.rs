@@ -68,6 +68,14 @@ pub struct NativeStatevectorBackend {
     /// reads it as it starts and stops its simulations once it has moved on,
     /// so a `cancel` stops the calls in flight and none that starts after it.
     cancel_epoch: AtomicU64,
+    /// The gate-parallel threshold calibrated for a window of `k` runs on a
+    /// pool of `threads` threads, or `None` without one:
+    /// [`polypus_sim::window_parallel_threshold`], read by
+    /// [`gate_parallel_threshold`](Self::gate_parallel_threshold) and
+    /// [`adjoint_window_threshold`](Self::adjoint_window_threshold) (issue
+    /// #593). A field so the tests can give a backend a table of their own
+    /// without touching the process's calibration cache.
+    window_threshold: fn(usize, usize) -> Option<usize>,
 }
 
 impl NativeStatevectorBackend {
@@ -91,6 +99,7 @@ impl NativeStatevectorBackend {
             shift_fallback_logged: AtomicBool::new(false),
             fidelity_fallback_logged: AtomicBool::new(false),
             cancel_epoch: AtomicU64::new(0),
+            window_threshold: polypus_sim::window_parallel_threshold,
         }
     }
 
@@ -511,18 +520,28 @@ impl NativeStatevectorBackend {
             .collect()
     }
 
-    /// Gate-vs-circuit auto-parallel threshold (native.rs' historical rule): gate
-    /// kernels compete with the across-circuit `par_iter` on the same rayon pool,
-    /// so once a window has at least as many circuits as pool threads, evolve each
-    /// circuit's gates SEQUENTIALLY (`usize::MAX`) to avoid nested-rayon
-    /// contention; a smaller window keeps the default threshold and lets rayon's
-    /// nesting fill idle cores. Numerically identical either way — speed only.
+    /// Gate-vs-circuit auto-parallel threshold of a window of `window_len`
+    /// circuits on a pool of `threads` threads: gate kernels compete with the
+    /// across-circuit `par_iter` on the same rayon pool, so once a window has at
+    /// least as many circuits as pool threads, evolve each circuit's gates
+    /// SEQUENTIALLY (`usize::MAX`) to avoid nested-rayon contention. A lone
+    /// circuit keeps the simulator's threshold. A window of two circuits or more
+    /// but fewer than `threads` takes the threshold calibrated for its size
+    /// ([`polypus_sim::window_parallel_threshold`], issue #593), which is higher
+    /// than a lone circuit's where the other circuits leave its gates less of the
+    /// pool; without one (an uncalibrated machine) it keeps the simulator's
+    /// threshold, as before, and lets rayon's nesting fill idle cores.
+    /// Numerically identical either way — speed only.
     fn gate_parallel_threshold(&self, window_len: usize, threads: usize) -> usize {
         if window_len >= threads {
-            usize::MAX
-        } else {
-            self.simulator.parallel_threshold
+            return usize::MAX;
         }
+        if window_len > 1 {
+            if let Some(threshold) = (self.window_threshold)(window_len, threads) {
+                return threshold;
+            }
+        }
+        self.simulator.parallel_threshold
     }
 
     /// Run a batch of bound circuits and return the **exact** basis-state
@@ -1354,16 +1373,29 @@ impl NativeStatevectorBackend {
 
     /// The simulator a window of `window_len` adjoint runs runs on: this
     /// backend's qubit ceiling and fusion flag, and
-    /// [`adjoint_parallel_threshold`]'s gate kernels.
+    /// [`adjoint_window_threshold`](Self::adjoint_window_threshold)'s gate
+    /// kernels.
     fn adjoint_window_simulator(&self, window_len: usize) -> StatevectorSimulator {
         StatevectorSimulator {
             max_qubits: self.simulator.max_qubits,
-            parallel_threshold: adjoint_parallel_threshold(
-                window_len,
-                self.simulator.parallel_threshold,
-            ),
+            parallel_threshold: self
+                .adjoint_window_threshold(window_len, rayon::current_num_threads()),
             fusion: self.simulator.fusion,
         }
+    }
+
+    /// The gate-parallel threshold of a window of `window_len` adjoint runs on a
+    /// pool of `threads` threads: for two runs or more, the threshold calibrated
+    /// for the window's size ([`polypus_sim::window_parallel_threshold`], issue
+    /// #593), the same one the other paths take; without one, and for a lone
+    /// run, [`adjoint_parallel_threshold`]'s.
+    fn adjoint_window_threshold(&self, window_len: usize, threads: usize) -> usize {
+        if window_len > 1 {
+            if let Some(threshold) = (self.window_threshold)(window_len, threads) {
+                return threshold;
+            }
+        }
+        adjoint_parallel_threshold(window_len, self.simulator.parallel_threshold)
     }
 }
 
@@ -1823,27 +1855,29 @@ pub struct AdjointTask<'a, W> {
     pub weight: W,
 }
 
-/// The gate-parallel threshold of a window of `window_len` adjoint runs (issue
-/// #560): `usize::MAX` (the sequential gate kernels) for two runs or more, and
-/// `threshold`, the simulator's, for a lone run.
+/// The gate-parallel threshold of a window of `window_len` adjoint runs when
+/// the process has no threshold calibrated for its windows (issue #560):
+/// `usize::MAX` (the sequential gate kernels) for two runs or more, and
+/// `threshold`, the simulator's, for a lone run. With a calibration, a window of
+/// two runs or more takes the threshold calibrated for its size instead
+/// ([`adjoint_window_threshold`](NativeStatevectorBackend::adjoint_window_threshold),
+/// issue #593).
 ///
 /// Not [`gate_parallel_threshold`](NativeStatevectorBackend::gate_parallel_threshold)'s
-/// "fewer tasks than threads" rule. An adjoint run is about a thousand short
-/// buffer passes, and the parallel kernels fork and join each one on the pool
-/// the window's own `par_iter` already runs on. Measured on 16 threads (#560):
-/// with 2 to 32 tasks in the window and 10 to 16 qubits, the parallel kernels
-/// were never faster and up to 12× slower. With two tasks they win again from
-/// about 18–22 qubits up: up to ~1.4× (measured in #560: 22 qubits, 12
-/// threads), where a lone run was only about 2× faster on the parallel
-/// kernels. That figure holds for the 12–16 threads measured, not as a bound:
-/// on a wider pool a lone run gains more from the parallel kernels, so a
-/// window smaller than the pool (a small batch, or the windows the memory
-/// budget cuts a wide batch into) can lose more. Issue #593 calibrates this
-/// per window size. With four tasks or more the sequential kernels won at
-/// every point measured, up to 22 qubits. So each task keeps its passes on
-/// its own thread, and the window's `par_iter` alone spreads the tasks. The
-/// bits are the same either way: the kernels and the reductions give the same
-/// result on both paths.
+/// fallback, which keeps the simulator's threshold for a window smaller than
+/// the pool. An adjoint run is about a thousand short buffer passes, and the
+/// parallel kernels fork and join each one on the pool the window's own
+/// `par_iter` already runs on. Measured on 16 threads in #593 (depth-4
+/// hardware-efficient circuits, an exclusive node, the kernels before #427):
+/// with 2 to 8 runs in the window, the parallel kernels were 2× to 16× slower
+/// from 10 to 14 qubits. They won with two runs from 16 qubits up (1.2× at 16,
+/// 2.3× at 18) and with four at 18 (1.35×, within the noise of one run), where
+/// a lone run was 1.7× and 3.4× faster on them; with eight runs they lost up
+/// to 18. So, with
+/// nothing calibrated for the machine, each run keeps its passes on its own
+/// thread, the safe side at the widths most runs have, and the window's
+/// `par_iter` alone spreads the runs. The bits are the same either way: the
+/// kernels and the reductions give the same result on both paths.
 fn adjoint_parallel_threshold(window_len: usize, threshold: usize) -> usize {
     if window_len > 1 {
         usize::MAX
@@ -4733,8 +4767,9 @@ mod tests {
             assert_eq!(adjoint_parallel_threshold(window, 0), usize::MAX);
         }
         // The other paths still hand a window smaller than the pool the
-        // simulator's threshold.
+        // simulator's threshold, when no threshold is calibrated for it.
         let mut backend = NativeStatevectorBackend::new(0);
+        backend.window_threshold = no_window_table;
         backend.simulator.parallel_threshold = 12;
         assert_eq!(backend.gate_parallel_threshold(8, 16), 12);
         assert_eq!(adjoint_parallel_threshold(8, 12), usize::MAX);
@@ -4742,10 +4777,12 @@ mod tests {
 
     /// The simulator `run_adjoint_with_cap` gives each window: the backend's
     /// qubit ceiling and fusion flag, and the adjoint's gate kernels — the
-    /// simulator's threshold for a lone run, the sequential kernels for two.
+    /// simulator's threshold for a lone run, the sequential kernels for two
+    /// when no threshold is calibrated for the window.
     #[test]
     fn each_adjoint_window_runs_on_the_adjoints_gate_kernels() {
         let mut backend = NativeStatevectorBackend::new(0).with_fusion(false);
+        backend.window_threshold = no_window_table;
         backend.simulator.parallel_threshold = 12;
         backend.simulator.max_qubits = 20;
         let lone = backend.adjoint_window_simulator(1);
@@ -4756,6 +4793,60 @@ mod tests {
         assert_eq!(pair.parallel_threshold, usize::MAX);
         assert_eq!(pair.max_qubits, 20);
         assert!(!pair.fusion);
+    }
+
+    /// A backend's table of window thresholds when the process has none: the
+    /// uncalibrated machine of the two tests above.
+    fn no_window_table(_window_len: usize, _threads: usize) -> Option<usize> {
+        None
+    }
+
+    /// A table of window thresholds that names what it was asked: `1000 ×
+    /// threads + window_len`, so a test sees which window and pool a backend
+    /// looked up. [`polypus_sim::window_parallel_threshold`]'s own rounding is
+    /// unit-tested in `polypus-sim`.
+    fn echo_window_table(window_len: usize, threads: usize) -> Option<usize> {
+        Some(1000 * threads + window_len)
+    }
+
+    /// Issue #593: with thresholds calibrated for its windows, a window of two
+    /// runs or more but fewer than the pool's threads takes the one calibrated
+    /// for its size, on the sampled and exact paths, `simulate_states` and the
+    /// adjoint alike; a lone run keeps the simulator's, and a window as wide as
+    /// the pool the sequential kernels (the adjoint asks the table, which
+    /// answers `usize::MAX` there).
+    #[test]
+    fn windows_take_the_threshold_calibrated_for_their_size() {
+        let mut backend = NativeStatevectorBackend::new(0);
+        backend.window_threshold = echo_window_table;
+        backend.simulator.parallel_threshold = 12;
+        for window in [2, 3, 5, 8, 9, 15] {
+            assert_eq!(
+                backend.gate_parallel_threshold(window, 16),
+                16_000 + window,
+                "window {window}"
+            );
+        }
+        assert_eq!(backend.gate_parallel_threshold(1, 16), 12);
+        for window in [16, 17, usize::MAX] {
+            assert_eq!(backend.gate_parallel_threshold(window, 16), usize::MAX);
+        }
+        // The adjoint asks the same table, on the pool it runs on.
+        let threads = rayon::current_num_threads();
+        for window in [2, 3, 5, 8, 9, 15, 16, 17] {
+            assert_eq!(
+                backend.adjoint_window_threshold(window, 16),
+                16_000 + window,
+                "adjoint window {window}"
+            );
+            assert_eq!(
+                backend.adjoint_window_simulator(window).parallel_threshold,
+                1000 * threads + window,
+                "adjoint simulator, window {window}"
+            );
+        }
+        assert_eq!(backend.adjoint_window_threshold(1, 16), 12);
+        assert_eq!(backend.adjoint_window_simulator(1).parallel_threshold, 12);
     }
 
     /// `run_adjoint_with_cap` runs each window on those kernels, seen from the
@@ -4892,6 +4983,8 @@ mod tests {
             .collect();
         for threshold in [0, usize::MAX] {
             let mut backend = NativeStatevectorBackend::new(0);
+            // Else a cache calibrated for this build gives windows of 2 and 3 its own threshold.
+            backend.window_threshold = no_window_table;
             backend.simulator.parallel_threshold = threshold;
             for cap in [1, 2, 3, usize::MAX] {
                 let rows = backend.run_adjoint_with_cap(&tasks, None, cap).unwrap();
