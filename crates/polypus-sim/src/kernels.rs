@@ -515,8 +515,10 @@ pub(crate) enum DiagonalOp {
 /// saves. Tiling fixes both. Each tile is multiplied by every op while it stays
 /// hot in cache, so the run costs ~one main-memory traversal rather than one per
 /// op (the point of fusing), and each op is applied to the tile by a *monomorphic*
-/// inner loop ([`block_diagonal_1q`] / [`block_diagonal_2q`], the same body as the
-/// single-gate kernels) that vectorizes exactly as they do.
+/// inner loop ([`block_diagonal_1q`] / [`block_diagonal_2q`]). Tiles are aligned
+/// and a power of two long, so inside one an op's factor is constant over runs of
+/// amplitudes: those loops multiply run by run, with no per-amplitude index or
+/// bit test.
 ///
 /// 4096 amplitudes = 64 KiB sits in L2 on every target. The pass is insensitive
 /// to the exact value across 512–32768 (measured), so this is a locality knob,
@@ -527,32 +529,78 @@ pub(crate) enum DiagonalOp {
 /// diagonal runs) — `fusion=False` vs `fusion=True` on the same build.
 const DIAGONAL_TILE: usize = 4096;
 
-/// Multiply one cache tile by a 1-qubit diagonal op. `start` is the tile's global
-/// index, so `start + local` reconstructs each amplitude's basis index for the
-/// bit test — the same per-index phase as [`apply_diagonal_1q`].
-///
-/// The `+` keeps the overflow check the release profile puts on it
-/// (`Cargo.toml`) on purpose. Tiles are aligned, so `start | local` would give
-/// the same index without the check, but measured on the baseline x86-64
-/// target that is slower (#427): with the check gone LLVM vectorizes the loop
-/// with a mask select, and `benchmarks/bench_fusion.py`'s fused `trotter` at
-/// 22 qubits on one thread took 12 % longer. The checked loop stays scalar
-/// with a well-predicted branch.
+/// Multiply every amplitude of `block` by `d`.
 #[inline]
-fn block_diagonal_1q(tile: &mut [C64], start: usize, bit: usize, d0: C64, d1: C64) {
-    for (local, amp) in tile.iter_mut().enumerate() {
-        *amp *= if (start + local) & bit == 0 { d0 } else { d1 };
+fn scale_block(block: &mut [C64], d: C64) {
+    for amp in block {
+        *amp *= d;
     }
 }
 
-/// Multiply one cache tile by a 2-qubit diagonal op — the [`apply_diagonal_2q`]
-/// body over a tile. `start + local`, checked, as in [`block_diagonal_1q`].
+/// Multiply one cache tile by a 1-qubit diagonal op: each amplitude by `d0`
+/// when bit `bit` of its basis index is clear, `d1` when it is set — the same
+/// per-index phase as [`apply_diagonal_1q`], with the same multiply.
+///
+/// `start` is the tile's global index, a multiple of the tile's length, which is
+/// a power of two (see [`apply_diagonal_run`]). So a bit below that length is
+/// the bit of the index inside the tile, constant over runs of `bit`
+/// amplitudes: the halves of each `2 * bit` chunk, which is the pair walk of the
+/// dense kernels ([`for_each_pair`]). A bit at or above it is the same for the
+/// whole tile and is read from `start`, once. Either way no amplitude's index
+/// is computed: this loop used to rebuild each one from `start` with a `+`
+/// that the release profile overflow-checks, and test its bit (#696).
+#[inline]
+fn block_diagonal_1q(tile: &mut [C64], start: usize, bit: usize, d0: C64, d1: C64) {
+    if bit < tile.len() {
+        for_each_pair(tile, bit, &|a: &mut C64, b: &mut C64| {
+            *a *= d0;
+            *b *= d1;
+        });
+    } else {
+        scale_block(tile, if start & bit == 0 { d0 } else { d1 });
+    }
+}
+
+/// Multiply one cache tile by a 2-qubit diagonal op: each amplitude by
+/// `diag[(b1_set << 1) | b0_set]` — the [`apply_diagonal_2q`] factor, with the
+/// same multiply — run by run, as in [`block_diagonal_1q`].
+///
+/// With `low` and `high` the lower and higher of the two bits: both below the
+/// tile's length, the factor is constant on each of the four slices of the
+/// two-qubit walk ([`for_each_quad`]); only `low` below it, `high` is read from
+/// `start` and picks a pair of factors for the pair walk on `low`; neither below
+/// it, one factor covers the tile.
 #[inline]
 fn block_diagonal_2q(tile: &mut [C64], start: usize, b0: usize, b1: usize, diag: [C64; 4]) {
-    for (local, amp) in tile.iter_mut().enumerate() {
-        let i = start + local;
-        let k = ((usize::from(i & b1 != 0)) << 1) | usize::from(i & b0 != 0);
-        *amp *= diag[k];
+    let (low, high) = (b0.min(b1), b0.max(b1));
+    // The factors by `(bit high, bit low)`, the order the walks hand slices
+    // over in. `diag` is by `(bit b1, bit b0)`: the same order when `b1` is the
+    // high bit, "01" and "10" swapped when it is the low one.
+    let d = if b0 < b1 {
+        diag
+    } else {
+        [diag[0], diag[2], diag[1], diag[3]]
+    };
+    let len = tile.len();
+    if high < len {
+        let g = |a: &mut C64, b: &mut C64, c: &mut C64, e: &mut C64| {
+            *a *= d[0];
+            *b *= d[1];
+            *c *= d[2];
+            *e *= d[3];
+        };
+        for_each_quad(tile, low, high, &g);
+        return;
+    }
+    let h = usize::from(start & high != 0) << 1;
+    if low < len {
+        let (d0, d1) = (d[h], d[h | 1]);
+        for_each_pair(tile, low, &|a: &mut C64, b: &mut C64| {
+            *a *= d0;
+            *b *= d1;
+        });
+    } else {
+        scale_block(tile, d[h | usize::from(start & low != 0)]);
     }
 }
 
@@ -568,7 +616,15 @@ fn block_diagonal_2q(tile: &mut [C64], start: usize, b0: usize, b1: usize, diag:
 /// sound: diagonal operators commute. The result is numerically what applying the
 /// ops one at a time gives, to rounding — the same sequence of per-amplitude
 /// multiplies, only regrouped.
+///
+/// `data` is a whole register (`2^n` amplitudes), so every tile is aligned and a
+/// power of two long, and each op's masks are single bits, distinct in a `Two`:
+/// the run-by-run tile loops rely on both, and a violation would make them skip
+/// amplitudes without a word, so it panics, as in the dense kernels.
 pub(crate) fn apply_diagonal_run(data: &mut [C64], ops: &[DiagonalOp], parallel: bool) {
+    // See `apply_1q`: callers build the ops from validated, distinct qubits;
+    // reaching these is a bug.
+    assert!(data.len().is_power_of_two());
     // Sized to how many of each variant `ops` actually holds, not to
     // `ops.len()` for both: a run of all-`Two` gates (every QFT phase column,
     // for instance — it never contains a `One`) used to reserve a same-sized
@@ -586,8 +642,14 @@ pub(crate) fn apply_diagonal_run(data: &mut [C64], ops: &[DiagonalOp], parallel:
     let mut twos: Vec<(usize, usize, [C64; 4])> = Vec::with_capacity(twos_count);
     for op in ops {
         match op {
-            DiagonalOp::One { bit, d0, d1 } => ones.push((*bit, *d0, *d1)),
-            DiagonalOp::Two { b0, b1, diag } => twos.push((*b0, *b1, *diag)),
+            DiagonalOp::One { bit, d0, d1 } => {
+                assert!(bit.is_power_of_two());
+                ones.push((*bit, *d0, *d1));
+            }
+            DiagonalOp::Two { b0, b1, diag } => {
+                assert!(b0.is_power_of_two() && b1.is_power_of_two() && b0 != b1);
+                twos.push((*b0, *b1, *diag));
+            }
         }
     }
 
@@ -698,10 +760,9 @@ pub(crate) const REDUCTION_BLOCK: usize = 4096;
 /// `weight · |amplitude|²` over the block, from its first index. `start` is the
 /// block's global index, a multiple of [`REDUCTION_BLOCK`] that the block's
 /// local index never reaches, so `start | local` is the basis index, without
-/// the overflow check the release profile puts on `+`. Unlike the tile loop of
-/// [`block_diagonal_1q`], this showed no measurable difference either way
-/// (`benchmarks/bench_adjoint.py`, #427). The flag is `false` if any weight is
-/// not finite.
+/// the overflow check the release profile puts on `+`; with or without it, this
+/// loop measured the same (`benchmarks/bench_adjoint.py`, #427). The flag is
+/// `false` if any weight is not finite.
 #[inline]
 fn weigh_block<W: Fn(usize) -> f64>(chunk: &mut [C64], start: usize, weight: &W) -> (f64, bool) {
     let mut sum = 0.0;
@@ -1037,6 +1098,183 @@ mod tests {
         assert_fused_matches_sequential(n, &ops);
     }
 
+    /// The pre-#696 tile loop of a 1-qubit op — the basis index rebuilt per
+    /// amplitude and its bit tested — kept as the reference the run-by-run
+    /// [`block_diagonal_1q`] must reproduce bit for bit.
+    fn reference_block_diagonal_1q(tile: &mut [C64], start: usize, bit: usize, d0: C64, d1: C64) {
+        for (local, amp) in tile.iter_mut().enumerate() {
+            *amp *= if (start + local) & bit == 0 { d0 } else { d1 };
+        }
+    }
+
+    /// The pre-#696 tile loop of a 2-qubit op; see
+    /// [`reference_block_diagonal_1q`].
+    fn reference_block_diagonal_2q(
+        tile: &mut [C64],
+        start: usize,
+        b0: usize,
+        b1: usize,
+        diag: [C64; 4],
+    ) {
+        for (local, amp) in tile.iter_mut().enumerate() {
+            let i = start + local;
+            let k = ((usize::from(i & b1 != 0)) << 1) | usize::from(i & b0 != 0);
+            *amp *= diag[k];
+        }
+    }
+
+    /// [`apply_diagonal_run`] on the sequential path, with the pre-#696 tile
+    /// loops: the same 1-qubit/2-qubit split, the same op order and the same
+    /// tiles.
+    fn reference_diagonal_run(data: &mut [C64], ops: &[DiagonalOp]) {
+        let ones: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                DiagonalOp::One { bit, d0, d1 } => Some((*bit, *d0, *d1)),
+                DiagonalOp::Two { .. } => None,
+            })
+            .collect();
+        let twos: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                DiagonalOp::One { .. } => None,
+                DiagonalOp::Two { b0, b1, diag } => Some((*b0, *b1, *diag)),
+            })
+            .collect();
+        for (t, tile) in data.chunks_mut(DIAGONAL_TILE).enumerate() {
+            let start = t * DIAGONAL_TILE;
+            for &(bit, d0, d1) in &ones {
+                reference_block_diagonal_1q(tile, start, bit, d0, d1);
+            }
+            for &(b0, b1, diag) in &twos {
+                reference_block_diagonal_2q(tile, start, b0, b1, diag);
+            }
+        }
+    }
+
+    /// Four distinct unit phases, so a factor taken from the wrong slot — "01"
+    /// for "10" above all — changes the result (`cz_diag` and `cp_diag` are
+    /// symmetric in those two and would hide it).
+    fn asymmetric_diag(seed: f64) -> [C64; 4] {
+        [0.3, 1.1, -0.7, 2.3].map(|a| C64::from_polar(1.0, a + seed))
+    }
+
+    /// Each op alone, then all of them in one run, through [`apply_diagonal_run`]
+    /// on every compiled path, bit for bit against [`reference_diagonal_run`].
+    fn assert_run_matches_the_reference(n: usize, ops: &[DiagonalOp]) {
+        let mut paths = vec![false];
+        if cfg!(feature = "parallel") {
+            paths.push(true);
+        }
+        let cases = ops
+            .iter()
+            .map(std::slice::from_ref)
+            .chain(std::iter::once(ops));
+        for case in cases {
+            let mut want = sample_data(n);
+            reference_diagonal_run(&mut want, case);
+            for &parallel in &paths {
+                let mut got = sample_data(n);
+                apply_diagonal_run(&mut got, case, parallel);
+                assert_bit_identical(&got, &want, &format!("{case:?}, parallel={parallel}"));
+            }
+        }
+    }
+
+    /// One tile (the whole 64-amplitude register), every way the run-by-run
+    /// loops walk a tile when the op's bits are inside it: a 1-qubit op on
+    /// every qubit and a 2-qubit op on every ordered pair of distinct qubits,
+    /// so every arm of [`for_each_pair`] and [`for_each_quad`] (the
+    /// fixed-length walks, `quads_under` and the general one) is reached, in
+    /// both operand orders.
+    #[test]
+    fn fused_run_matches_the_per_amplitude_tile_loop_in_one_tile() {
+        let n = 6;
+        let mut ops = Vec::new();
+        for q in 0..n {
+            ops.push(one(q, gates::rz(0.4 + q as f64)));
+        }
+        for q0 in 0..n {
+            for q1 in (0..n).filter(|&q1| q1 != q0) {
+                ops.push(two(q0, q1, asymmetric_diag(0.1 * (n * q0 + q1) as f64)));
+            }
+        }
+        assert_run_matches_the_reference(n, &ops);
+    }
+
+    /// Several tiles, with the op's bits above the tile, where the factor comes
+    /// from the tile's `start`: a 1-qubit op on each of the two top qubits; a
+    /// 2-qubit op with one bit above the tile, that bit in either operand and
+    /// the other bit low or high in the tile; and with both bits above it, in
+    /// both orders.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "14 qubits take minutes under Miri; the run-by-run tile loops run under Miri in the single-tile test"
+    )]
+    fn fused_run_matches_the_per_amplitude_tile_loop_across_tiles() {
+        let tile_bits = DIAGONAL_TILE.trailing_zeros() as usize;
+        let (qa, qb) = (tile_bits, tile_bits + 1);
+        let n = tile_bits + 2;
+        assert_eq!(1usize << n, 4 * DIAGONAL_TILE);
+        let ops = [
+            one(qa, gates::rz(0.7)),
+            one(qb, gates::rz(-1.9)),
+            two(0, qa, asymmetric_diag(0.0)),
+            two(qa, 0, asymmetric_diag(0.1)),
+            two(5, qb, asymmetric_diag(0.2)),
+            two(qb, 5, asymmetric_diag(0.3)),
+            two(qa, qb, asymmetric_diag(0.4)),
+            two(qb, qa, asymmetric_diag(0.5)),
+            one(1, gates::t()),
+            two(2, 7, asymmetric_diag(0.6)),
+        ];
+        assert_run_matches_the_reference(n, &ops);
+    }
+
+    /// docs/ENGINEERING.md §4 for the fused run over several tiles: the parallel
+    /// path equals the sequential one bit for bit with 1, 2, 3 and 8 threads,
+    /// with ops whose factor comes from the tile's `start` and ops inside the
+    /// tile, both in one run.
+    #[cfg(feature = "parallel")]
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "14 qubits take minutes under Miri; the run-by-run tile loops run under Miri in the single-tile test"
+    )]
+    fn fused_run_is_bit_identical_across_paths_and_thread_counts() {
+        let tile_bits = DIAGONAL_TILE.trailing_zeros() as usize;
+        let (qa, qb) = (tile_bits, tile_bits + 1);
+        let n = tile_bits + 2;
+        let ops = [
+            one(qa, gates::rz(0.7)),
+            one(qb, gates::rz(-1.9)),
+            one(0, gates::s()),
+            one(4, gates::rz(0.2)),
+            two(3, qa, asymmetric_diag(0.0)),
+            two(qb, 1, asymmetric_diag(0.1)),
+            two(qa, qb, asymmetric_diag(0.2)),
+            two(qb, qa, asymmetric_diag(0.3)),
+            two(0, 2, asymmetric_diag(0.4)),
+            two(9, 6, asymmetric_diag(0.5)),
+        ];
+        let mut sequential = sample_data(n);
+        apply_diagonal_run(&mut sequential, &ops, false);
+        for threads in [1, 2, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("a small thread pool");
+            let mut parallel = sample_data(n);
+            pool.install(|| apply_diagonal_run(&mut parallel, &ops, true));
+            assert_bit_identical(
+                &parallel,
+                &sequential,
+                &format!("fused run, {threads} threads"),
+            );
+        }
+    }
+
     /// The pre-#216 `apply_controlled_1q` body — every target pair visited over
     /// `2^(n-1)`, the control filtered inside the loop — kept as the semantic
     /// reference the direct enumeration must reproduce exactly.
@@ -1164,6 +1402,32 @@ mod tests {
     fn one_qubit_panics_on_a_buffer_shorter_than_two_to_the_n() {
         let mut data = sample_data(2);
         apply_1q(&mut data, 3, 2, &gates::h(), true);
+    }
+
+    #[test]
+    #[should_panic(expected = "data.len().is_power_of_two()")]
+    fn fused_run_panics_on_a_buffer_that_is_not_a_power_of_two_long() {
+        let mut data = sample_data(3);
+        apply_diagonal_run(&mut data[..6], &[one(0, gates::z())], true);
+    }
+
+    #[test]
+    #[should_panic(expected = "bit.is_power_of_two()")]
+    fn fused_run_panics_on_a_mask_of_more_than_one_bit() {
+        let mut data = sample_data(3);
+        let op = DiagonalOp::One {
+            bit: 0b11,
+            d0: C64::new(1.0, 0.0),
+            d1: C64::new(-1.0, 0.0),
+        };
+        apply_diagonal_run(&mut data, &[op], true);
+    }
+
+    #[test]
+    #[should_panic(expected = "b0 != b1")]
+    fn fused_run_panics_on_repeated_two_qubit_operands() {
+        let mut data = sample_data(3);
+        apply_diagonal_run(&mut data, &[two(1, 1, gates::cz_diag())], true);
     }
 
     /// A 4×4 with sixteen distinct, non-zero entries and no symmetry, so a
