@@ -7,6 +7,10 @@
 //!   decompositions (`swap`, `rzz`, `rxx`, `cp`, `u3`) are mirrored by hand
 //!   below; `c2_every_gate_emitted_qir_matches_the_native_gate` covers the
 //!   whole vocabulary by parsing the QIR `to_qir` actually emits.
+//! - **C-2 · Lowering boundary (simulator half).** A declared gate's call is
+//!   applied as its expanded body; `ccx`, `cswap`, `c3x`, `c3sqrtx` and `c4x`
+//!   are applied by kernels exact to the bit and equal to their lowering up
+//!   to rounding.
 //! - **C-4 · Terminal measurement placement (simulator half).** The simulator
 //!   rejects a circuit that operates on an already-measured qubit rather than
 //!   silently treating the measurement as a no-op.
@@ -591,4 +595,116 @@ fn the_last_cbit_the_counts_key_holds_is_sampled_in_place() {
         7,
     );
     assert_eq!(counts, HashMap::from([(1usize << last, SHOTS as u64)]));
+}
+
+// ──────── C-2 · multi-controlled gates: kernels equal to their lowering ────────
+
+/// A pseudo-random normalised state of `n` qubits (two layers of random `u`,
+/// entangled by a ring of `cx`) and its amplitudes.
+fn c2_random_state(n: usize, seed: u64) -> Statevector {
+    let mut rng = polypus_sim::SplitMix64::new(seed);
+    let mut angle = || Fixed((2.0 * rng.next_f64() - 1.0) * PI);
+    let mut sv = Statevector::new(n).unwrap();
+    for _ in 0..2 {
+        for q in 0..n {
+            let gate = G::U {
+                qubit: q,
+                theta: angle(),
+                phi: angle(),
+                lam: angle(),
+            };
+            sv.apply(&gate).unwrap();
+        }
+        for q in 0..n {
+            sv.apply(&G::Cx(q, (q + 1) % n)).unwrap();
+        }
+    }
+    sv
+}
+
+/// `ccx`, `cswap`, `c3x`, `c3sqrtx` and `c4x` are not lowered by the native
+/// simulator: each leaves every amplitude **bit for bit** equal to its exact
+/// action — the permutation of the basis states with every control set, or
+/// for `c3sqrtx` the 2×2 of √X, `½[[1+i, 1−i], [1−i, 1+i]]`, on the pairs
+/// with the three controls set — and agrees with its `qelib1.inc` lowering
+/// (`GateInstruction::lowering`) to 1e-12. The lowering passes through `h`,
+/// `t` and `u` and rounds, so before #425 the first half failed.
+#[test]
+fn c2_multi_controlled_gates_are_exact_and_match_their_lowering() {
+    let n = 6;
+    let one = |k: usize, q: usize| (k >> q) & 1 == 1;
+    // (gate, controls, the permutation or 2×2 it applies)
+    let x_cases: [(G, &[usize], usize); 6] = [
+        (G::Ccx(0, 1, 2), &[0, 1], 2),
+        (G::Ccx(5, 2, 0), &[5, 2], 0),
+        (G::C3x(0, 1, 2, 3), &[0, 1, 2], 3),
+        (G::C3x(4, 0, 5, 1), &[4, 0, 5], 1),
+        (G::C4x(0, 1, 2, 3, 4), &[0, 1, 2, 3], 4),
+        (G::C4x(5, 3, 1, 0, 2), &[5, 3, 1, 0], 2),
+    ];
+    let swap_cases: [(G, usize, usize, usize); 3] = [
+        (G::Cswap(0, 1, 2), 0, 1, 2),
+        (G::Cswap(5, 4, 0), 5, 4, 0),
+        (G::Cswap(2, 0, 5), 2, 0, 5),
+    ];
+    let sqrtx_cases: [(G, &[usize], usize); 2] = [
+        (G::C3sqrtx(0, 1, 2, 3), &[0, 1, 2], 3),
+        (G::C3sqrtx(5, 0, 3, 2), &[5, 0, 3], 2),
+    ];
+    let (p, m) = (C64::new(0.5, 0.5), C64::new(0.5, -0.5));
+
+    for seed in [5, 29] {
+        let input = c2_random_state(n, seed);
+        let psi = input.amplitudes().to_vec();
+        let mut checks: Vec<(G, Vec<C64>)> = Vec::new();
+        for (gate, controls, t) in &x_cases {
+            let exact = (0..psi.len())
+                .map(|k| match controls.iter().all(|&c| one(k, c)) {
+                    true => psi[k ^ (1 << t)],
+                    false => psi[k],
+                })
+                .collect();
+            checks.push((gate.clone(), exact));
+        }
+        for (gate, c, a, b) in &swap_cases {
+            let exact = (0..psi.len())
+                .map(|k| match one(k, *c) && one(k, *a) != one(k, *b) {
+                    true => psi[k ^ (1 << a) ^ (1 << b)],
+                    false => psi[k],
+                })
+                .collect();
+            checks.push((gate.clone(), exact));
+        }
+        for (gate, controls, t) in &sqrtx_cases {
+            let mut exact = psi.clone();
+            for k in (0..psi.len()).filter(|&k| controls.iter().all(|&c| one(k, c)) && !one(k, *t))
+            {
+                let (a, b) = (psi[k], psi[k | 1 << t]);
+                exact[k] = p * a + m * b;
+                exact[k | 1 << t] = m * a + p * b;
+            }
+            checks.push((gate.clone(), exact));
+        }
+
+        for (gate, exact) in checks {
+            let mut by_gate = input.clone();
+            by_gate.apply(&gate).unwrap();
+            assert_eq!(
+                by_gate.amplitudes(),
+                &exact[..],
+                "{gate:?}, seed {seed}: not exact"
+            );
+
+            let mut by_lowering = input.clone();
+            for part in gate.lowering().expect("a qelib1.inc gate has a lowering") {
+                by_lowering.apply(&part).unwrap();
+            }
+            for (k, (a, b)) in exact.iter().zip(by_lowering.amplitudes()).enumerate() {
+                assert!(
+                    (a - b).norm() < 1e-12,
+                    "{gate:?}, seed {seed}: amplitude {k} is {a}, its lowering gives {b}"
+                );
+            }
+        }
+    }
 }

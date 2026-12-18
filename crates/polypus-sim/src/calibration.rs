@@ -45,9 +45,10 @@
 //! ## How the crossover is measured
 //!
 //! Each *session* sweeps [`CALIBRATION_SIZES`], timing a small fixed sequence
-//! that exercises **every** kernel family once — dense and diagonal 1-qubit,
-//! diagonal and dense 2-qubit, controlled 1-qubit (see [`apply_probe_sequence`])
-//! — rather than one gate repeated. A real circuit dispatches to all five
+//! that exercises **every** kernel family a gate reaches once — dense and
+//! diagonal 1-qubit, diagonal and dense 2-qubit, controlled 1-qubit, and the
+//! multi-controlled exchange, swap and 2×2 (see [`apply_probe_sequence`]) —
+//! rather than one gate repeated. A real circuit dispatches to all eight
 //! kernels (a QFT, for instance, is dominated by the diagonal 2-qubit `cp`, not
 //! by the 1-qubit `H` the probe used to time), so measuring a single gate gave a
 //! crossover for the wrong kernel.
@@ -415,20 +416,26 @@ fn median_threshold(thresholds: &mut [usize]) -> usize {
 /// per kernel family — so calibration times the *mix* of kernels a real circuit
 /// dispatches to, not a single gate repeated. The dispatch table in
 /// [`statevector`](crate::statevector) routes every `GateInstruction` to one of
-/// five kernel functions; this sequence hits each once:
+/// eight kernel functions (or lowers it into gates that reach them); this
+/// sequence hits each once:
 ///
 /// * `apply_1q`            — dense 1-qubit    → `H` on q0
 /// * `apply_diagonal_1q`   — diagonal 1-qubit → `Z` on q0
 /// * `apply_diagonal_2q`   — diagonal 2-qubit → `Cz` on (q0, q1)
-/// * `apply_controlled_1q` — controlled 1-qubit → `Cx` (control q1, target q0)
-/// * `apply_2q`            — dense 2-qubit    → `Swap` on (q0, q1)
+/// * `apply_controlled_1q` — controlled 1-qubit → `Ch` (control q1, target q0)
+/// * `apply_2q`            — dense 2-qubit    → `Rxx` on (q0, q1)
+/// * `apply_mcx`           — multi-controlled exchange → `Cx` (control q1,
+///   target q0)
+/// * `apply_mc_swap`       — multi-controlled swap → `Swap` on (q0, q1)
+/// * `apply_mc_1q`         — multi-controlled 2×2 → `C3sqrtx` (controls q1,
+///   q2, q3, target q0)
 ///
 /// The gates are chosen only as representatives of their kernel, not tied to any
 /// named algorithm: the point is to characterise the machine for *anything* that
 /// runs, not just QFT/Hadamards. Every gate is unitary, so applying the sequence
 /// repeatedly across samples keeps the buffer normalised (`|amp| <= 1`) with no
 /// drift to renormalise — the same property the old `H`-only probe leaned on
-/// (`H·H = I`). Needs `n >= 2` for the two-qubit kernels, which every
+/// (`H·H = I`). Needs `n >= 4` for `C3sqrtx`, which every
 /// [`CALIBRATION_SIZES`] entry satisfies. Kernels are called directly with the
 /// explicit `parallel` flag so the two paths are measured in isolation, without
 /// routing through `Statevector` and the very threshold being calibrated (which
@@ -438,9 +445,16 @@ fn apply_probe_sequence(data: &mut [C64], n: usize, parallel: bool) {
     let (z0, z1) = gates::z();
     kernels::apply_diagonal_1q(data, 0, z0, z1, parallel);
     kernels::apply_diagonal_2q(data, 0, 1, gates::cz_diag(), parallel);
-    kernels::apply_controlled_1q(data, n, 1, 0, &gates::x(), parallel);
-    kernels::apply_2q(data, n, 0, 1, &gates::swap(), parallel);
+    kernels::apply_controlled_1q(data, n, 1, 0, &gates::h(), parallel);
+    kernels::apply_2q(data, n, 0, 1, &gates::rxx(PROBE_RXX_ANGLE), parallel);
+    kernels::apply_mcx(data, n, &[1], 0, parallel);
+    kernels::apply_mc_swap(data, n, &[], 0, 1, parallel);
+    kernels::apply_mc_1q(data, n, &[1, 2, 3], 0, &gates::sx(), parallel);
 }
+
+/// The `Rxx` angle of [`apply_probe_sequence`]: any value gives the same
+/// arithmetic; a generic one keeps every entry of the 4×4 non-zero.
+const PROBE_RXX_ANGLE: f64 = 0.7;
 
 /// Median (per-sequence) nanoseconds to apply the representative probe sequence
 /// ([`apply_probe_sequence`]) to a `2^n` buffer on the given path. One buffer is
@@ -1240,6 +1254,82 @@ pub fn calibrate_and_cache(force: bool) -> CalibrationOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T7: the probe sequence is unitary, so applying it again and again
+    /// (as the timing loop does) keeps the buffer normalised, on both paths.
+    /// A non-unitary representative, or a kernel left out of the sequence's
+    /// preconditions, shows up here; which gates make up the mix is
+    /// [`the_probe_sequence_is_its_representative_gates`]'s.
+    #[test]
+    fn the_probe_sequence_keeps_the_state_normalised() {
+        let n = CALIBRATION_SIZES[0];
+        for parallel in [false, true] {
+            // A normalised state with distinct amplitudes everywhere.
+            let mut data: Vec<C64> = (0..1usize << n)
+                .map(|i| C64::new((i as f64 * 0.37).sin(), (i as f64 * 0.11).cos()))
+                .collect();
+            let norm = data.iter().map(|a| a.norm_sqr()).sum::<f64>().sqrt();
+            data.iter_mut().for_each(|a| *a /= norm);
+            for _ in 0..100 {
+                apply_probe_sequence(&mut data, n, parallel);
+            }
+            let after = data.iter().map(|a| a.norm_sqr()).sum::<f64>();
+            assert!(
+                (after - 1.0).abs() < 1e-12,
+                "parallel={parallel}: |ψ|² = {after}"
+            );
+        }
+    }
+
+    /// T7: one probe sequence acts as the gates its doc names, applied in
+    /// that order through `Statevector::apply` — `h`, `z`, `cz`, `ch`,
+    /// `rxx(0.7)`, `cx`, `swap` and `c3sqrtx` — so it takes every kernel
+    /// family `apply` reaches. A sequence that leaves a family out (the one
+    /// before #425 had no `rxx`, `ch` or multi-controlled gate) acts as other
+    /// gates and fails here.
+    #[test]
+    fn the_probe_sequence_is_its_representative_gates() {
+        use polypus_circuit::{GateInstruction as G, GateParam::Fixed};
+        let n = CALIBRATION_SIZES[0];
+        // A state with no symmetry the gates could hide behind: a different
+        // `ry` on every qubit, then a ring of `cx`.
+        let mut sv = crate::Statevector::new(n).unwrap();
+        for q in 0..n {
+            let theta = Fixed(0.3 + 0.17 * q as f64);
+            sv.apply(&G::Ry { qubit: q, theta }).unwrap();
+        }
+        for q in 0..n {
+            sv.apply(&G::Cx(q, (q + 1) % n)).unwrap();
+        }
+        let input = sv.amplitudes().to_vec();
+        let representatives = [
+            G::H(0),
+            G::Z(0),
+            G::Cz(0, 1),
+            G::Ch(1, 0),
+            G::Rxx {
+                q0: 0,
+                q1: 1,
+                theta: Fixed(PROBE_RXX_ANGLE),
+            },
+            G::Cx(1, 0),
+            G::Swap(0, 1),
+            G::C3sqrtx(1, 2, 3, 0),
+        ];
+        for gate in &representatives {
+            sv.apply(gate).unwrap();
+        }
+        for parallel in [false, true] {
+            let mut data = input.clone();
+            apply_probe_sequence(&mut data, n, parallel);
+            for (k, (got, want)) in data.iter().zip(sv.amplitudes()).enumerate() {
+                assert!(
+                    (got - want).norm() < 1e-12,
+                    "parallel={parallel}: amplitude {k} is {got}, the gates give {want}"
+                );
+            }
+        }
+    }
 
     /// Build a cache from `(key, threshold)` entries — the on-disk map, spelled
     /// out for a test.

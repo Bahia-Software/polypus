@@ -9,7 +9,9 @@
 
 use super::plan::{plan, DynamicPlan, Step};
 use crate::measure::collapse_scale;
-use crate::simulator::{check_clbits, poll_cancel, project, CancellationCheck};
+use crate::simulator::{
+    check_clbits, expand_call, expands, poll_cancel, project, CancellationCheck,
+};
 use crate::statevector::{allocation_failed, Statevector};
 use crate::{SimError, StatevectorSimulator, C64};
 use polypus_circuit::rng::SplitMix64;
@@ -25,6 +27,18 @@ const SPLIT_TAG: u64 = 0x7370_6C69_7454_6167;
 const DRAW_TAG: u64 = 0x6472_6177_5F74_6167;
 /// Leaf sampling: `SplitMix64::new(mix(key(leaf) ^ LEAF_TAG))`.
 const LEAF_TAG: u64 = 0x6C65_6166_5F74_6165;
+
+/// Most instructions a dynamic run keeps expanded from calls of declared
+/// gates, `rccx` and `rc3x`, over all its segments: 2^20, about 80 MiB at the
+/// 80 bytes of a `GateInstruction` (measured on x86-64 for #425).
+///
+/// The calls are expanded once, after planning, so that no branch and no
+/// recomputation expands them again. Up to this many expanded instructions
+/// are stored in the plan; from the call that would exceed it on, the
+/// remaining calls stay calls and are expanded again on every visit, as
+/// before #425. A segment that holds an `IfBit` is also copied once per visit
+/// while it is resolved, so the transient peak is about twice what is stored.
+const MAX_STORED_EXPANSION: usize = 1 << 20;
 
 /// `p1` at or below this is exactly 0, at or above `1 - CUTOFF` exactly 1:
 /// no split and no renormalisation of rounding noise by `1/sqrt(p)`.
@@ -175,7 +189,16 @@ pub(crate) fn run_dynamic(
     cancel: Option<&mut dyn FnMut() -> bool>,
     max_live: usize,
 ) -> Result<HashMap<usize, u64>, SimError> {
-    run(sim, circuit, shots, seed, cancel, max_live).map(|engine| engine.counts)
+    run(
+        sim,
+        circuit,
+        shots,
+        seed,
+        cancel,
+        max_live,
+        MAX_STORED_EXPANSION,
+    )
+    .map(|engine| engine.counts)
 }
 
 #[cfg(test)]
@@ -186,7 +209,20 @@ pub(crate) fn run_dynamic_with_stats(
     seed: u64,
     max_live: usize,
 ) -> Result<(HashMap<usize, u64>, Stats), SimError> {
-    run(sim, circuit, shots, seed, None, max_live).map(|engine| (engine.counts, engine.stats))
+    run_dynamic_with_cap(sim, circuit, shots, seed, max_live, MAX_STORED_EXPANSION)
+}
+
+/// [`run_dynamic_with_stats`] storing at most `cap` expanded instructions.
+#[cfg(test)]
+pub(crate) fn run_dynamic_with_cap(
+    sim: &StatevectorSimulator,
+    circuit: &ConcreteCircuit,
+    shots: usize,
+    seed: u64,
+    max_live: usize,
+    cap: usize,
+) -> Result<(HashMap<usize, u64>, Stats), SimError> {
+    run(sim, circuit, shots, seed, None, max_live, cap).map(|engine| (engine.counts, engine.stats))
 }
 
 fn run<'a, 'c>(
@@ -196,6 +232,7 @@ fn run<'a, 'c>(
     seed: u64,
     cancel: Option<&'c mut dyn FnMut() -> bool>,
     max_live: usize,
+    expansion_cap: usize,
 ) -> Result<Engine<'a, 'c>, SimError> {
     sim.check_structure(circuit)?;
     check_clbits(circuit)?;
@@ -215,6 +252,11 @@ fn run<'a, 'c>(
     if shots == 0 {
         return Ok(engine);
     }
+    // After planning, never before: the plan reads the qubits each call acts
+    // on, and a call names operands its body may not use, which decides
+    // whether an earlier measurement splits the branch (and so the seeded
+    // counts).
+    engine.expand_calls(expansion_cap)?;
     let root = Branch {
         step: 0,
         bits: 0,
@@ -238,6 +280,47 @@ fn run<'a, 'c>(
 }
 
 impl Engine<'_, '_> {
+    /// Expand every call of a declared gate, `rccx` and `rc3x` in the plan's
+    /// segments once (see [`expand_call`]), storing at most `cap` expanded
+    /// instructions in all; from the call that would exceed it on, the
+    /// remaining calls are kept (see [`MAX_STORED_EXPANSION`]). Polls
+    /// cancellation once per call. A call that cannot be expanded is kept, so
+    /// it fails where it did before, only if a branch reaches it.
+    fn expand_calls(&mut self, cap: usize) -> Result<(), SimError> {
+        let mut stored = 0usize;
+        let mut full = false;
+        for step in &mut self.plan.steps {
+            let Step::Segment(gates) = step else {
+                continue;
+            };
+            if full || !gates.iter().any(expands) {
+                continue;
+            }
+            let total = gates.len();
+            let mut out = Vec::with_capacity(total);
+            for (i, gate) in std::mem::take(gates).into_iter().enumerate() {
+                if full || !expands(&gate) {
+                    out.push(gate);
+                    continue;
+                }
+                poll_cancel(&mut self.cancellation, i, total)?;
+                match expand_call(&gate) {
+                    Some(parts) if parts.len() <= cap - stored => {
+                        stored += parts.len();
+                        out.extend(parts);
+                    }
+                    Some(_) => {
+                        full = true;
+                        out.push(gate);
+                    }
+                    None => out.push(gate),
+                }
+            }
+            *gates = out;
+        }
+        Ok(())
+    }
+
     /// Run `branch` to its leaf, splitting off the larger child at every
     /// random split.
     fn descend(&mut self, mut b: Branch, mut sv: Statevector) -> Result<(), SimError> {
@@ -748,5 +831,88 @@ mod tests {
             "reset q0 reads 0: {stored:?}"
         );
         assert_eq!(stored.len(), 2, "{stored:?}");
+    }
+
+    /// Calls of `gate g(t) a,b { ry(t) a; cx a,b; rz(t/3) b; }`, one per
+    /// `(t, a, b)`, on a 3-qubit register.
+    fn calls(ops: &[(f64, usize, usize)]) -> Vec<G> {
+        let mut src = String::from(
+            "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n\
+             gate g(t) a,b { ry(t) a; cx a,b; rz(t/3) b; }\nqreg q[3];\n",
+        );
+        for (t, a, b) in ops {
+            src.push_str(&format!("g({t:?}) q[{a}],q[{b}];\n"));
+        }
+        polypus_circuit::ParameterizedCircuit::from_qasm2(&src)
+            .and_then(|c| c.assign_parameters(&[]))
+            .unwrap()
+            .gates()
+            .to_vec()
+    }
+
+    /// Five calls in three segments, two of them under an `IfBit`, between
+    /// two splitting measurements.
+    fn calls_circuit() -> ConcreteCircuit {
+        let mut c = calls(&[
+            (0.3, 0, 1),
+            (0.5, 1, 2),
+            (0.7, 2, 0),
+            (0.9, 0, 1),
+            (1.3, 1, 2),
+        ])
+        .into_iter();
+        let mut call = || c.next().unwrap();
+        let gates = vec![
+            call(),
+            G::H(2),
+            m(0, 0),
+            if_bit(0, call()),
+            call(),
+            m(1, 1),
+            call(),
+            if_bit(1, call()),
+            m(0, 2),
+            m(1, 3),
+            m(2, 4),
+        ];
+        ConcreteCircuit::try_new(3, gates).unwrap()
+    }
+
+    /// T8: in a dynamic run every call is expanded once, however many
+    /// branches visit its segment and however many times a pending branch is
+    /// recomputed from the root.
+    #[test]
+    fn a_dynamic_run_expands_each_call_once() {
+        use crate::simulator::counters;
+        let sim = StatevectorSimulator::new();
+        let c = calls_circuit();
+        counters::reset();
+        let (_, stats) = run_dynamic_with_stats(&sim, &c, 3000, 11, 1).unwrap();
+        assert!(stats.splits >= 2, "{stats:?}");
+        assert!(stats.recomputed > 0, "{stats:?}");
+        assert_eq!(counters::read().expansions, 5);
+    }
+
+    /// T10: with a cap on what is stored, the calls past it stay calls and
+    /// are expanded again on each visit; the counts are bit for bit those of
+    /// a run that stores every expansion (3 qubits: no fusion, so a call
+    /// expanded in `apply` takes the same steps as its expansion in the plan).
+    #[test]
+    fn calls_past_the_expansion_cap_stay_calls_with_the_same_counts() {
+        use crate::simulator::counters;
+        let sim = StatevectorSimulator::new();
+        let c = calls_circuit();
+        for max_live in [1, usize::MAX] {
+            counters::reset();
+            let (stored, _) =
+                run_dynamic_with_cap(&sim, &c, 3000, 11, max_live, MAX_STORED_EXPANSION).unwrap();
+            assert_eq!(counters::read().expansions, 5);
+            // Room for the first call's three instructions, not the second's.
+            counters::reset();
+            let (capped, _) = run_dynamic_with_cap(&sim, &c, 3000, 11, max_live, 4).unwrap();
+            let expansions = counters::read().expansions;
+            assert!(expansions > 5, "max_live {max_live}: {expansions}");
+            assert_eq!(capped, stored, "max_live {max_live}");
+        }
     }
 }

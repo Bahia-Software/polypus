@@ -24,7 +24,7 @@
 //! so there their length is a compile-time constant, which lets the compiler
 //! walk them as fixed-size blocks instead of cutting each one out at run time.
 //!
-//! Five families:
+//! Six families:
 //! - **dense 1-qubit** ([`apply_1q`]): a full 2×2 matrix;
 //! - **diagonal** ([`apply_diagonal_1q`], [`apply_diagonal_2q`]): a per-index
 //!   phase, needing no pairing — the cheapest path;
@@ -41,7 +41,11 @@
 //! - **controlled 1-qubit** ([`apply_controlled_1q`]): the 2×2 is applied only
 //!   to the pairs whose control bit is set: of each group of four on the
 //!   control and target bits, only the two control-set slices are walked;
-//! - **dense 2-qubit** ([`apply_2q`]): a full 4×4 matrix over groups of four.
+//! - **dense 2-qubit** ([`apply_2q`]): a full 4×4 matrix over groups of four;
+//! - **multi-controlled** ([`apply_mcx`], [`apply_mc_swap`], [`apply_mc_1q`]):
+//!   one walk that visits only the pairs with every control set and exchanges
+//!   them (`X`, `Cx`, `Ccx`, `C3x`, `C4x`; `Swap`, `Cswap`) or applies a 2×2
+//!   to them (`C3sqrtx`); see the comment block above `McBits` in the source.
 //!
 //! When the `parallel` feature is on and `parallel` is `true`, the dense
 //! kernels hand those same slices to rayon (`par_chunks_mut`): a low target
@@ -57,7 +61,8 @@
 //! release too.
 //! The diagonal kernels — the fused one included — use `par_iter_mut` and
 //! `par_chunks_mut` the same way: each index's write depends only on that
-//! index.
+//! index. The multi-controlled walk cuts its slices with `rayon::join` instead,
+//! at the same chunk boundaries its sequential walk uses.
 
 use crate::C64;
 
@@ -623,8 +628,9 @@ pub(crate) fn apply_diagonal_run(data: &mut [C64], ops: &[DiagonalOp], parallel:
 /// visited: of each group of four on bits `(c, t)` (see [`for_each_quad`]),
 /// the slice with `c` set and `t` clear pairs with the one with both set — no
 /// time is spent on a pair the control would discard, and the other two
-/// slices are never read. Used for `Cx` and the other controlled 1-qubit
-/// gates.
+/// slices are never read. Used for the controlled 1-qubit gates other than
+/// `Cx`, which [`apply_mcx`] exchanges: on low operands this walk is faster
+/// for a 2×2 than the multi-controlled one.
 pub(crate) fn apply_controlled_1q(
     data: &mut [C64],
     n: usize,
@@ -650,8 +656,8 @@ pub(crate) fn apply_controlled_1q(
 
 /// Dense two-qubit gate on `(q0, q1)`: `m` is in the `[00, 01, 10, 11]` basis
 /// ordered by `(bit_q1, bit_q0)` — by operand, not by position, so with
-/// `q0 > q1` its "01" is the higher bit. Used for `Swap`, `Rxx` and the 4×4
-/// of a fused two-qubit component.
+/// `q0 > q1` its "01" is the higher bit. Used for `Rxx` and the 4×4 of a
+/// fused two-qubit component (`Swap` is exchanged by [`apply_mc_swap`]).
 pub(crate) fn apply_2q(
     data: &mut [C64],
     n: usize,
@@ -673,6 +679,402 @@ pub(crate) fn apply_2q(
         let g = |a: &mut C64, b: &mut C64, c: &mut C64, d: &mut C64| apply_4x4(m, a, c, b, d);
         walk_quads(data, low, high, &g, parallel);
     }
+}
+
+// ── Multi-controlled updates (#425) ──────────────────────────────────────
+//
+// `X`, `Cx`, `Ccx`, `C3x` and `C4x` exchange the two amplitudes of every target
+// pair whose controls are all set; `Swap` and `Cswap` exchange the `|01⟩` and
+// `|10⟩` amplitudes of every operand pair whose control (if any) is set; and
+// `C3sqrtx` applies a 2×2 to the target pairs with all three controls set.
+// One walk serves all three: it cuts the buffer by each operand's bit, from the
+// highest bit down, as the dense kernels do, and descends only into the halves
+// the update touches — the half with a control set, both halves of the paired
+// bit (which it then walks side by side), and for a swap the half of the lower
+// operand that meets the other side. No amplitude outside the touched pairs is
+// read, and none is written twice, so it is one pass over the selected pairs
+// instead of the 15 to 95 passes of the gates' `qelib1.inc` definitions.
+//
+// The body is a function of the two amplitudes of a pair, so a permutation
+// moves them unchanged and a 2×2 runs the same arithmetic as `apply_1q`: on
+// either path, every pair is visited once with the same body, which keeps the
+// parallel result bit for bit the sequential one (docs/ENGINEERING.md §4).
+
+/// Most controls a multi-controlled update takes (`C4x`).
+const MAX_CONTROLS: usize = 4;
+
+/// What a bit below the paired one does to the side-by-side walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Low {
+    /// A control: both sides are walked in their half with the bit set.
+    Control,
+    /// The lower operand of a swap: the side with the paired bit clear is
+    /// walked in its half with this bit set, the other side in its half with
+    /// it clear, so `|01⟩` meets `|10⟩`.
+    Cross,
+}
+
+/// The operands of one multi-controlled update as bit masks (`1 << qubit`),
+/// in the order the walk cuts them: the controls above the paired bit, the
+/// paired bit, then the controls and swap operand below it, each list from the
+/// highest bit down.
+struct McBits {
+    above: [usize; MAX_CONTROLS],
+    num_above: usize,
+    pair: usize,
+    below: [(usize, Low); MAX_CONTROLS + 1],
+    num_below: usize,
+}
+
+impl McBits {
+    /// The bits of an update on `pair` (the target, or a swap's higher
+    /// operand) controlled by `controls`, with `cross` the lower operand of a
+    /// swap. The caller has checked that every qubit is distinct, inside the
+    /// register, and that `cross` (if any) is below `pair`.
+    fn new(controls: &[usize], pair: usize, cross: Option<usize>) -> Self {
+        let mut bits = McBits {
+            above: [0; MAX_CONTROLS],
+            num_above: 0,
+            pair: 1 << pair,
+            below: [(0, Low::Control); MAX_CONTROLS + 1],
+            num_below: 0,
+        };
+        for &c in controls {
+            if c > pair {
+                bits.above[bits.num_above] = 1 << c;
+                bits.num_above += 1;
+            } else {
+                bits.below[bits.num_below] = (1 << c, Low::Control);
+                bits.num_below += 1;
+            }
+        }
+        if let Some(x) = cross {
+            bits.below[bits.num_below] = (1 << x, Low::Cross);
+            bits.num_below += 1;
+        }
+        bits.above[..bits.num_above].sort_unstable_by_key(|&b| std::cmp::Reverse(b));
+        bits.below[..bits.num_below].sort_unstable_by_key(|&(b, _)| std::cmp::Reverse(b));
+        bits
+    }
+
+    fn above(&self) -> &[usize] {
+        &self.above[..self.num_above]
+    }
+
+    fn below(&self) -> &[(usize, Low)] {
+        &self.below[..self.num_below]
+    }
+}
+
+/// Amplitudes in the fixed-length block the walk switches to once every bit
+/// left is among the three lowest: cutting 1-, 2- or 4-amplitude halves out
+/// one at a time costs more than the swap they feed (measured: without it,
+/// `X` and `Cx` on low qubits were slower than the matrix kernels they
+/// replace).
+const MC_BLOCK: usize = 8;
+
+/// The pairs a multi-controlled update touches inside one block of
+/// [`MC_BLOCK`] amplitudes whose remaining bits are all below it: `(a[j],
+/// b[j])` for `j < len`, as indices into the block (or into the two sides'
+/// blocks, side by side). A short table on the stack, built once per walk.
+struct Leaf {
+    a: [usize; MC_BLOCK],
+    b: [usize; MC_BLOCK],
+    len: usize,
+}
+
+impl Leaf {
+    /// The pairs of a block in which the bits of `set` must be set, the bit
+    /// `pair` (0 once the walk has split on it) is the one paired, and the bit
+    /// `cross` (0 if none) is the lower operand of a swap: index `k` meets
+    /// `(k | pair) ^ cross`.
+    fn new(set: usize, pair: usize, cross: usize) -> Self {
+        let mut leaf = Leaf {
+            a: [0; MC_BLOCK],
+            b: [0; MC_BLOCK],
+            len: 0,
+        };
+        for k in 0..MC_BLOCK {
+            if k & set == set && k & pair == 0 && k & cross == cross {
+                leaf.a[leaf.len] = k;
+                leaf.b[leaf.len] = (k | pair) ^ cross;
+                leaf.len += 1;
+            }
+        }
+        leaf
+    }
+
+    /// The table for the bits left in a walk that has not split on the paired
+    /// bit yet: `above` controls (all below the block) then the paired bit.
+    fn unsplit(above: &[usize], pair: usize, below: &[(usize, Low)]) -> Self {
+        let (set, cross) = low_masks(below);
+        Leaf::new(set | above.iter().fold(0, |m, &b| m | b), pair, cross)
+    }
+
+    /// The table for the bits left once the walk has split on the paired bit.
+    fn split(below: &[(usize, Low)]) -> Self {
+        let (set, cross) = low_masks(below);
+        Leaf::new(set, 0, cross)
+    }
+
+    /// The table's pairs within one block.
+    #[inline]
+    fn apply_one<G>(&self, block: &mut [C64], g: &G)
+    where
+        G: Fn(C64, C64) -> (C64, C64),
+    {
+        let Ok(block) = <&mut [C64; MC_BLOCK]>::try_from(block) else {
+            return;
+        };
+        for (&i, &j) in self.a[..self.len].iter().zip(&self.b[..self.len]) {
+            let (x, y) = g(block[i % MC_BLOCK], block[j % MC_BLOCK]);
+            block[i % MC_BLOCK] = x;
+            block[j % MC_BLOCK] = y;
+        }
+    }
+
+    /// The table's pairs across two blocks walked side by side.
+    #[inline]
+    fn apply_two<G>(&self, lower: &mut [C64], upper: &mut [C64], g: &G)
+    where
+        G: Fn(C64, C64) -> (C64, C64),
+    {
+        let (Ok(lower), Ok(upper)) = (
+            <&mut [C64; MC_BLOCK]>::try_from(lower),
+            <&mut [C64; MC_BLOCK]>::try_from(upper),
+        ) else {
+            return;
+        };
+        for (&i, &j) in self.a[..self.len].iter().zip(&self.b[..self.len]) {
+            let (x, y) = g(lower[i % MC_BLOCK], upper[j % MC_BLOCK]);
+            lower[i % MC_BLOCK] = x;
+            upper[j % MC_BLOCK] = y;
+        }
+    }
+}
+
+/// The masks of the controls and of the swap operand among `below`.
+fn low_masks(below: &[(usize, Low)]) -> (usize, usize) {
+    below
+        .iter()
+        .fold((0, 0), |(set, cross), &(b, role)| match role {
+            Low::Control => (set | b, cross),
+            Low::Cross => (set, cross | b),
+        })
+}
+
+/// The walk before the split on the paired bit: `s` is a whole number of
+/// chunks of the first bit left (the highest of `above`, else `pair`); a
+/// control keeps the half with its bit set, the paired bit hands both halves
+/// to [`mc_two`].
+fn mc_one<G>(s: &mut [C64], above: &[usize], pair: usize, below: &[(usize, Low)], g: &G)
+where
+    G: Fn(C64, C64) -> (C64, C64),
+{
+    let half = above.first().copied().unwrap_or(pair);
+    if half <= MC_BLOCK / 2 && s.len() >= MC_BLOCK {
+        let leaf = Leaf::unsplit(above, pair, below);
+        for block in s.chunks_exact_mut(MC_BLOCK) {
+            leaf.apply_one(block, g);
+        }
+        return;
+    }
+    match above.split_first() {
+        Some((_, rest)) => {
+            for (_, upper) in halves(s, half) {
+                mc_one(upper, rest, pair, below, g);
+            }
+        }
+        None => {
+            for (lower, upper) in halves(s, half) {
+                mc_two(lower, upper, below, g);
+            }
+        }
+    }
+}
+
+/// The walk after the split on the paired bit: `a` (paired bit clear) and `b`
+/// (set) are equal slices whose `k`-th elements correspond, each a whole
+/// number of chunks of the first bit of `below`; `g` meets each selected
+/// element of `a` with its partner in `b`.
+fn mc_two<G>(a: &mut [C64], b: &mut [C64], below: &[(usize, Low)], g: &G)
+where
+    G: Fn(C64, C64) -> (C64, C64),
+{
+    let Some((&(half, role), rest)) = below.split_first() else {
+        for (x, y) in a.iter_mut().zip(b) {
+            (*x, *y) = g(*x, *y);
+        }
+        return;
+    };
+    if half <= MC_BLOCK / 2 && a.len() >= MC_BLOCK {
+        let leaf = Leaf::split(below);
+        for (x, y) in a
+            .chunks_exact_mut(MC_BLOCK)
+            .zip(b.chunks_exact_mut(MC_BLOCK))
+        {
+            leaf.apply_two(x, y, g);
+        }
+        return;
+    }
+    for ((_, a1), (b0, b1)) in halves(a, half).zip(halves(b, half)) {
+        match role {
+            Low::Control => mc_two(a1, b1, rest, g),
+            Low::Cross => mc_two(a1, b0, rest, g),
+        }
+    }
+}
+
+/// The parallel [`mc_one`]: a slice longer than one chunk of its first bit is
+/// cut in two at a chunk boundary and both run on rayon, until a piece is at
+/// most `grain` amplitudes, which then runs [`mc_one`]. Only the split
+/// changes, never which amplitudes meet.
+#[cfg(feature = "parallel")]
+fn par_mc_one<G>(
+    s: &mut [C64],
+    above: &[usize],
+    pair: usize,
+    below: &[(usize, Low)],
+    g: &G,
+    grain: usize,
+) where
+    G: Fn(C64, C64) -> (C64, C64) + Sync,
+{
+    if s.len() <= grain {
+        mc_one(s, above, pair, below, g);
+        return;
+    }
+    let half = above.first().copied().unwrap_or(pair);
+    if s.len() > 2 * half {
+        // Several chunks: halve at a chunk boundary (both lengths are powers
+        // of two, so the middle is one).
+        let (x, y) = s.split_at_mut(s.len() / 2);
+        rayon::join(
+            || par_mc_one(x, above, pair, below, g, grain),
+            || par_mc_one(y, above, pair, below, g, grain),
+        );
+        return;
+    }
+    let (lower, upper) = s.split_at_mut(half);
+    match above.split_first() {
+        Some((_, rest)) => par_mc_one(upper, rest, pair, below, g, grain),
+        None => par_mc_two(lower, upper, below, g, grain),
+    }
+}
+
+/// The parallel [`mc_two`]: both sides are cut at the same offsets, so piece
+/// `j` of `a` still meets piece `j` of `b`.
+#[cfg(feature = "parallel")]
+fn par_mc_two<G>(a: &mut [C64], b: &mut [C64], below: &[(usize, Low)], g: &G, grain: usize)
+where
+    G: Fn(C64, C64) -> (C64, C64) + Sync,
+{
+    if 2 * a.len() <= grain {
+        mc_two(a, b, below, g);
+        return;
+    }
+    match below.split_first() {
+        // One chunk of the first bit on each side: descend into the halves it
+        // selects.
+        Some((&(half, role), rest)) if a.len() <= 2 * half => {
+            let (_, a1) = a.split_at_mut(half);
+            let (b0, b1) = b.split_at_mut(half);
+            match role {
+                Low::Control => par_mc_two(a1, b1, rest, g, grain),
+                Low::Cross => par_mc_two(a1, b0, rest, g, grain),
+            }
+        }
+        // Several chunks, or no bit left: halve both sides at the same offset.
+        _ => {
+            let mid = a.len() / 2;
+            let (a0, a1) = a.split_at_mut(mid);
+            let (b0, b1) = b.split_at_mut(mid);
+            rayon::join(
+                || par_mc_two(a0, b0, below, g, grain),
+                || par_mc_two(a1, b1, below, g, grain),
+            );
+        }
+    }
+}
+
+/// Run the multi-controlled walk over the whole buffer, on rayon when
+/// `parallel` (and the feature) is on.
+fn walk_mc<G>(data: &mut [C64], bits: &McBits, g: &G, parallel: bool)
+where
+    G: Fn(C64, C64) -> (C64, C64) + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if parallel {
+        // About `PAR_TASKS` pieces, none under `PAR_GRAIN` amplitudes, like the
+        // dense kernels.
+        let grain = (data.len() / PAR_TASKS).max(PAR_GRAIN);
+        par_mc_one(data, bits.above(), bits.pair, bits.below(), g, grain);
+        return;
+    }
+
+    #[cfg(not(feature = "parallel"))]
+    let _ = parallel;
+
+    mc_one(data, bits.above(), bits.pair, bits.below(), g);
+}
+
+/// The preconditions of the multi-controlled kernels, as real `assert!`s (see
+/// `apply_1q`): every operand inside the register and distinct, at most
+/// [`MAX_CONTROLS`] controls, a `2^n` buffer.
+fn assert_mc_operands(data: &[C64], n: usize, controls: &[usize], operands: &[usize]) {
+    assert!(controls.len() <= MAX_CONTROLS);
+    assert!(data.len() == 1usize << n);
+    let mut seen = 0usize;
+    for &q in controls.iter().chain(operands) {
+        assert!(q < n && seen & (1 << q) == 0);
+        seen |= 1 << q;
+    }
+}
+
+/// Multi-controlled X on target `t`: exchange `i` and `i | 1 << t` for every
+/// `i` with bit `t` clear and every bit of `controls` set (0 to 4 controls:
+/// `X`, `Cx`, `Ccx`, `C3x`, `C4x`). A permutation: each amplitude moves bit for
+/// bit, and only the `2^(n - k)` amplitudes with the `k` controls set are
+/// touched.
+pub(crate) fn apply_mcx(data: &mut [C64], n: usize, controls: &[usize], t: usize, parallel: bool) {
+    assert_mc_operands(data, n, controls, &[t]);
+    let bits = McBits::new(controls, t, None);
+    walk_mc(data, &bits, &|a, b| (b, a), parallel);
+}
+
+/// Multi-controlled swap of `q0` and `q1`: exchange the amplitudes with
+/// `(bit q1, bit q0) = (0, 1)` and `(1, 0)` among those with every bit of
+/// `controls` set (`Swap`, and `Cswap` with one control). A permutation, like
+/// [`apply_mcx`].
+pub(crate) fn apply_mc_swap(
+    data: &mut [C64],
+    n: usize,
+    controls: &[usize],
+    q0: usize,
+    q1: usize,
+    parallel: bool,
+) {
+    assert_mc_operands(data, n, controls, &[q0, q1]);
+    let bits = McBits::new(controls, q0.max(q1), Some(q0.min(q1)));
+    walk_mc(data, &bits, &|a, b| (b, a), parallel);
+}
+
+/// Multi-controlled 2×2: apply `m` to the pair `(i, i | 1 << t)` for every
+/// `i` with bit `t` clear and every bit of `controls` set, with the same
+/// arithmetic as [`apply_1q`] (`C3sqrtx` is `√X` with three controls). Gates
+/// with a single control stay on [`apply_controlled_1q`], which is faster for
+/// them on low operands.
+pub(crate) fn apply_mc_1q(
+    data: &mut [C64],
+    n: usize,
+    controls: &[usize],
+    t: usize,
+    m: &[[C64; 2]; 2],
+    parallel: bool,
+) {
+    assert_mc_operands(data, n, controls, &[t]);
+    let bits = McBits::new(controls, t, None);
+    walk_mc(data, &bits, &|a, b| combine_1q(m, a, b), parallel);
 }
 
 // ── Reductions (adjoint differentiation) ─────────────────────────────────
@@ -1306,6 +1708,233 @@ mod tests {
         for (what, run) in &runs {
             let mut sequential = sample_data(n);
             run(&mut sequential, false);
+            for threads in [1, 2, 3, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("a small thread pool");
+                let mut parallel = sample_data(n);
+                pool.install(|| run(&mut parallel, true));
+                assert_bit_identical(
+                    &parallel,
+                    &sequential,
+                    &format!("{what}, {threads} threads"),
+                );
+            }
+        }
+    }
+
+    // ── Multi-controlled kernels (#425) ──────────────────────────────────
+
+    /// Every subset of `qubits` with at most `max` elements, in a fixed order.
+    fn subsets(qubits: &[usize], max: usize) -> Vec<Vec<usize>> {
+        (0..1usize << qubits.len())
+            .filter(|mask| mask.count_ones() as usize <= max)
+            .map(|mask| {
+                qubits
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask >> i & 1 == 1)
+                    .map(|(_, &q)| q)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The mask of `controls`.
+    fn mask_of(controls: &[usize]) -> usize {
+        controls.iter().fold(0, |m, &c| m | 1 << c)
+    }
+
+    /// Reference for [`apply_mcx`] and [`apply_mc_1q`], one index at a time:
+    /// every `i` with bit `t` clear and every control set is paired with
+    /// `i | 1 << t`, and `g` is applied to the pair.
+    fn mc_pairs_by_index(
+        data: &mut [C64],
+        controls: &[usize],
+        t: usize,
+        g: impl Fn(C64, C64) -> (C64, C64),
+    ) {
+        let (set, bit) = (mask_of(controls), 1usize << t);
+        for i in (0..data.len()).filter(|i| i & set == set && i & bit == 0) {
+            let (a, b) = g(data[i], data[i | bit]);
+            data[i] = a;
+            data[i | bit] = b;
+        }
+    }
+
+    /// Reference for [`apply_mc_swap`], one index at a time: every `i` with
+    /// every control set, bit `q0` set and bit `q1` clear is exchanged with
+    /// the index that has those two bits the other way round.
+    fn mc_swap_by_index(data: &mut [C64], controls: &[usize], q0: usize, q1: usize) {
+        let (set, b0, b1) = (mask_of(controls), 1usize << q0, 1usize << q1);
+        for i in (0..data.len()).filter(|i| i & set == set && i & b0 != 0 && i & b1 == 0) {
+            data.swap(i, i ^ b0 ^ b1);
+        }
+    }
+
+    /// T1: on every register from 2 to 7 qubits, for every target (or ordered
+    /// swap pair) and every set of up to four controls among the other qubits,
+    /// the three multi-controlled kernels equal the by-index references bit for
+    /// bit: the exchanges move each amplitude unchanged, and the 2×2 runs the
+    /// same arithmetic on exactly the selected pairs. Taking a control for the
+    /// target, a wrong half or a wrong entry of the fixed block's table shows
+    /// up as a mismatch (`sample_data` has no two equal amplitudes).
+    #[test]
+    fn multi_controlled_kernels_match_the_by_index_references() {
+        let m = gates::u(0.7, 1.1, -0.4);
+        // Under Miri, the smaller registers only: the bigger ones take minutes
+        // there and add no path the fixed block and the cuts do not take below.
+        let widest = if cfg!(miri) { 4 } else { 7 };
+        for n in 2..=widest {
+            for t in 0..n {
+                let others: Vec<usize> = (0..n).filter(|&q| q != t).collect();
+                for controls in subsets(&others, MAX_CONTROLS) {
+                    let what = format!("n={n} controls={controls:?} t={t}");
+
+                    let mut reference = sample_data(n);
+                    mc_pairs_by_index(&mut reference, &controls, t, |a, b| (b, a));
+                    let mut got = sample_data(n);
+                    apply_mcx(&mut got, n, &controls, t, false);
+                    assert_bit_identical(&got, &reference, &format!("mcx {what}"));
+
+                    let mut reference = sample_data(n);
+                    mc_pairs_by_index(&mut reference, &controls, t, |a, b| combine_1q(&m, a, b));
+                    let mut got = sample_data(n);
+                    apply_mc_1q(&mut got, n, &controls, t, &m, false);
+                    assert_bit_identical(&got, &reference, &format!("mc 2x2 {what}"));
+                }
+                for q1 in (0..n).filter(|&q| q != t) {
+                    let others: Vec<usize> = (0..n).filter(|&q| q != t && q != q1).collect();
+                    for controls in subsets(&others, MAX_CONTROLS) {
+                        let mut reference = sample_data(n);
+                        mc_swap_by_index(&mut reference, &controls, t, q1);
+                        let mut got = sample_data(n);
+                        apply_mc_swap(&mut got, n, &controls, t, q1, false);
+                        assert_bit_identical(
+                            &got,
+                            &reference,
+                            &format!("mc swap n={n} controls={controls:?} q0={t} q1={q1}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `C3sqrtx` is `√X` with three controls: the 2×2 kernel with `gates::sx()`
+    /// leaves the pairs without all three controls set untouched, bit for bit.
+    #[test]
+    fn multi_controlled_2x2_leaves_the_other_amplitudes_untouched() {
+        let n = 5;
+        let (controls, t) = ([4, 0, 2], 1);
+        let before = sample_data(n);
+        let mut got = before.clone();
+        apply_mc_1q(&mut got, n, &controls, t, &gates::sx(), false);
+        let set = mask_of(&controls);
+        for (i, (g, b)) in got.iter().zip(&before).enumerate() {
+            if i & set != set {
+                assert_eq!(
+                    (g.re.to_bits(), g.im.to_bits()),
+                    (b.re.to_bits(), b.im.to_bits())
+                );
+            } else {
+                assert_ne!(g, b, "amplitude {i} has every control set");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed")]
+    fn multi_controlled_kernels_panic_on_a_control_that_names_the_target() {
+        let mut data = sample_data(3);
+        apply_mcx(&mut data, 3, &[0, 2], 2, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed")]
+    fn multi_controlled_kernels_panic_on_more_than_four_controls() {
+        let mut data = sample_data(6);
+        apply_mcx(&mut data, 6, &[0, 1, 2, 3, 4], 5, false);
+    }
+
+    /// T2 — docs/ENGINEERING.md §4 for the multi-controlled kernels: the
+    /// parallel walk equals the sequential one bit for bit with 1, 2, 3 and 8
+    /// threads, for operands low, high and spread over the register, with the
+    /// controls above the target, below it, and on both sides.
+    ///
+    /// `n = 14` (16384 amplitudes against a 256-amplitude grain) makes every
+    /// branch of the parallel walk run with more than one task: halving
+    /// several chunks before and after the split on the paired bit, descending
+    /// into a control's half on either side of it, into a swap's crossed
+    /// halves, and halving with no bit left. Under Miri, `n = 10` keeps it to
+    /// seconds and still cuts the buffer into several tasks.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn multi_controlled_kernels_are_bit_identical_across_thread_counts() {
+        let n = if cfg!(miri) { 10 } else { 14 };
+        let top = n - 1;
+        let len = 1usize << n;
+        // Several grains: the walk is cut into several tasks.
+        let grain = (len / PAR_TASKS).max(PAR_GRAIN);
+        assert!(len / grain >= 4);
+
+        let m = gates::u(0.7, 1.1, -0.4);
+        let x_cases: Vec<(Vec<usize>, usize)> = vec![
+            (vec![], 0),
+            (vec![], top),
+            (vec![1], 0),
+            (vec![0], 1),
+            (vec![top], 0),
+            (vec![0], top),
+            (vec![0, 1], 2),
+            (vec![top - 1, top - 2], top),
+            (vec![0, top], n / 2),
+            (vec![top, top - 1, top - 2], top - 3),
+            (vec![0, 1, 2, 3], 4),
+            (vec![0, 5, n / 2 + 1, top], 7),
+        ];
+        let swap_cases: Vec<(Vec<usize>, usize, usize)> = vec![
+            (vec![], 0, 1),
+            (vec![], top, top - 1),
+            (vec![], 0, top),
+            (vec![top - 2], top, top - 1),
+            (vec![0], 1, 2),
+            (vec![top], 0, 1),
+            (vec![2], top, 0),
+        ];
+        let u_cases: Vec<(Vec<usize>, usize)> = vec![
+            (vec![0, 1, 2], 3),
+            (vec![top, top - 1, top - 2], 0),
+            (vec![0, 7, top], 4),
+            (vec![0, 1, 2], top),
+        ];
+
+        type Run = Box<dyn Fn(&mut [C64], bool) + Sync>;
+        let mut runs: Vec<(String, Run)> = Vec::new();
+        for (controls, t) in x_cases {
+            runs.push((
+                format!("apply_mcx controls={controls:?} t={t}"),
+                Box::new(move |d, par| apply_mcx(d, n, &controls, t, par)),
+            ));
+        }
+        for (controls, a, b) in swap_cases {
+            runs.push((
+                format!("apply_mc_swap controls={controls:?} q0={a} q1={b}"),
+                Box::new(move |d, par| apply_mc_swap(d, n, &controls, a, b, par)),
+            ));
+        }
+        for (controls, t) in u_cases {
+            runs.push((
+                format!("apply_mc_1q controls={controls:?} t={t}"),
+                Box::new(move |d, par| apply_mc_1q(d, n, &controls, t, &m, par)),
+            ));
+        }
+
+        for (what, run) in &runs {
+            let mut sequential = sample_data(n);
+            run(&mut sequential, false);
+            assert_ne!(sequential, sample_data(n), "{what} changed nothing");
             for threads in [1, 2, 3, 8] {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)

@@ -17,6 +17,7 @@
 # Submit:   ARMS="main=/path/venv-main/bin/python branch=/path/venv-branch/bin/python" \
 #               sbatch benchmarks/bench_kernels.sbatch
 # Override: THREADS=1 QUBITS="20 24" REPS=9 ARMS="..." sbatch benchmarks/bench_kernels.sbatch
+# Subset:   FAMILIES="x cx swap ccx cswap c3x c3sqrtx c4x" ARMS="..." sbatch benchmarks/bench_kernels.sbatch
 # Without ARMS it times the `python` on PATH once, under the label "current".
 #
 #SBATCH --job-name=polypus_kernels
@@ -39,6 +40,7 @@ ARMS="${ARMS:-}"
 QUBITS="${QUBITS:-16 20 24}"
 REPS="${REPS:-7}"
 DEPTH="${DEPTH:-32}"
+FAMILIES="${FAMILIES:-}"  # default: every family bench_kernels.py knows
 # Pin the rayon width, so every arm is timed with the same parallelism. Set
 # THREADS=1 to time the sequential kernels (keep --cpus-per-task: the other
 # cores stay idle instead of hosting someone else's memory traffic).
@@ -53,16 +55,21 @@ export RAYON_NUM_THREADS="$THREADS"
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
 
 echo "# node=$(hostname)  cpus_on_node=${SLURM_CPUS_ON_NODE:-?}  RAYON_NUM_THREADS=$RAYON_NUM_THREADS"
-echo "# qubits='$QUBITS'  reps=$REPS  depth=$DEPTH  out=$OUT"
+echo "# qubits='$QUBITS'  reps=$REPS  depth=$DEPTH  families='${FAMILIES:-all}'  out=$OUT"
 
 arm_args=()
 for arm in $ARMS; do
     arm_args+=(--arm "$arm")
 done
+family_args=()
+if [[ -n "$FAMILIES" ]]; then
+    family_args=(--families $FAMILIES)
+fi
 
 # ---- run --------------------------------------------------------------------
 srun --cpu-bind=cores python benchmarks/bench_kernels.py \
     "${arm_args[@]}" \
+    "${family_args[@]}" \
     --qubits $QUBITS \
     --reps "$REPS" \
     --depth "$DEPTH" \
