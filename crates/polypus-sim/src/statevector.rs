@@ -506,8 +506,14 @@ impl Statevector {
             // is lowered here — the simulator's lowering boundary — to its
             // exact qelib1.inc definition (`GateInstruction::lowering`, exact
             // including the global phase), every part applied in turn. The
-            // circuit itself, and its OpenQASM export, keep the gate.
+            // circuit itself, and its OpenQASM export, keep the gate. A run of
+            // the simulator lowers each once (see
+            // `StatevectorSimulator::run_cancellable` and the dynamic engine);
+            // this arm serves a single `apply`, and a gate a dynamic run kept
+            // past its expansion cap.
             G::Rccx(..) | G::Rc3x(..) => {
+                #[cfg(test)]
+                crate::simulator::counters::count_expansion();
                 for part in gate.lowering().into_iter().flatten() {
                     self.apply(&part)?;
                 }
@@ -517,11 +523,17 @@ impl Statevector {
             // the simulator's lowering boundary — into built-in instructions,
             // each applied like any other. The call's own angles are resolved
             // first, so an unbound or non-finite one fails exactly as it would
-            // on a built-in gate.
+            // on a built-in gate. A run of the simulator expands each call
+            // once (see `StatevectorSimulator::run_cancellable` and the
+            // dynamic engine); this arm serves a single `apply`, a call the
+            // run could not expand, and one a dynamic run kept past its
+            // expansion cap.
             G::Custom(call) => {
                 for p in call.params() {
                     angle(p)?;
                 }
+                #[cfg(test)]
+                crate::simulator::counters::count_expansion();
                 let expanded = call.expand(&[]).map_err(|_| SimError::NonFiniteAmplitude)?;
                 for g in &expanded {
                     self.apply(g)?;
