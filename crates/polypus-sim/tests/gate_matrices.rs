@@ -882,3 +882,114 @@ fn every_instruction_is_supported() {
         "instruction kinds not exercised: {missing:?}"
     );
 }
+
+// ── #425: the multi-controlled kernels equal the lowering they replace ──────
+
+/// A pseudo-random normalised state of `n` qubits: two layers of `u` with
+/// random angles on every qubit, entangled by a ring of `cx` (the simulator
+/// has no constructor from amplitudes).
+fn random_state(n: usize, seed: u64) -> Statevector {
+    let mut rng = polypus_sim::SplitMix64::new(seed);
+    let mut angle = || Fixed((2.0 * rng.next_f64() - 1.0) * PI);
+    let mut sv = Statevector::new(n).unwrap();
+    for _ in 0..2 {
+        for q in 0..n {
+            let gate = G::U {
+                qubit: q,
+                theta: angle(),
+                phi: angle(),
+                lam: angle(),
+            };
+            sv.apply(&gate).unwrap();
+        }
+        for q in 0..n {
+            sv.apply(&G::Cx(q, (q + 1) % n)).unwrap();
+        }
+    }
+    sv
+}
+
+/// Apply `gate` and, separately, `equivalent` part by part to the same
+/// random state, and require every amplitude to agree to 1e-12.
+fn assert_same_action(n: usize, gate: &G, equivalent: &[G]) {
+    for seed in [3, 41] {
+        let mut by_gate = random_state(n, seed);
+        let mut by_parts = by_gate.clone();
+        by_gate.apply(gate).unwrap();
+        for part in equivalent {
+            by_parts.apply(part).unwrap();
+        }
+        for (k, (a, b)) in by_gate
+            .amplitudes()
+            .iter()
+            .zip(by_parts.amplitudes())
+            .enumerate()
+        {
+            assert!(
+                close(*a, *b),
+                "{gate:?}, seed {seed}: amplitude {k} is {a}, expected {b}"
+            );
+        }
+    }
+}
+
+/// The gates #425 moved from their `qelib1.inc` lowering to a kernel of their
+/// own act as that lowering does, to rounding, wherever their operands sit
+/// (a regression guard of the dispatch: on `main` `apply` *is* the lowering).
+#[test]
+fn multi_controlled_kernels_match_their_lowering() {
+    let n = 6;
+    let gates = [
+        G::Ccx(0, 1, 2),
+        G::Ccx(5, 0, 3),
+        G::Ccx(2, 4, 0),
+        G::Cswap(0, 1, 2),
+        G::Cswap(4, 5, 0),
+        G::Cswap(1, 0, 5),
+        G::C3x(0, 1, 2, 3),
+        G::C3x(5, 3, 0, 1),
+        G::C3x(1, 4, 2, 5),
+        G::C3sqrtx(0, 1, 2, 3),
+        G::C3sqrtx(5, 0, 3, 2),
+        G::C3sqrtx(2, 3, 4, 0),
+        G::C4x(0, 1, 2, 3, 4),
+        G::C4x(5, 1, 3, 0, 2),
+        G::C4x(2, 4, 5, 1, 0),
+    ];
+    for gate in &gates {
+        let lowering = gate.lowering().expect("a qelib1.inc gate has a lowering");
+        assert_same_action(n, gate, &lowering);
+    }
+}
+
+/// `x`, `cx` and `swap` (now exchanged by the multi-controlled walk) act as
+/// the generic 2×2 / controlled 2×2 kernels do with their matrices:
+/// `u(π, 0, π)` is X, and `cu(π, 0, π, 0)` is a controlled X.
+#[test]
+fn x_cx_and_swap_match_their_generic_matrices() {
+    let n = 6;
+    let generic_x = |qubit| G::U {
+        qubit,
+        theta: Fixed(PI),
+        phi: Fixed(0.0),
+        lam: Fixed(PI),
+    };
+    let generic_cx = |c, t| G::Cu {
+        control: c,
+        target: t,
+        theta: Fixed(PI),
+        phi: Fixed(0.0),
+        lam: Fixed(PI),
+        gamma: Fixed(0.0),
+    };
+    for q in [0, 3, 5] {
+        assert_same_action(n, &G::X(q), &[generic_x(q)]);
+    }
+    for (c, t) in [(0, 1), (5, 0), (2, 4)] {
+        assert_same_action(n, &G::Cx(c, t), &[generic_cx(c, t)]);
+    }
+    for (a, b) in [(0, 1), (5, 0), (2, 4)] {
+        let three = [generic_cx(a, b), generic_cx(b, a), generic_cx(a, b)];
+        assert_same_action(n, &G::Swap(a, b), &three);
+    }
+}
