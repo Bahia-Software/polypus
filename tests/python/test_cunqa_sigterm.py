@@ -65,6 +65,14 @@ def _registry():
     return Path(os.environ["XDG_RUNTIME_DIR"]) / "polypus-families"
 
 
+def _pidns():
+    # What the registry records as this process's PID namespace.
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
+
+
 def _records():
     directory = _registry()
     if not directory.is_dir():
@@ -108,6 +116,7 @@ def test_record_is_written_while_alive_and_removed_on_drop(monkeypatch):
             "family": result.id,
             "pid": os.getpid(),
             "host": socket.gethostname(),
+            "pidns": _pidns(),
             "jobid": "4242",
         }
     }
@@ -272,9 +281,10 @@ def _dead_pid():
     return child.pid
 
 
-def _write_record(directory, family, pid, host):
+def _write_record(directory, family, pid, host, pidns=None):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    record = {"family": family, "pid": pid, "host": host, "jobid": None}
+    pidns = _pidns() if pidns is None else pidns
+    record = {"family": family, "pid": pid, "host": host, "pidns": pidns, "jobid": None}
     (directory / f"{family}.json").write_text(json.dumps(record))
 
 
@@ -284,15 +294,19 @@ def test_reaper_drops_families_of_dead_processes_on_this_host(monkeypatch):
     alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         here = socket.gethostname()
-        for family, pid, host in [
-            ("stale", _dead_pid(), here),
-            ("alive", alive.pid, here),
-            ("elsewhere", _dead_pid(), here + "-other"),
-            ("ours", os.getpid(), here),
-            ("corrupt", 2**70, here),
+        # A pid read in another PID namespace (a job in a private one on the
+        # same node) says nothing about the processes of this one.
+        other_ns = (_pidns() or 0) + 1
+        for family, pid, host, pidns in [
+            ("stale", _dead_pid(), here, None),
+            ("alive", alive.pid, here, None),
+            ("elsewhere", _dead_pid(), here + "-other", None),
+            ("other_ns", _dead_pid(), here, other_ns),
+            ("ours", os.getpid(), here, None),
+            ("corrupt", 2**70, here, None),
         ]:
             fake.qraise(1, "00:10:00", family=family)
-            _write_record(registry, family, pid, host)
+            _write_record(registry, family, pid, host, pidns)
         (registry / "notes.txt").write_text("not a record")
         (registry / "broken.json").write_text("{")
 
@@ -314,6 +328,7 @@ def test_reaper_drops_families_of_dead_processes_on_this_host(monkeypatch):
         "corrupt.json",
         "elsewhere.json",
         "notes.txt",
+        "other_ns.json",
         "ours.json",
     ]
 
@@ -338,7 +353,10 @@ def test_reaper_forgets_a_family_it_cannot_drop(monkeypatch, caplog):
         "gone",
     )
     assert "gone" not in fake.dropped
-    assert any("gone" in r.getMessage() for r in caplog.records)
+    # The record cannot tell a job that never got queued from one still
+    # holding QPUs: the warning does not claim the QPUs are held.
+    (message,) = [r.getMessage() for r in caplog.records if "gone" in r.getMessage()]
+    assert "if its job was queued and still runs" in message
 
 
 @pytest.mark.parametrize("problem", ["group_writable", "symlink"])
@@ -694,3 +712,24 @@ def test_a_family_interrupted_while_raised_is_left_to_the_reaper(monkeypatch, ho
     assert list(_records()) == ["queued"]
     assert _families().live() == []
     assert not _families().released("queued")
+
+
+def test_a_qraise_that_fails_on_its_own_keeps_the_record_and_warns_of_nothing(
+    monkeypatch, caplog
+):
+    # An ordinary failure (SLURM refused the submission, say) may never have
+    # queued a job: the drop is still tried, and its failure logged at INFO.
+    refused = RuntimeError("sbatch: error: invalid partition")
+    fake = Queued(lambda: _raise(refused)).install(monkeypatch)
+    from polypus_python.cunqa import Cunqa
+
+    with caplog.at_level(logging.INFO, logger="polypus_python"):
+        with pytest.raises(RuntimeError, match="invalid partition"):
+            Cunqa().get_qpus(n=1, t="00:10:00", n_nodes=1, family_name="refused")
+    tried = {args["families"] for name, args in fake.calls if name == "qdrop"}
+    assert tried == {("refused",)}
+    (log,) = [r for r in caplog.records if "refused" in r.getMessage()]
+    assert log.levelno == logging.INFO
+    assert "it may never have been queued" in log.getMessage()
+    assert list(_records()) == ["refused"]
+    assert _families().live() == []

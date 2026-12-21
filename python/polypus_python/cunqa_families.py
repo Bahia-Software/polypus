@@ -20,14 +20,19 @@ works there). A forked child forgets its parent's families: they are not its
 own to drop.
 
 Each live family also has a record, ``<family>.json`` (``family``, ``pid``,
-``host``, ``jobid``), in a private per-user directory:
+``host``, ``pidns``, ``jobid``), in a private per-user directory:
 ``$XDG_RUNTIME_DIR/polypus-families`` or, without it,
 ``<tempdir>/polypus-families-<uid>``. A family is tracked from just before its
 ``qraise``, which waits for SLURM to start the job; while it waits, ``qdrop``
 cannot find the family by name, so an interrupted ``qraise`` leaves the record
 behind. So does a process killed without a chance to release (``SIGKILL``, a
-node failure). The next CUNQA run on the same host drops the families of
-records whose process is gone (`reap`).
+node failure). The next CUNQA run on the same host, in the same PID
+namespace, drops the families of records whose process is gone (`reap`).
+``pidns`` is the inode of ``/proc/self/ns/pid`` (``null`` without ``/proc``):
+a pid means nothing outside its namespace, and two jobs of a user can share a
+node and the registry, each in a private one (Apptainer's ``--pid``).
+``jobid`` (``SLURM_JOB_ID``) is for a person reading the record; `reap` does
+not use it, which would take a call to ``squeue``.
 """
 
 import json
@@ -127,7 +132,13 @@ def abandon(family, qdrop):
         try:
             qdrop(family)
         except Exception as error:  # noqa: BLE001 - the qraise error goes on
-            _LOGGER.warning("could not drop CUNQA family %s: %s", family, error)
+            # INFO: the error may as well be one that never queued a job (bad
+            # arguments, a submission SLURM refused), with nothing to drop.
+            _LOGGER.info(
+                "could not drop CUNQA family %s (it may never have been queued): %s",
+                family,
+                error,
+            )
     with _LOCK:
         _LIVE.pop(family, None)
         _PENDING.discard(family)
@@ -196,14 +207,15 @@ if hasattr(os, "register_at_fork"):
 
 
 def reap(qdrop):
-    """Drop the families recorded by processes of this host that are gone, and
-    remove their records. A record of another host, of a live process or of
-    this one is left alone. A failed ``qdrop`` is logged and the record removed
-    all the same, so it is not retried forever. Returns the families dropped."""
+    """Drop the families recorded by processes of this host and PID namespace
+    that are gone, and remove their records. A record of another host or PID
+    namespace, of a live process or of this one is left alone. A failed
+    ``qdrop`` is logged and the record removed all the same, so it is not
+    retried forever. Returns the families dropped."""
     directory = registry_dir()
     if directory is None:
         return []
-    host, me = socket.gethostname(), os.getpid()
+    host, pidns, me = socket.gethostname(), _pid_namespace(), os.getpid()
     reaped = []
     try:
         paths = sorted(directory.glob("*.json"))
@@ -213,7 +225,11 @@ def reap(qdrop):
         try:
             record = json.loads(path.read_text())
             family, pid = record["family"], record["pid"]
-            if record["host"] != host or path.stem != family:
+            if (
+                record["host"] != host
+                or record.get("pidns") != pidns
+                or path.stem != family
+            ):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -225,9 +241,11 @@ def reap(qdrop):
         try:
             qdrop(family)
         except Exception as error:  # noqa: BLE001 - the run must not fail on it
+            # The record does not say whether the job was ever queued: its
+            # qraise may have failed before SLURM took it (see `abandon`).
             _LOGGER.warning(
-                "could not drop CUNQA family %s left by process %d (%s); it may "
-                "hold its QPUs until its walltime",
+                "could not drop CUNQA family %s left by process %d (%s); if its "
+                "job was queued and still runs, it holds its QPUs until its walltime",
                 family,
                 pid,
                 error,
@@ -246,6 +264,15 @@ def reap(qdrop):
             _LOGGER.warning("could not remove %s: %s", path, error)
         reaped.append(family)
     return reaped
+
+
+def _pid_namespace():
+    """The inode of this process's PID namespace, or ``None`` without
+    ``/proc``."""
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
 
 
 def _alive(pid):
@@ -278,6 +305,7 @@ def _write_record(family):
         "family": family,
         "pid": os.getpid(),
         "host": socket.gethostname(),
+        "pidns": _pid_namespace(),
         "jobid": os.environ.get("SLURM_JOB_ID"),
     }
     path = directory / f"{family}.json"

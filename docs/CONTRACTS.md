@@ -92,14 +92,17 @@ forgets its parent's families. A family the handler released is not dropped
 again by `disconnect_from_infrastructure`, and `run_qcs` on it raises
 `RuntimeError`; one whose `qdrop` failed stays live, and
 `disconnect_from_infrastructure` drops it. Each live family also has a record,
-`<family>.json` with `family`, `pid`, `host` and `jobid` (`SLURM_JOB_ID` or
-`null`), in `$XDG_RUNTIME_DIR/polypus-families` or, without it,
+`<family>.json` with `family`, `pid`, `host`, `pidns` (the inode of
+`/proc/self/ns/pid`, or `null` without `/proc`) and `jobid` (`SLURM_JOB_ID` or
+`null`, informative only), in `$XDG_RUNTIME_DIR/polypus-families` or, without it,
 `<tempdir>/polypus-families-<uid>`; the directory must be owned by the user
 with mode `0700`, or it is not used. A family is tracked from just before its
 `qraise`, which waits for SLURM to start the job. While the job is queued,
 `qdrop` cannot find the family by name, so a `qraise` interrupted there keeps
 the record. Before each `qraise`, the seal drops the families of records left
-on the same host by processes that no longer exist, and removes those records.
+on the same host and in the same PID namespace by processes that no longer
+exist, and removes those records; a pid read in another namespace (a job in a
+private one on the same node) is not taken for a dead process.
 `tests/python/test_cunqa_sigterm.py` pins this.
 
 ### `run_qcs(infrastructure: str, **kwargs)`
