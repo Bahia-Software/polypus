@@ -6,8 +6,10 @@
 //! waves, merge shot-split results, and preserve input order. Two consumers share
 //! one trait: a circuit run calls [`Planner::execute_replicas`] (wants counts,
 //! one map per shot-split replica) and the training oracle calls
-//! [`Planner::execute`] / [`Planner::evaluate`] (wants merged counts, or one `f64`
-//! per circuit).
+//! [`Planner::execute_compact`] / [`Planner::evaluate`] (wants merged counts in
+//! whichever form the backend has them, or one `f64` per circuit).
+//! [`Planner::execute`] returns merged counts as bitstrings, which the oracle of a
+//! native QML model still reads.
 //!
 //! Two concrete planners reproduce today's two execution paths exactly:
 //! [`SequentialPlanner`] and [`ShotDistributingPlanner`].
@@ -35,13 +37,95 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use polypus_observable::CostObservable;
+use polypus_observable::{CostObservable, ObservableError, PackedCounts};
 
 use crate::error::{BackendError, InfrastructureError};
-use crate::{validate_run_results, BoundCircuit, QuantumBackend, RunParams};
+use crate::{
+    check_bitstring_keys, empty_counts, validate_batch_counts, BoundCircuit, QuantumBackend,
+    RunParams,
+};
 
 /// Native measurement counts for one circuit: bitstring → count.
 pub type Counts = HashMap<String, u64>;
+
+/// The counts of a batch of circuits, one entry per circuit in input order, in
+/// the form the backend had them: the answer of
+/// [`QuantumBackend::run_circuits_compact`] and [`Planner::execute_compact`].
+///
+/// Both forms hold the same counts (contract C-3), and a batch is in one form
+/// throughout.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchCounts {
+    /// Integer keys, in the order the reducers read them.
+    Packed(Vec<PackedCounts>),
+    /// Bitstring keys, as [`QuantumBackend::run_circuits`] returns them.
+    Text(Vec<Counts>),
+}
+
+impl BatchCounts {
+    /// Number of circuits the batch holds counts for.
+    pub fn len(&self) -> usize {
+        match self {
+            BatchCounts::Packed(counts) => counts.len(),
+            BatchCounts::Text(counts) => counts.len(),
+        }
+    }
+
+    /// Whether the batch holds no circuit.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The batch as bitstring-keyed maps, converting integer keys.
+    pub fn into_text(self) -> Vec<Counts> {
+        match self {
+            BatchCounts::Packed(counts) => counts.iter().map(PackedCounts::to_bitstrings).collect(),
+            BatchCounts::Text(counts) => counts,
+        }
+    }
+
+    /// `reducer`'s value for each circuit, through the method that reads this
+    /// form: [`CostObservable::expectation_packed`] or
+    /// [`CostObservable::expectation_batch`].
+    pub fn expectations(&self, reducer: &dyn CostObservable) -> Result<Vec<f64>, ObservableError> {
+        match self {
+            BatchCounts::Packed(counts) => reducer.expectation_packed(counts),
+            BatchCounts::Text(counts) => reducer.expectation_batch(counts),
+        }
+    }
+
+    /// The waves of one batch as one batch: packed if every wave is, as text
+    /// otherwise.
+    fn join(waves: Vec<BatchCounts>) -> Self {
+        let mut packed = Vec::new();
+        let mut waves = waves.into_iter();
+        while let Some(wave) = waves.next() {
+            match wave {
+                BatchCounts::Packed(counts) => packed.extend(counts),
+                text => {
+                    let mut all = BatchCounts::Packed(packed).into_text();
+                    all.extend(text.into_text());
+                    all.extend(waves.flat_map(BatchCounts::into_text));
+                    return BatchCounts::Text(all);
+                }
+            }
+        }
+        BatchCounts::Packed(packed)
+    }
+}
+
+/// The form the waves of a batch came back in, for the log.
+fn form_of(waves: &[BatchCounts]) -> &'static str {
+    let packed = waves
+        .iter()
+        .filter(|wave| matches!(wave, BatchCounts::Packed(_)))
+        .count();
+    match packed {
+        n if n == waves.len() => "packed",
+        0 => "text",
+        _ => "mixed, joined as text",
+    }
+}
 
 /// The C-3 merge: sum `replicas` key by key into one counts map. This is how
 /// [`ShotDistributingPlanner`]'s [`execute`](Planner::execute) reduces the output
@@ -371,8 +455,30 @@ pub trait Planner: Send + Sync {
         self.execute(backend, tasks, params, cancel)
     }
 
-    /// Run every task and reduce it to one `f64`. The default preserves today's
-    /// numerics exactly (`execute`, then `expectation_batch`).
+    /// Like [`execute`](Self::execute), but with the counts in whichever form the
+    /// backend had them ([`BatchCounts`]), for a caller that reduces them in Rust
+    /// rather than show them. The counts, the errors and the cancellation are
+    /// `execute`'s.
+    ///
+    /// The default delegates to `execute`, so a planner that only implements
+    /// that one keeps deciding how its batches run. [`SequentialPlanner`]
+    /// overrides it to run each wave through
+    /// [`QuantumBackend::run_circuits_compact`].
+    fn execute_compact(
+        &self,
+        backend: &dyn QuantumBackend,
+        tasks: &[CircuitTask<'_>],
+        params: &RunParams,
+        cancel: &CancelToken,
+    ) -> Result<BatchCounts, InfrastructureError> {
+        self.execute(backend, tasks, params, cancel)
+            .map(BatchCounts::Text)
+    }
+
+    /// Run every task and reduce it to one `f64`. The default is
+    /// [`execute_compact`](Self::execute_compact), then
+    /// [`BatchCounts::expectations`]: the value does not depend on the form of
+    /// the counts (see [`CostObservable::expectation_packed`]).
     fn evaluate(
         &self,
         backend: &dyn QuantumBackend,
@@ -381,34 +487,34 @@ pub trait Planner: Send + Sync {
         params: &RunParams,
         cancel: &CancelToken,
     ) -> Result<Vec<f64>, InfrastructureError> {
-        let counts = self.execute(backend, tasks, params, cancel)?;
-        reducer
-            .expectation_batch(&counts)
+        self.execute_compact(backend, tasks, params, cancel)?
+            .expectations(reducer)
             .map_err(InfrastructureError::Observable)
     }
 }
 
 /// Runs the tasks in sequential waves of `≤ max_concurrency` circuits, one
-/// `run_circuits` call per wave, merging in input order — the default planner
-/// for every backend. A wave runs to its end unless it is watched (see
+/// `run_circuits` call per wave (`run_circuits_compact` from
+/// [`execute_compact`](Planner::execute_compact)), merging in input order — the
+/// default planner for every backend. A wave runs to its end unless it is watched (see
 /// [`CancelToken`]), in which case an interrupt or a cancellation stops it.
 pub struct SequentialPlanner;
 
-impl Planner for SequentialPlanner {
-    fn requirements(&self) -> PlannerRequirements {
-        PlannerRequirements {
-            needs_shot_distribution: false,
-            min_concurrency: 1,
-        }
-    }
+/// The backend call [`SequentialPlanner`] makes for each wave.
+type WaveCall<'a> =
+    dyn Fn(&[BoundCircuit], &RunParams) -> Result<BatchCounts, BackendError> + Sync + 'a;
 
-    fn execute(
-        &self,
+impl SequentialPlanner {
+    /// The wave loop of [`execute`](Planner::execute) and
+    /// [`execute_compact`](Planner::execute_compact), which differ only in the
+    /// `call` that runs a wave. Returns the counts of each wave, in order.
+    fn run_waves(
         backend: &dyn QuantumBackend,
         tasks: &[CircuitTask<'_>],
         params: &RunParams,
         cancel: &CancelToken,
-    ) -> Result<Vec<Counts>, InfrastructureError> {
+        call: &WaveCall<'_>,
+    ) -> Result<Vec<BatchCounts>, InfrastructureError> {
         // An empty batch yields zero `tasks.chunks(wave)` iterations, so the wave
         // loop below — including its `cancel.is_cancelled()` and between-wave
         // interrupt check — never runs. Check both explicitly here so the "check at
@@ -428,7 +534,7 @@ impl Planner for SequentialPlanner {
         // (local's Qiskit `num_qubits`), so it is fallible: an interrupt raised
         // during that read propagates here verbatim, never swallowed.
         let wave = backend.capabilities_for(tasks)?.max_concurrency.max(1);
-        let mut out: Vec<Counts> = Vec::with_capacity(tasks.len());
+        let mut waves = Vec::new();
         for chunk in tasks.chunks(wave) {
             if cancel.is_cancelled() {
                 return Err(InfrastructureError::Cancelled);
@@ -440,16 +546,54 @@ impl Planner for SequentialPlanner {
             let circuits: Vec<BoundCircuit> = chunk.iter().map(|t| t.circuit.duplicate()).collect();
             let mut cfg = params.clone();
             cfg.shots = shots;
-            let counts = run_wave(backend, chunk, cancel, &|| {
-                backend.run_circuits(&circuits, &cfg)
-            })?;
-            validate_run_results(&counts, chunk.len(), shots)
+            let counts = run_wave(backend, chunk, cancel, &|| call(&circuits, &cfg))?;
+            validate_batch_counts(&counts, chunk.len(), shots)
                 .map_err(InfrastructureError::Backend)?;
             // Honour a pending interrupt/Ctrl+C after each wave's run.
             cancel.poll_interrupt()?;
-            out.extend(counts);
+            waves.push(counts);
         }
-        Ok(out)
+        Ok(waves)
+    }
+}
+
+impl Planner for SequentialPlanner {
+    fn requirements(&self) -> PlannerRequirements {
+        PlannerRequirements {
+            needs_shot_distribution: false,
+            min_concurrency: 1,
+        }
+    }
+
+    fn execute(
+        &self,
+        backend: &dyn QuantumBackend,
+        tasks: &[CircuitTask<'_>],
+        params: &RunParams,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Counts>, InfrastructureError> {
+        let waves = Self::run_waves(backend, tasks, params, cancel, &|circuits, cfg| {
+            backend.run_circuits(circuits, cfg).map(BatchCounts::Text)
+        })?;
+        Ok(BatchCounts::join(waves).into_text())
+    }
+
+    fn execute_compact(
+        &self,
+        backend: &dyn QuantumBackend,
+        tasks: &[CircuitTask<'_>],
+        params: &RunParams,
+        cancel: &CancelToken,
+    ) -> Result<BatchCounts, InfrastructureError> {
+        let waves = Self::run_waves(backend, tasks, params, cancel, &|circuits, cfg| {
+            backend.run_circuits_compact(circuits, cfg)
+        })?;
+        log::debug!(
+            "planner: counts of {} circuit(s) returned as {}",
+            tasks.len(),
+            form_of(&waves)
+        );
+        Ok(BatchCounts::join(waves))
     }
 }
 
@@ -579,11 +723,18 @@ impl Planner for ShotDistributingPlanner {
                 )));
             }
         }
-        // Validate the merged total as well: shot conservation, a non-empty map and
-        // well-formed bitstring keys (C-3) are properties of the total, unaffected
-        // by how many backend calls produced it.
-        validate_run_results(&[merge_counts(&replicas)], 1, shots)
-            .map_err(InfrastructureError::Backend)?;
+        // The total must hold C-3 as well: some outcome, the shots of the circuit
+        // and well-formed bitstring keys. It is checked on the replicas, so that
+        // only the caller that wants their merge pays for it. Its sum needs no
+        // check of its own: each replica holds the shots apportioned to it, and
+        // those add up to `shots`.
+        if replicas.iter().all(Counts::is_empty) {
+            return Err(InfrastructureError::Backend(empty_counts(0, shots)));
+        }
+        for replica in &replicas {
+            // Circuit 0: the replicas are one circuit's.
+            check_bitstring_keys(0, replica).map_err(InfrastructureError::Backend)?;
+        }
         Ok(replicas)
     }
 }
@@ -874,6 +1025,49 @@ mod tests {
             ])
         );
         assert!(merge_counts(&[]).is_empty());
+    }
+
+    /// The errors of the total of a shot-distributed run, checked without
+    /// merging the replicas: one irregular key in any replica, and a run of no
+    /// shots at all.
+    #[test]
+    fn replicas_keep_the_errors_of_their_total() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let error = |backend: &dyn QuantumBackend, shots: u32| {
+            let run = |merge: bool| {
+                let planner = ShotDistributingPlanner::new(2);
+                let (tasks, params) = (one_task(&circuit, shots), params(shots));
+                let token = CancelToken::default();
+                let result = if merge {
+                    planner.execute(backend, &tasks, &params, &token)
+                } else {
+                    planner.execute_replicas(backend, &tasks, &params, &token)
+                };
+                match result {
+                    Err(InfrastructureError::Backend(BackendError::InvalidResults(m))) => m,
+                    other => panic!("expected InvalidResults, got {other:?}"),
+                }
+            };
+            let message = run(false);
+            assert_eq!(run(true), message);
+            message
+        };
+        let irregular = FixedReplicas(vec![
+            HashMap::from([("00".to_string(), 3)]),
+            HashMap::from([("01".to_string(), 2), ("x1".to_string(), 1)]),
+        ]);
+        assert_eq!(
+            error(&irregular, 6),
+            "counts for circuit 0 contain a non-bitstring key \"x1\" (expected a string of 0/1 \
+             outcomes)"
+        );
+        // The default `run_shots_distributed` answers a zero-shot replica with an
+        // empty map, so the whole run has no outcome.
+        assert_eq!(
+            error(&StubBackend, 0),
+            "empty counts map for circuit 0 (0 shot(s) requested); an empty result has no \
+             measurement outcomes and cannot be reduced to a fitness"
+        );
     }
 
     /// A backend whose `run_shots_distributed` returns a fixed, deliberately
@@ -1731,5 +1925,365 @@ mod tests {
                 .map(|_| HashMap::from([("0".to_string(), u64::from(params.shots))]))
                 .collect())
         }
+    }
+
+    // ── Counts with integer keys (#429) ─────────────────────────────────────
+
+    /// How a [`Forms`] backend answers one compact call.
+    #[derive(Clone, Copy)]
+    enum Form {
+        Packed,
+        Text,
+        /// Packed counts one shot short.
+        Short,
+        /// Packed counts without an outcome.
+        Empty,
+        /// No counts for the last circuit.
+        Missing,
+        /// A bitstring with a character that is not a bit.
+        Irregular,
+    }
+
+    /// Answers the `i`-th compact call in the `i`-th form, with every shot of
+    /// circuit `"k"` on outcome `k` of two bits, and records which method ran.
+    struct Forms {
+        forms: Vec<Form>,
+        per_wave: usize,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl Forms {
+        fn new(forms: &[Form], per_wave: usize) -> Self {
+            Self {
+                forms: forms.to_vec(),
+                per_wave,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+
+        fn outcome(qc: &BoundCircuit) -> u64 {
+            match qc {
+                BoundCircuit::Qasm2(text) => text.parse().expect("a circuit names its outcome"),
+                _ => unreachable!("the tests submit OpenQASM text only"),
+            }
+        }
+
+        fn text(qcs: &[BoundCircuit], shots: u64) -> Vec<Counts> {
+            qcs.iter()
+                .map(|qc| HashMap::from([(format!("{:02b}", Self::outcome(qc)), shots)]))
+                .collect()
+        }
+    }
+
+    impl QuantumBackend for Forms {
+        fn run_circuits(
+            &self,
+            qcs: &[BoundCircuit],
+            params: &RunParams,
+        ) -> Result<Vec<Counts>, BackendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push("run_circuits");
+            Ok(Self::text(qcs, u64::from(params.shots)))
+        }
+
+        fn run_circuits_compact(
+            &self,
+            qcs: &[BoundCircuit],
+            params: &RunParams,
+        ) -> Result<BatchCounts, BackendError> {
+            let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+            let form = self.forms[calls.len()];
+            calls.push("run_circuits_compact");
+            drop(calls);
+            let shots = u64::from(params.shots);
+            let packed = |qcs: &[BoundCircuit], shots: u64| {
+                BatchCounts::Packed(
+                    qcs.iter()
+                        .map(|qc| PackedCounts::new(2, vec![(Self::outcome(qc), shots)]).unwrap())
+                        .collect(),
+                )
+            };
+            Ok(match form {
+                Form::Packed => packed(qcs, shots),
+                Form::Text => BatchCounts::Text(Self::text(qcs, shots)),
+                Form::Short => packed(qcs, shots - 1),
+                Form::Empty => BatchCounts::Packed(
+                    qcs.iter()
+                        .map(|_| PackedCounts::new(2, vec![]).unwrap())
+                        .collect(),
+                ),
+                Form::Missing => packed(&qcs[1..], shots),
+                Form::Irregular => {
+                    BatchCounts::Text(vec![HashMap::from([("0x".to_string(), shots)]); qcs.len()])
+                }
+            })
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                max_concurrency: self.per_wave,
+                supports_shot_distribution: true,
+            }
+        }
+    }
+
+    fn outcomes(n: u64) -> Vec<BoundCircuit> {
+        (0..n).map(|k| BoundCircuit::Qasm2(k.to_string())).collect()
+    }
+
+    fn tasks(circuits: &[BoundCircuit], shots: u32) -> Vec<CircuitTask<'_>> {
+        circuits
+            .iter()
+            .map(|circuit| CircuitTask { circuit, shots })
+            .collect()
+    }
+
+    /// f(x) = 0.1 + 0.2·x0 + 0.7·x1, which tells the four outcomes apart.
+    fn reducer() -> polypus_observable::QuboObservable {
+        polypus_observable::QuboObservable::new(2, vec![(0, 0.2), (1, 0.7)], vec![], 0.1, 1.0)
+            .unwrap()
+    }
+
+    #[test]
+    fn evaluate_asks_for_the_backends_own_form_and_execute_for_bitstrings() {
+        let circuits = outcomes(4);
+        let token = CancelToken::default();
+        let one_shot = [0.1, 0.1 + 0.2, 0.1 + 0.7, 0.1 + 0.2 + 0.7];
+
+        let backend = Forms::new(&[Form::Packed, Form::Packed], 2);
+        let values = SequentialPlanner
+            .evaluate(
+                &backend,
+                &tasks(&circuits, 1),
+                &reducer(),
+                &params(1),
+                &token,
+            )
+            .unwrap();
+        assert_eq!(values, one_shot);
+        assert_eq!(backend.calls(), ["run_circuits_compact"; 2]);
+
+        let backend = Forms::new(&[], 2);
+        let text = SequentialPlanner
+            .execute(&backend, &tasks(&circuits, 5), &params(5), &token)
+            .unwrap();
+        assert_eq!(text, Forms::text(&circuits, 5));
+        assert_eq!(backend.calls(), ["run_circuits"; 2]);
+    }
+
+    #[test]
+    fn execute_compact_joins_its_waves_in_order_whatever_their_forms() {
+        use Form::{Packed, Text};
+        let circuits = outcomes(4);
+        let run = |forms: &[Form]| {
+            SequentialPlanner
+                .execute_compact(
+                    &Forms::new(forms, 1),
+                    &tasks(&circuits, 5),
+                    &params(5),
+                    &CancelToken::default(),
+                )
+                .unwrap()
+        };
+        let text = Forms::text(&circuits, 5);
+        match run(&[Packed; 4]) {
+            BatchCounts::Packed(counts) => {
+                let keys: Vec<_> = counts.iter().map(|c| c.entries().to_vec()).collect();
+                assert_eq!(keys, [[(0, 5)], [(1, 5)], [(2, 5)], [(3, 5)]]);
+            }
+            other => panic!("every wave was packed, got {other:?}"),
+        }
+        for mixed in [
+            [Text; 4],
+            [Text, Packed, Packed, Packed],
+            [Packed, Packed, Text, Packed],
+            [Packed, Text, Packed, Text],
+        ] {
+            assert_eq!(run(&mixed), BatchCounts::Text(text.clone()));
+        }
+    }
+
+    #[test]
+    fn a_batch_counts_its_circuits_in_either_form() {
+        let one = PackedCounts::new(1, vec![(0, 4)]).unwrap();
+        for n in [0, 1, 3] {
+            let packed = BatchCounts::Packed(vec![one.clone(); n]);
+            let text = BatchCounts::Text(vec![one.to_bitstrings(); n]);
+            for batch in [packed, text] {
+                assert_eq!(batch.len(), n);
+                assert_eq!(batch.is_empty(), n == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_backend_with_only_run_circuits_answers_with_its_bitstrings() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let batch = [
+            CircuitTask {
+                circuit: &circuit,
+                shots: 4,
+            },
+            CircuitTask {
+                circuit: &circuit,
+                shots: 4,
+            },
+        ];
+        let token = CancelToken::default();
+        let compact = SequentialPlanner
+            .execute_compact(&StubBackend, &batch, &params(4), &token)
+            .unwrap();
+        let four = HashMap::from([("0".to_string(), 4)]);
+        assert_eq!(compact, BatchCounts::Text(vec![four.clone(), four]));
+    }
+
+    /// A planner that only implements `execute` decides how its batches run
+    /// through `evaluate` and `execute_compact` too.
+    #[test]
+    fn a_planner_with_only_execute_keeps_its_say() {
+        struct Doubled;
+        impl Planner for Doubled {
+            fn requirements(&self) -> PlannerRequirements {
+                SequentialPlanner.requirements()
+            }
+            fn execute(
+                &self,
+                _backend: &dyn QuantumBackend,
+                tasks: &[CircuitTask<'_>],
+                _params: &RunParams,
+                _cancel: &CancelToken,
+            ) -> Result<Vec<Counts>, InfrastructureError> {
+                Ok(vec![HashMap::from([("11".to_string(), 2)]); tasks.len()])
+            }
+        }
+        let circuits = outcomes(1);
+        // No form for any call: the backend must not be asked.
+        let backend = Forms::new(&[], 1);
+        let (tasks, token) = (tasks(&circuits, 1), CancelToken::default());
+        assert_eq!(
+            Doubled
+                .execute_compact(&backend, &tasks, &params(1), &token)
+                .unwrap(),
+            BatchCounts::Text(vec![HashMap::from([("11".to_string(), 2)])])
+        );
+        let value = Doubled
+            .evaluate(&backend, &tasks, &reducer(), &params(1), &token)
+            .unwrap();
+        assert_eq!(value, [(0.1 + 0.2 + 0.7) * 2.0 / 2.0]);
+        assert!(backend.calls().is_empty());
+    }
+
+    #[test]
+    fn a_malformed_compact_answer_is_rejected_with_the_messages_of_bitstrings() {
+        let circuits = outcomes(2);
+        for (form, message) in [
+            (
+                Form::Missing,
+                "expected one counts map per circuit (2), got 1",
+            ),
+            (
+                Form::Empty,
+                "empty counts map for circuit 0 (5 shot(s) requested); an empty result has no \
+                 measurement outcomes and cannot be reduced to a fitness",
+            ),
+            (
+                Form::Short,
+                "counts for circuit 0 sum to 4 shot(s) but 5 were requested (contract C-3 shot \
+                 conservation)",
+            ),
+            (
+                Form::Irregular,
+                "counts for circuit 0 contain a non-bitstring key \"0x\" (expected a string of \
+                 0/1 outcomes)",
+            ),
+        ] {
+            let result = SequentialPlanner.evaluate(
+                &Forms::new(&[form], 2),
+                &tasks(&circuits, 5),
+                &reducer(),
+                &params(5),
+                &CancelToken::default(),
+            );
+            match result {
+                Err(InfrastructureError::Backend(BackendError::InvalidResults(got))) => {
+                    assert_eq!(got, message)
+                }
+                other => panic!("expected InvalidResults({message:?}), got {other:?}"),
+            }
+        }
+    }
+
+    thread_local! {
+        /// The planner's log lines of the current thread's test.
+        static LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Keeps the planner's lines per thread, so parallel tests do not mix.
+    struct Lines;
+    impl log::Log for Lines {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if record.target() == module_path!().trim_end_matches("::tests") {
+                LINES.with(|lines| {
+                    lines
+                        .borrow_mut()
+                        .push(format!("{} {}", record.level(), record.args()))
+                });
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// One debug line per `execute_compact`, whatever its waves: how many
+    /// circuits, and the form of their counts.
+    #[test]
+    fn execute_compact_logs_the_form_of_its_counts_once() {
+        use Form::{Packed, Text};
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&Lines).expect("the only logger of these unit tests");
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+        let circuits = outcomes(2);
+        let token = CancelToken::default();
+        for (forms, form) in [
+            ([Packed, Packed], "packed"),
+            ([Text, Text], "text"),
+            ([Text, Packed], "mixed, joined as text"),
+        ] {
+            LINES.with(|lines| lines.borrow_mut().clear());
+            SequentialPlanner
+                .execute_compact(
+                    &Forms::new(&forms, 1),
+                    &tasks(&circuits, 5),
+                    &params(5),
+                    &token,
+                )
+                .unwrap();
+            assert_eq!(
+                LINES.with(|lines| lines.borrow().clone()),
+                [format!(
+                    "DEBUG planner: counts of 2 circuit(s) returned as {form}"
+                )]
+            );
+        }
+        LINES.with(|lines| lines.borrow_mut().clear());
+        SequentialPlanner
+            .execute(
+                &Forms::new(&[], 2),
+                &tasks(&circuits, 5),
+                &params(5),
+                &token,
+            )
+            .unwrap();
+        assert!(LINES.with(|lines| lines.borrow().is_empty()));
     }
 }

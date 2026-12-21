@@ -100,7 +100,9 @@ pub use polypus_circuit::rng::SplitMix64;
 /// Re-exported from `polypus-circuit`, where gates and their angles are
 /// defined: the argument of [`StatevectorSimulator::adjoint_gradient`].
 pub use polypus_circuit::AngleRef;
-pub use simulator::{reject_dynamic, sample_projected, Simulator, StatevectorSimulator};
+pub use simulator::{
+    reject_dynamic, sample_projected, sample_projected_runs, Simulator, StatevectorSimulator,
+};
 pub use statevector::Statevector;
 
 /// Maximum number of qubits the statevector backend will allocate: its

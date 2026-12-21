@@ -67,7 +67,7 @@ The seed can also be pinned on the optimizer (`polypus.DE(..., seed=42)`). The `
 
 **Python callable.** `expectation_function(bitstring) -> float` maps one measured bitstring to its cost; Polypus weights it by the counts. Each distinct bitstring is evaluated once per batch.
 
-**Cached callable.** `polypus.CachedCost(fn)` memoises `fn` across the whole optimization, not only within a batch. This pays off near convergence, when the population keeps producing the same bitstrings. `fn` must be pure.
+**Cached callable.** `polypus.CachedCost(fn)` memoises `fn` across the whole optimization, not only within a batch. This pays off near convergence, when the population keeps producing the same bitstrings. `fn` must be pure. The memo holds at most 2^20 (1,048,576) values; when it is full it is emptied and filled again, so a bitstring seen before may be evaluated again.
 
 **Native observables.** `polypus.Qubo` and `polypus.Ising` describe the cost as data and are evaluated in Rust, without calling Python per bitstring.
 

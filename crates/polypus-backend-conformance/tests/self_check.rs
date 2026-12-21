@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use polypus_backend::{
-    BackendCapabilities, BackendError, BoundCircuit, Counts, QuantumBackend, RunParams,
+    BackendCapabilities, BackendError, BatchCounts, BoundCircuit, Counts, PackedCounts,
+    QuantumBackend, RunParams,
 };
 use polypus_backend_conformance::{Conformance, Fault, Status};
 
@@ -229,4 +230,98 @@ fn a_backend_that_misclassifies_a_dead_worker_fails() {
         .find(|c| c.name == "unresponsive_backend_is_classified")
         .unwrap();
     assert!(matches!(check.status, Status::Failed(_)));
+}
+
+/// How a backend gets `run_circuits_compact` wrong, its `run_circuits` being right.
+#[derive(Clone, Copy)]
+enum CompactFault {
+    /// None: the control.
+    None,
+    /// Results in reverse order.
+    Reversed,
+    /// One shot short in every result.
+    ShotShort,
+    /// No result for the last circuit.
+    ResultMissing,
+    /// The call fails.
+    Errors,
+}
+
+/// The healthy reference with a `run_circuits_compact` of its own.
+struct CompactBackend {
+    inner: Arc<dyn QuantumBackend>,
+    fault: CompactFault,
+}
+
+impl QuantumBackend for CompactBackend {
+    fn run_circuits(
+        &self,
+        qcs: &[BoundCircuit],
+        params: &RunParams,
+    ) -> Result<Vec<Counts>, BackendError> {
+        self.inner.run_circuits(qcs, params)
+    }
+
+    fn run_circuits_compact(
+        &self,
+        qcs: &[BoundCircuit],
+        params: &RunParams,
+    ) -> Result<BatchCounts, BackendError> {
+        let shots = match self.fault {
+            CompactFault::ShotShort => u64::from(params.shots) - 1,
+            CompactFault::Errors => return Err(BackendError::External("no compact form".into())),
+            _ => u64::from(params.shots),
+        };
+        let mut counts: Vec<PackedCounts> = qcs
+            .iter()
+            .map(|qc| {
+                let width = qc.native_qubit_width().expect("the battery's own circuits");
+                PackedCounts::new(width, vec![(0, shots)]).expect("a width of 1 or 3")
+            })
+            .collect();
+        match self.fault {
+            CompactFault::Reversed => counts.reverse(),
+            CompactFault::ResultMissing => drop(counts.pop()),
+            _ => {}
+        }
+        Ok(BatchCounts::Packed(counts))
+    }
+}
+
+#[test]
+fn a_backend_that_breaks_the_compact_run_fails_that_check() {
+    for (fault, reason) in [
+        (CompactFault::None, None),
+        (CompactFault::Reversed, Some("have width 3")),
+        (CompactFault::ShotShort, Some("C-3 shot conservation")),
+        (CompactFault::ResultMissing, Some("got 1")),
+        (CompactFault::Errors, Some("no compact form")),
+    ] {
+        let report = Conformance::new("compact", move || {
+            Ok(Arc::new(CompactBackend {
+                inner: ReferenceBackend::arced(Mode::Healthy),
+                fault,
+            }) as Arc<dyn QuantumBackend>)
+        })
+        .shots(200)
+        .run();
+        // The other checks use `run_circuits`, which is right.
+        assert_eq!(
+            report.failed_count(),
+            usize::from(reason.is_some()),
+            "{report}"
+        );
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "compact_run_satisfies_result_contract")
+            .expect("the compact check is always run");
+        match (&check.status, reason) {
+            (Status::Passed, None) => {}
+            (Status::Failed(message), Some(reason)) => {
+                assert!(message.contains(reason), "{message}")
+            }
+            (other, _) => panic!("expected {reason:?}, got {other:?}"),
+        }
+    }
 }

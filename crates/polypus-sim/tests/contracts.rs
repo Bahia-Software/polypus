@@ -592,3 +592,97 @@ fn the_last_cbit_the_counts_key_holds_is_sampled_in_place() {
     );
     assert_eq!(counts, HashMap::from([(1usize << last, SHOTS as u64)]));
 }
+
+// ─────────────── Issue #429 · counts as ascending runs ───────────────
+
+/// `StatevectorSimulator::run_and_sample_runs`, checked against the map of the
+/// same seed: the same counts, each value once, in strictly ascending order.
+fn sample_runs(n: usize, gates: Vec<G>, seed: u64) -> Vec<(usize, u64)> {
+    let cc = ConcreteCircuit::new(n, gates);
+    let sim = StatevectorSimulator::new();
+    let runs = sim.run_and_sample_runs(&cc, SHOTS, seed).unwrap();
+    assert!(
+        runs.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "not strictly ascending: {runs:?}"
+    );
+    assert_eq!(
+        runs.iter().copied().collect::<HashMap<_, _>>(),
+        sim.run_and_sample(&cc, SHOTS, seed).unwrap()
+    );
+    let sv = sim.run(&cc).unwrap();
+    assert_eq!(
+        polypus_sim::sample_projected_runs(&cc, &sv, SHOTS, seed),
+        Ok(runs.clone())
+    );
+    runs
+}
+
+/// Two qubits in superposition, one of them measured: four basis states fall on
+/// two register values, which must be added up.
+#[test]
+fn runs_merge_the_states_a_partial_measurement_joins() {
+    let gates = |measured: Vec<G>| [vec![G::H(0), G::H(1)], measured].concat();
+    let full = sample_runs(2, gates(vec![]), 7);
+    assert_eq!(full.len(), 4, "every basis state is observed: {full:?}");
+    let of = |state: usize| full[state].1;
+
+    // Qubit 0 alone: states 0 and 2 read 0, states 1 and 3 read 1.
+    let qubit_0 = sample_runs(2, gates(vec![G::Measure { qubit: 0, cbit: 0 }]), 7);
+    assert_eq!(qubit_0, [(0, of(0) + of(2)), (1, of(1) + of(3))]);
+}
+
+/// Crossed wires send ascending states to values that are not ascending.
+#[test]
+fn runs_stay_ascending_when_the_wires_cross() {
+    let prepare = vec![G::H(0), G::H(1)];
+    let full = sample_runs(2, prepare.clone(), 7);
+    let crossed = [
+        prepare,
+        vec![
+            G::Measure { qubit: 0, cbit: 1 },
+            G::Measure { qubit: 1, cbit: 0 },
+        ],
+    ]
+    .concat();
+    // State 1 (qubit 0 set) reads 2, and state 2 reads 1.
+    assert_eq!(
+        sample_runs(2, crossed, 7),
+        [
+            (0, full[0].1),
+            (1, full[2].1),
+            (2, full[1].1),
+            (3, full[3].1)
+        ]
+    );
+}
+
+/// Two writes to one classical bit: the last one wins (C-3), in runs too.
+#[test]
+fn runs_keep_the_last_write_to_a_classical_bit() {
+    let gates = vec![
+        G::X(1),
+        G::Measure { qubit: 1, cbit: 0 },
+        G::Measure { qubit: 0, cbit: 0 },
+    ];
+    assert_eq!(sample_runs(2, gates, 7), [(0, SHOTS as u64)]);
+}
+
+/// The entry points that return runs reject what the ones that return maps do.
+#[test]
+fn runs_reject_a_cbit_beyond_the_counts_key() {
+    let cc = ConcreteCircuit::new(1, vec![G::X(0), G::Measure { qubit: 0, cbit: 70 }]);
+    let expected = SimError::ClbitOutOfRange {
+        cbit: 70,
+        max: polypus_sim::MAX_CLBITS,
+    };
+    let sim = StatevectorSimulator::new();
+    assert_eq!(
+        sim.run_and_sample_runs(&cc, SHOTS, 7),
+        Err(expected.clone())
+    );
+    let sv = sim.run(&cc).unwrap();
+    assert_eq!(
+        polypus_sim::sample_projected_runs(&cc, &sv, SHOTS, 7),
+        Err(expected)
+    );
+}

@@ -11,13 +11,14 @@
 use crate::error::BackendError;
 use crate::transpiler::{IdentityTranspiler, TranspileOptions, Transpiler};
 use crate::{
-    max_statevector_concurrency, BackendCapabilities, BoundCircuit, BudgetSource, CircuitTask,
-    InfrastructureError, InsufficientMemoryForResult, MemBudget, QuantumBackend, RunParams,
+    max_statevector_concurrency, BackendCapabilities, BatchCounts, BoundCircuit, BudgetSource,
+    CircuitTask, InfrastructureError, InsufficientMemoryForResult, MemBudget, PackedCounts,
+    QuantumBackend, RunParams,
 };
 use polypus_backend::mem_budget::{active_budget, check_fallback_ceiling, check_fits};
 use polypus_circuit::{CircuitError, ConcreteCircuit, GateInstruction, ParameterizedCircuit};
 use polypus_sim::{
-    sample_projected, AngleRef, SimError, Simulator, Statevector, StatevectorSimulator, C64,
+    sample_projected_runs, AngleRef, SimError, Simulator, Statevector, StatevectorSimulator, C64,
     MAX_CLBITS,
 };
 use rayon::prelude::*;
@@ -282,6 +283,55 @@ impl NativeStatevectorBackend {
         max_live: usize,
         epoch: u64,
     ) -> Result<HashMap<String, u64>, BackendError> {
+        self.simulate_runs(
+            source,
+            shots,
+            seed,
+            opts,
+            parallel_threshold,
+            max_live,
+            epoch,
+        )
+        .map(SampledRuns::into_text)
+    }
+
+    /// [`simulate_one`](Self::simulate_one) with integer-keyed counts, or with
+    /// its bitstrings for a circuit whose outcomes [`PackedCounts`] cannot hold.
+    fn simulate_one_compact(
+        &self,
+        source: Result<NativeSource<'_>, BackendError>,
+        shots: u32,
+        seed: u64,
+        opts: &TranspileOptions,
+        parallel_threshold: usize,
+        max_live: usize,
+        epoch: u64,
+    ) -> Result<CompactCounts, BackendError> {
+        self.simulate_runs(
+            source,
+            shots,
+            seed,
+            opts,
+            parallel_threshold,
+            max_live,
+            epoch,
+        )
+        .map(SampledRuns::into_compact)
+    }
+
+    /// The run behind [`simulate_one`](Self::simulate_one) and
+    /// [`simulate_one_compact`](Self::simulate_one_compact), which differ only in
+    /// the form they give the sampled outcomes.
+    fn simulate_runs(
+        &self,
+        source: Result<NativeSource<'_>, BackendError>,
+        shots: u32,
+        seed: u64,
+        opts: &TranspileOptions,
+        parallel_threshold: usize,
+        max_live: usize,
+        epoch: u64,
+    ) -> Result<SampledRuns, BackendError> {
         if self.cancelled_since(epoch) {
             return Err(native_run_cancelled());
         }
@@ -295,11 +345,11 @@ impl NativeStatevectorBackend {
             parallel_threshold,
             fusion: self.simulator.fusion,
         };
-        // `run_and_sample`, with a cancellation hook on the simulation and, for
-        // a dynamic circuit, at most `max_live` statevectors alive.
+        // `run_and_sample_runs`, with a cancellation hook on the simulation and,
+        // for a dynamic circuit, at most `max_live` statevectors alive.
         let mut hook = || self.cancelled_since(epoch);
-        let raw = simulator
-            .run_and_sample_within(
+        let runs = simulator
+            .run_and_sample_runs_within(
                 &source.circuit,
                 shots as usize,
                 seed,
@@ -313,7 +363,10 @@ impl NativeStatevectorBackend {
                     simulation_failed(&e)
                 }
             })?;
-        Ok(format_counts(&source.circuit, source.declared_clbits, raw))
+        Ok(SampledRuns {
+            width: counts_width(&source.circuit, source.declared_clbits),
+            runs,
+        })
     }
 
     /// Refuse, before anything is allocated, a circuit whose statevector cannot
@@ -387,9 +440,9 @@ impl NativeStatevectorBackend {
                 }
                 let seed = circuit_seed(self.base_seed, start.wrapping_add(i as u64));
                 let mut hook = || self.cancelled_since(epoch);
-                let raw = self
+                let runs = self
                     .simulator
-                    .run_and_sample_within(
+                    .run_and_sample_runs_within(
                         concrete,
                         shots as usize,
                         seed,
@@ -403,7 +456,7 @@ impl NativeStatevectorBackend {
                             simulation_failed(&e)
                         }
                     })?;
-                Ok(format_counts(concrete, source.declared_clbits, raw))
+                Ok(format_counts(concrete, source.declared_clbits, runs))
             })
             .collect()
     }
@@ -419,14 +472,19 @@ impl NativeStatevectorBackend {
     ///
     /// `sources` are the batch's circuits as [`native_source`] reads them, so
     /// an OpenQASM program the caller already parsed is not parsed again.
-    fn run_batch_with_cap(
+    ///
+    /// `simulate` runs one circuit and gives its counts their form. The seeds, the
+    /// windows and the cancellation do not depend on it, so every form holds the
+    /// same counts.
+    fn run_batch_as<T: Send>(
         &self,
         sources: Vec<Result<NativeSource<'_>, BackendError>>,
         config: &RunParams,
         cap: usize,
         max_live: usize,
         epoch: u64,
-    ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        simulate: SimulateCircuit<T>,
+    ) -> Result<Vec<T>, BackendError> {
         // Tuning travels as an argument; the strategy is the injected field.
         let opts = TranspileOptions {
             level: config.opt_level,
@@ -445,7 +503,16 @@ impl NativeStatevectorBackend {
         // the previous behaviour (rayon already bounds in-flight tasks to the pool).
         if cap >= threads || cap >= len {
             let pt = self.gate_parallel_threshold(len, threads);
-            return self.simulate_window(sources, config.shots, &opts, start, pt, max_live, epoch);
+            return self.simulate_window(
+                sources,
+                config.shots,
+                &opts,
+                start,
+                pt,
+                max_live,
+                epoch,
+                simulate,
+            );
         }
 
         // Budget-throttled path: process the batch in windows of `cap` so at most
@@ -471,6 +538,7 @@ impl NativeStatevectorBackend {
                 pt,
                 max_live,
                 epoch,
+                simulate,
             )?;
             out.extend(block);
             offset = end;
@@ -481,9 +549,9 @@ impl NativeStatevectorBackend {
     /// Simulate one window in parallel ACROSS circuits, seeding circuit `i` of the
     /// window with `circuit_seed(base_seed, global_start + i)`. A DE generation submits its
     /// whole population this way — the embarrassingly-parallel population axis.
-    /// `simulate_one` is pure Rust (no GIL) and `&self`-only; rayon's indexed
+    /// `simulate` is pure Rust (no GIL) and `&self`-only; rayon's indexed
     /// `collect` preserves order and short-circuits on the first `Err`.
-    fn simulate_window(
+    fn simulate_window<T: Send>(
         &self,
         window: Vec<Result<NativeSource<'_>, BackendError>>,
         shots: u32,
@@ -492,13 +560,15 @@ impl NativeStatevectorBackend {
         parallel_threshold: usize,
         max_live: usize,
         epoch: u64,
-    ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        simulate: SimulateCircuit<T>,
+    ) -> Result<Vec<T>, BackendError> {
         window
             .into_par_iter()
             .enumerate()
             .map(|(i, source)| {
                 let seed = circuit_seed(self.base_seed, global_start.wrapping_add(i as u64));
-                self.simulate_one(
+                simulate(
+                    self,
                     source,
                     shots,
                     seed,
@@ -731,7 +801,7 @@ impl NativeStatevectorBackend {
 
     /// [`run_exact_reading`](Self::run_exact_reading) holding at most
     /// `plan.cap` statevectors of `plan.widest` qubits at once: the windowing
-    /// of [`run_batch_with_cap`](Self::run_batch_with_cap) without the seeds.
+    /// of [`run_batch_as`](Self::run_batch_as) without the seeds.
     /// A pure resource bound, so a result is the same for every cap. Also
     /// says whether the batch had to drop to one circuit at a time.
     ///
@@ -2135,9 +2205,13 @@ fn factor_read(circuits: &[ReadCircuit<'_>], shots: u32) -> usize {
 fn format_counts(
     concrete: &ConcreteCircuit,
     declared_clbits: Option<usize>,
-    raw: HashMap<usize, u64>,
+    raw: impl IntoIterator<Item = (usize, u64)>,
 ) -> HashMap<String, u64> {
-    let width = counts_width(concrete, declared_clbits);
+    text_counts(counts_width(concrete, declared_clbits), raw)
+}
+
+/// Sampled outcomes as bitstrings of `width` characters.
+fn text_counts(width: usize, raw: impl IntoIterator<Item = (usize, u64)>) -> HashMap<String, u64> {
     raw.into_iter()
         .map(|(state, count)| (bitstring(state, width), count))
         .collect()
@@ -2178,12 +2252,74 @@ fn bitstring(state: usize, width: usize) -> String {
         .collect()
 }
 
-impl QuantumBackend for NativeStatevectorBackend {
-    fn run_circuits(
+/// How a batch runs one of its circuits: [`NativeStatevectorBackend::simulate_one`]
+/// or [`NativeStatevectorBackend::simulate_one_compact`].
+type SimulateCircuit<T> = for<'a, 'b> fn(
+    &'a NativeStatevectorBackend,
+    Result<NativeSource<'b>, BackendError>,
+    u32,
+    u64,
+    &'a TranspileOptions,
+    usize,
+    usize,
+    u64,
+) -> Result<T, BackendError>;
+
+/// One circuit's counts with integer keys, or with bitstrings (`Err`) when
+/// [`PackedCounts`] cannot hold them. Not an error: the other form.
+type CompactCounts = Result<PackedCounts, HashMap<String, u64>>;
+
+/// One circuit's sampled outcomes, before they take either form of counts.
+struct SampledRuns {
+    /// The width its counts are keyed at ([`counts_width`]).
+    width: usize,
+    /// Each outcome once with its count, in ascending order.
+    runs: Vec<(usize, u64)>,
+}
+
+impl SampledRuns {
+    fn into_text(self) -> HashMap<String, u64> {
+        text_counts(self.width, self.runs)
+    }
+
+    /// The integers as they were sampled. Bitstrings only for a circuit of no
+    /// width (no qubit to measure): [`check_counts_width`] and the qubit ceiling
+    /// keep every other within 64 bits.
+    fn into_compact(self) -> CompactCounts {
+        let entries = self
+            .runs
+            .iter()
+            .map(|&(outcome, count)| (outcome as u64, count))
+            .collect();
+        PackedCounts::new(self.width, entries).map_err(|_| self.into_text())
+    }
+}
+
+/// A batch's counts in one form: packed if every circuit's are, as text
+/// otherwise.
+fn one_form(circuits: Vec<CompactCounts>) -> BatchCounts {
+    if circuits.iter().all(Result::is_ok) {
+        BatchCounts::Packed(circuits.into_iter().flatten().collect())
+    } else {
+        BatchCounts::Text(
+            circuits
+                .into_iter()
+                .map(|counts| counts.map_or_else(|text| text, |packed| packed.to_bitstrings()))
+                .collect(),
+        )
+    }
+}
+
+impl NativeStatevectorBackend {
+    /// The batch of [`run_circuits`](QuantumBackend::run_circuits) and
+    /// [`run_circuits_compact`](QuantumBackend::run_circuits_compact), each
+    /// circuit run by `simulate`.
+    fn run_circuits_as<T: Send>(
         &self,
         qcs: &[BoundCircuit],
         config: &RunParams,
-    ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        simulate: SimulateCircuit<T>,
+    ) -> Result<Vec<T>, BackendError> {
         // Read the cancellation epoch first, so a `cancel` from here on stops
         // this call.
         let epoch = self.cancel_epoch();
@@ -2194,7 +2330,7 @@ impl QuantumBackend for NativeStatevectorBackend {
         // the real cost of a population batch is the concurrent statevectors
         // (`2^n * 16` bytes each), not the cheap `BoundCircuit` list, so cap how
         // many run at once by the batch's widest circuit. This is a pure resource
-        // bound — counts are unchanged (see `run_batch_with_cap`). A widest circuit
+        // bound — counts are unchanged (see `run_batch_as`). A widest circuit
         // that cannot fit even alone is refused before any window starts.
         //
         // A dynamic circuit (ADR 0011) holds up to `statevectors_per_circuit`
@@ -2207,7 +2343,37 @@ impl QuantumBackend for NativeStatevectorBackend {
         let allowance = self.check_memory(widest, factor)?;
         let cap = max_statevector_concurrency(widest, rayon::current_num_threads(), factor);
         let sources = circuits.into_iter().map(|circuit| circuit.source).collect();
-        self.run_batch_with_cap(sources, config, cap, engine_max_live(allowance), epoch)
+        self.run_batch_as(
+            sources,
+            config,
+            cap,
+            engine_max_live(allowance),
+            epoch,
+            simulate,
+        )
+    }
+}
+
+impl QuantumBackend for NativeStatevectorBackend {
+    fn run_circuits(
+        &self,
+        qcs: &[BoundCircuit],
+        config: &RunParams,
+    ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+        self.run_circuits_as(qcs, config, Self::simulate_one)
+    }
+
+    /// The same batch as [`run_circuits`](Self::run_circuits), from the same
+    /// block of seeds, with the outcomes left as the integers they are sampled
+    /// as. As bitstrings only if a circuit has no qubits, whose empty outcome no
+    /// integer key stands for.
+    fn run_circuits_compact(
+        &self,
+        qcs: &[BoundCircuit],
+        config: &RunParams,
+    ) -> Result<BatchCounts, BackendError> {
+        self.run_circuits_as(qcs, config, Self::simulate_one_compact)
+            .map(one_form)
     }
 
     /// Report the wave size the planner should use for this batch, derived from
@@ -2228,7 +2394,7 @@ impl QuantumBackend for NativeStatevectorBackend {
     /// *one* call, so exposing the cap lets the planner run those windows as waves
     /// with a `py.check_signals()` between them (issue #147). When the batch fits,
     /// the cap is reported as unbounded so it stays a single wave — matching
-    /// `run_batch_with_cap`'s fast path; the backend still parallelises internally
+    /// `run_batch_as`'s fast path; the backend still parallelises internally
     /// up to the thread count. See `wave_concurrency`
     /// for why the fit test uses the pure memory limit rather than a thread-count
     /// gate (which would degenerate on a single-core host, issue #147's 1-thread
@@ -2272,8 +2438,8 @@ impl QuantumBackend for NativeStatevectorBackend {
     /// Reproducibility is preserved exactly (contract C-7): the per-batch seeds
     /// come from the *same* contiguous-block scheme `run_circuits` uses
     /// (`counter.fetch_add` + the SplitMix64 per-circuit seed), and
-    /// [`sample_projected`] with a given seed yields byte-identical counts to a
-    /// full `run_and_sample`. Shot conservation is preserved too (contract
+    /// [`sample_projected_runs`] with a given seed yields byte-identical counts
+    /// to a full `run_and_sample_runs`. Shot conservation is preserved too (contract
     /// C-3): a zero-shot batch samples nothing and returns an empty map.
     ///
     /// A dynamic circuit (ADR 0011) has no single final state to share: each
@@ -2321,16 +2487,20 @@ impl QuantumBackend for NativeStatevectorBackend {
             .enumerate()
             .map(|(i, &shots)| {
                 let seed = circuit_seed(self.base_seed, start.wrapping_add(i as u64));
-                let raw = sample_projected(concrete, &sv, shots as usize, seed).map_err(|e| {
-                    log::error!("native statevector sampling failed: {e}");
-                    BackendError::NativeCircuit(format!("native statevector sampling failed: {e}"))
-                })?;
+                let raw =
+                    sample_projected_runs(concrete, &sv, shots as usize, seed).map_err(|e| {
+                        log::error!("native statevector sampling failed: {e}");
+                        BackendError::NativeCircuit(format!(
+                            "native statevector sampling failed: {e}"
+                        ))
+                    })?;
                 Ok(format_counts(concrete, source.declared_clbits, raw))
             })
             .collect()
     }
 
     /// Stop the sampled calls in flight ([`run_circuits`](Self::run_circuits),
+    /// [`run_circuits_compact`](Self::run_circuits_compact),
     /// [`run_shots_distributed`](Self::run_shots_distributed)): each simulation
     /// stops at its next checkpoint (the simulator checks between gates, at
     /// most once per 25 ms, so a short one finishes first), circuits not yet
@@ -5502,6 +5672,20 @@ mod tests {
         BoundCircuit::Native(ConcreteCircuit::new_unchecked(N, gates))
     }
 
+    impl NativeStatevectorBackend {
+        /// `run_batch_as` with the counts as `run_circuits` returns them.
+        fn run_batch_with_cap(
+            &self,
+            sources: Vec<Result<NativeSource<'_>, BackendError>>,
+            config: &RunParams,
+            cap: usize,
+            max_live: usize,
+            epoch: u64,
+        ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+            self.run_batch_as(sources, config, cap, max_live, epoch, Self::simulate_one)
+        }
+    }
+
     /// The batch's circuits as `run_circuits` hands them to
     /// `run_batch_with_cap`.
     fn sources(qcs: &[BoundCircuit]) -> Vec<Result<NativeSource<'_>, BackendError>> {
@@ -5572,6 +5756,215 @@ mod tests {
             Err(other) => panic!("{path}: expected Aborted, got {other:?}"),
             Ok(_) => panic!("{path}: expected Aborted, got counts"),
         }
+    }
+
+    /// Circuits whose counts differ in width and in how their outcomes fall:
+    /// every qubit measured, some of them into crossed bits of a wider
+    /// register, none, OpenQASM text with a declared register, and a dynamic
+    /// circuit (ADR 0011), which the branch engine runs.
+    fn varied_batch(n: usize) -> Vec<BoundCircuit> {
+        let crossed = ParameterizedCircuit::new(3)
+            .h(0)
+            .h(1)
+            .h(2)
+            .measure(0, 4)
+            .measure(2, 1)
+            .assign_parameters(&[])
+            .unwrap();
+        let unmeasured = ParameterizedCircuit::new(4)
+            .h(0)
+            .h(1)
+            .h(2)
+            .h(3)
+            .assign_parameters(&[])
+            .unwrap();
+        let declared = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\ncreg c[6];\n\
+                        h q[0];\nh q[1];\nmeasure q[0] -> c[3];\nmeasure q[1] -> c[0];\n";
+        (0..n)
+            .map(|i| match i % 5 {
+                0 => BoundCircuit::Native(uniform3()),
+                1 => BoundCircuit::Native(crossed.clone()),
+                2 => BoundCircuit::Native(unmeasured.clone()),
+                3 => BoundCircuit::Qasm2(declared.to_string()),
+                _ => BoundCircuit::Native(branching()),
+            })
+            .collect()
+    }
+
+    /// A dynamic circuit whose branches split at each of its three rounds, with
+    /// feedforward and a reset between them, and whose last measurements are
+    /// sampled at each branch's leaf. Seven classical bits.
+    fn branching() -> ConcreteCircuit {
+        let mut circuit = ParameterizedCircuit::new(3);
+        for round in 0..3 {
+            circuit = circuit
+                .ry(0, 0.7 + 0.5 * round as f64)
+                .measure(0, round)
+                .if_bit(round, GateInstruction::X(1))
+                .h(2)
+                .cx(2, 1)
+                .measure(1, 3 + round)
+                .reset(1);
+        }
+        let circuit = circuit.h(2).measure(2, 6).assign_parameters(&[]).unwrap();
+        assert!(circuit.is_dynamic());
+        circuit
+    }
+
+    fn packed(batch: BatchCounts) -> Vec<PackedCounts> {
+        match batch {
+            BatchCounts::Packed(counts) => counts,
+            BatchCounts::Text(counts) => panic!("expected packed counts, got {counts:?}"),
+        }
+    }
+
+    /// C-7 in both forms (#429): two backends of one seed give the same counts
+    /// through `run_circuits` and `run_circuits_compact`, call after call, and
+    /// whatever the memory window or the branches a dynamic circuit may store.
+    #[test]
+    fn compact_counts_are_the_counts_of_run_circuits() {
+        let params = sampled_params(200);
+        let batch = varied_batch(rayon::current_num_threads() + 7);
+        let (text, compact) = (
+            NativeStatevectorBackend::new(2024),
+            NativeStatevectorBackend::new(2024),
+        );
+        for call in 0..3 {
+            let expected = text.run_circuits(&batch, &params).unwrap();
+            let counts = packed(compact.run_circuits_compact(&batch, &params).unwrap());
+            assert_eq!(
+                counts
+                    .iter()
+                    .map(PackedCounts::width)
+                    .take(5)
+                    .collect::<Vec<_>>(),
+                [3, 5, 4, 6, 7]
+            );
+            assert_eq!(
+                BatchCounts::Packed(counts).into_text(),
+                expected,
+                "call {call}"
+            );
+        }
+        // The seeds move on alike whichever method drew them.
+        assert_eq!(
+            text.run_circuits_compact(&batch, &params)
+                .unwrap()
+                .into_text(),
+            compact.run_circuits(&batch, &params).unwrap()
+        );
+
+        let full = NativeStatevectorBackend::new(7)
+            .run_circuits(&batch, &params)
+            .unwrap();
+        for cap in [1, 2, batch.len() - 1, usize::MAX] {
+            for max_live in [1, 2, usize::MAX] {
+                let windows = NativeStatevectorBackend::new(7)
+                    .run_batch_as(
+                        sources(&batch),
+                        &params,
+                        cap,
+                        max_live,
+                        0,
+                        NativeStatevectorBackend::simulate_one_compact,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    one_form(windows).into_text(),
+                    full,
+                    "cap {cap}, max_live {max_live}"
+                );
+            }
+        }
+    }
+
+    /// The widest register: bit 63 of the key, and no overflow on the way.
+    #[test]
+    fn a_64_bit_register_is_packed() {
+        let circuit = ParameterizedCircuit::new(1)
+            .x(0)
+            .measure(0, 63)
+            .assign_parameters(&[])
+            .unwrap();
+        let counts = NativeStatevectorBackend::new(1)
+            .run_circuits_compact(&[BoundCircuit::Native(circuit)], &sampled_params(9))
+            .unwrap();
+        let counts = packed(counts);
+        assert_eq!(counts[0].width(), 64);
+        assert_eq!(counts[0].entries(), [(1 << 63, 9)]);
+    }
+
+    /// A circuit of no qubits measures the empty outcome, which integer keys
+    /// cannot hold: the whole batch comes back as text, so a run ends in the
+    /// error it always did.
+    #[test]
+    fn a_batch_with_a_circuit_of_no_qubits_comes_back_as_text() {
+        use crate::{CancelToken, Planner, SequentialPlanner};
+        let nothing = ParameterizedCircuit::new(0).assign_parameters(&[]).unwrap();
+        let batch = [BoundCircuit::Native(bell()), BoundCircuit::Native(nothing)];
+        let params = sampled_params(16);
+        let expected = NativeStatevectorBackend::new(5)
+            .run_circuits(&batch, &params)
+            .unwrap();
+        assert_eq!(expected[1], HashMap::from([(String::new(), 16)]));
+        assert_eq!(
+            NativeStatevectorBackend::new(5)
+                .run_circuits_compact(&batch, &params)
+                .unwrap(),
+            BatchCounts::Text(expected)
+        );
+
+        let tasks: Vec<CircuitTask<'_>> = batch
+            .iter()
+            .map(|circuit| CircuitTask { circuit, shots: 16 })
+            .collect();
+        let backend = NativeStatevectorBackend::new(5);
+        let result =
+            SequentialPlanner.execute_compact(&backend, &tasks, &params, &CancelToken::default());
+        match result {
+            Err(InfrastructureError::Backend(BackendError::InvalidResults(message))) => assert_eq!(
+                message,
+                "counts for circuit 1 contain a non-bitstring key \"\" (expected a string of 0/1 \
+                 outcomes)"
+            ),
+            other => panic!("expected InvalidResults, got {other:?}"),
+        }
+    }
+
+    /// The errors of a circuit that cannot run are those of `run_circuits`.
+    #[test]
+    fn compact_runs_fail_as_run_circuits_does() {
+        let wide = ParameterizedCircuit::new(1)
+            .x(0)
+            .measure(0, 64)
+            .assign_parameters(&[])
+            .unwrap();
+        let batch = [BoundCircuit::Native(bell()), BoundCircuit::Native(wide)];
+        let backend = NativeStatevectorBackend::new(5);
+        let expected = backend
+            .run_circuits(&batch, &sampled_params(4))
+            .unwrap_err();
+        let compact = backend
+            .run_circuits_compact(&batch, &sampled_params(4))
+            .unwrap_err();
+        assert!(
+            matches!(&compact, BackendError::NativeCircuit(m) if m.contains("65 bits wide")),
+            "{compact:?}"
+        );
+        assert_eq!(compact.to_string(), expected.to_string());
+    }
+
+    /// `cancel()` stops a compact call in flight as it does the others.
+    #[test]
+    fn cancel_stops_a_compact_call_in_flight() {
+        let backend = NativeStatevectorBackend::new(1);
+        let circuit = long_nan_circuit();
+        assert_aborted(
+            cancelled_after_100ms(&backend, || {
+                backend.run_circuits_compact(&[circuit.duplicate()], &sampled_params(8))
+            }),
+            "run_circuits_compact",
+        );
     }
 
     /// Criterion 3: `cancel()` from another thread stops `run_circuits` (one

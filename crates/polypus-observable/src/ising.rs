@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::bound::check_weight_bound_of;
-use crate::{CostObservable, ObservableError, QuboObservable};
+use crate::{CostObservable, ObservableError, PackedCounts, QuboObservable};
 
 /// An Ising cost `f(s) = Σ_i fields[i]·z_i + Σ_(i,j) J·z_i·z_j + constant`,
 /// multiplied by `scale`, with spins `z_i = 1 - 2·x_i ∈ {+1, -1}` (so bit
@@ -181,11 +181,16 @@ impl CostObservable for IsingObservable {
     ) -> Result<Vec<f64>, ObservableError> {
         self.qubo.expectation_batch(counts)
     }
+
+    fn expectation_packed(&self, counts: &[PackedCounts]) -> Result<Vec<f64>, ObservableError> {
+        self.qubo.expectation_packed(counts)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packed::test_support::assert_every_form_agrees;
     use crate::MAX_WEIGHT_BOUND;
 
     fn counts(pairs: &[(&str, u64)]) -> HashMap<String, u64> {
@@ -685,5 +690,26 @@ mod tests {
             "coupling coefficient for (0,1) = 1e308 is too large: its expanded QUBO \
              coefficient 4J overflows f64, so the expanded QUBO cannot be built"
         );
+    }
+
+    #[test]
+    fn packed_and_text_counts_give_the_same_bits() {
+        let obs = IsingObservable::new(
+            4,
+            (0..4).map(|i| (i, 0.1 + 0.37 * i as f64)).collect(),
+            vec![(0, 1, -0.7), (3, 1, 1.3), (2, 0, 0.9)],
+            0.3,
+            -1.1,
+        )
+        .unwrap();
+        for width in [4, 7, 64] {
+            // The observable has no text path of its own: counts of two widths
+            // take its QUBO's.
+            assert_every_form_agrees(&obs, width, |c| {
+                let mut unpackable = c.clone();
+                unpackable.insert("0".repeat(width + 1), 0);
+                Ok(obs.expectation_batch(&[unpackable])?[0])
+            });
+        }
     }
 }

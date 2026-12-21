@@ -4,8 +4,9 @@ use crate::{
 };
 use polypus_circuit::ConcreteCircuit;
 use polypus_infrastructure::{
-    AdjointTask, BackendError, BoundCircuit, CancelToken, CircuitTask, Counts, InfrastructureError,
-    NativeStatevectorBackend, Planner, QiskitCircuit, QuantumBackend, RunParams,
+    AdjointTask, BackendError, BatchCounts, BoundCircuit, CancelToken, CircuitTask, Counts,
+    InfrastructureError, NativeStatevectorBackend, Planner, QiskitCircuit, QuantumBackend,
+    RunParams,
 };
 use polypus_optimizers::GradientOracle;
 use polypus_orchestration::{OracleFactory, Oracles, Resources};
@@ -135,10 +136,11 @@ pub enum QmlObjective {
 ///
 /// # Supervised evaluation
 ///
-/// With labels, the circuits run through [`Planner::execute`] and the oracle pairs
-/// the counts with the labels itself: the window is candidate-major, so circuit `i`
-/// belongs to sample `i % n_train`. The planner's reducer is position-free by
-/// contract and cannot do this pairing. The unsupervised path calls
+/// With labels, the circuits run through [`Planner::execute_compact`] (the native
+/// model through [`Planner::execute`]) and the oracle pairs the counts with the
+/// labels itself: the window is candidate-major, so circuit `i` belongs to sample
+/// `i % n_train`. The planner's reducer is position-free by contract and cannot do
+/// this pairing. The unsupervised path calls
 /// [`Planner::evaluate`] as before.
 ///
 /// The oracle owns only the *what*: bind the candidates, submit the tasks, reduce
@@ -663,9 +665,12 @@ impl QmlOracle {
             )?),
             QmlObjective::Supervised { objective, .. } => {
                 // Execute only; the pairing happens here, where the layout is known.
-                let counts =
-                    self.planner
-                        .execute(self.backend.as_ref(), tasks, config, &self.cancel)?;
+                let counts = self.planner.execute_compact(
+                    self.backend.as_ref(),
+                    tasks,
+                    config,
+                    &self.cancel,
+                )?;
                 // `labels` holds one label per selected circuit, so cycling pairs
                 // task `i` with `labels[i % n_train]`.
                 let window_labels: Vec<Label> = labels
@@ -674,7 +679,12 @@ impl QmlOracle {
                     .cycle()
                     .take(n_candidates * n_train)
                     .collect();
-                let scores = objective.score_batch(&counts, &window_labels)?;
+                let scores = match &counts {
+                    BatchCounts::Packed(counts) => {
+                        objective.score_packed(counts, &window_labels)?
+                    }
+                    BatchCounts::Text(counts) => objective.score_batch(counts, &window_labels)?,
+                };
                 // Checked per sample so the error names the `x_train` row (typically
                 // a `log(0)`).
                 if let Some((index, &value)) =
@@ -986,7 +996,9 @@ impl EvaluationOracle for FullDataset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polypus_infrastructure::{BackendCapabilities, BackendError, OptLevel, SequentialPlanner};
+    use polypus_infrastructure::{
+        BackendCapabilities, BackendError, OptLevel, PackedCounts, SequentialPlanner,
+    };
     use polypus_observable::ObservableError;
     use pyo3::types::PyModule;
     use std::collections::HashMap;
@@ -1496,6 +1508,79 @@ class Bound:
                 "windowing must not change the supervised means"
             );
         }
+    }
+
+    /// The same pairing when the backend answers with integer keys (#429): the
+    /// objective is given them as they are, each circuit still meets its own
+    /// sample's label, and the means are those of the bitstrings.
+    #[test]
+    fn a_supervised_run_hands_its_objective_the_packed_counts() {
+        /// The positional mock, answering `run_circuits_compact` with packed
+        /// counts.
+        struct PackedMock(MockBackend);
+        impl QuantumBackend for PackedMock {
+            fn run_circuits(
+                &self,
+                qcs: &[BoundCircuit],
+                config: &RunParams,
+            ) -> Result<Vec<Counts>, BackendError> {
+                self.0.run_circuits(qcs, config)
+            }
+            fn run_circuits_compact(
+                &self,
+                qcs: &[BoundCircuit],
+                config: &RunParams,
+            ) -> Result<BatchCounts, BackendError> {
+                let counts = self.0.run_circuits(qcs, config)?;
+                Ok(BatchCounts::Packed(
+                    counts
+                        .iter()
+                        .map(|c| PackedCounts::from_bitstrings(c).expect("one-bit keys"))
+                        .collect(),
+                ))
+            }
+        }
+        /// Scores packed counts as [`RecordingObjective`] scores maps, and takes
+        /// no maps.
+        struct PackedObjective(RecordingObjective);
+        impl SupervisedObjective for PackedObjective {
+            fn score_batch(
+                &self,
+                _counts: &[Counts],
+                _labels: &[Label],
+            ) -> Result<Vec<f64>, EvaluationError> {
+                panic!("given bitstrings")
+            }
+            fn score_packed(
+                &self,
+                counts: &[PackedCounts],
+                labels: &[Label],
+            ) -> Result<Vec<f64>, EvaluationError> {
+                let maps: Vec<Counts> = counts.iter().map(PackedCounts::to_bitstrings).collect();
+                self.0.score_batch(&maps, labels)
+            }
+        }
+        const LABELS: [i64; 3] = [3, 1, 4];
+        let stub = Stub::new();
+        let objective = Arc::new(PackedObjective(RecordingObjective::new()));
+        let mut oracle = with_objective(
+            oracle(&stub, LABELS.len(), Arc::new(MockBackend::positional()), 64),
+            QmlObjective::Supervised {
+                objective: objective.clone(),
+                labels: LABELS.iter().map(|&l| Label::Class(l)).collect(),
+            },
+        );
+        oracle.backend = Arc::new(PackedMock(MockBackend::positional()));
+        let means = oracle
+            .try_evaluate_windowed(&candidates(2), 1, 64, &oracle.config)
+            .expect("a healthy supervised evaluation succeeds");
+        // Candidate 0 is circuits 0-2 and candidate 1 circuits 3-5: their mean
+        // index, 1 and 4, plus 1000 times the mean label, 8/3.
+        assert_eq!(means, [(3.0 + 8000.0) / 3.0, (12.0 + 8000.0) / 3.0]);
+        assert_eq!(
+            objective.0.seen(),
+            [(0, 3), (1, 1), (2, 4), (3, 3), (4, 1), (5, 4)]
+        );
     }
 
     #[test]

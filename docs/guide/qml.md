@@ -60,7 +60,7 @@ With `y_train`, `expectation_function` takes one of three forms:
 | `expectation_function` | Scores each sample by |
 |---|---|
 | `f(bitstring, label) -> float` | the count-weighted mean of `f` over its shots; `f` runs once per distinct `(label, bitstring)` of each batch |
-| `polypus.CachedCost(f)` | the same, memoised across generations (`f` must be pure) |
+| `polypus.CachedCost(f)` | the same, memoised across generations (`f` must be pure), in a memo of at most 2^20 `(label, bitstring)` pairs that is emptied when full |
 | `polypus.SampleCost(g)` | `g(counts, label) -> float` on its whole `{bitstring: count}` dict, for losses that are not linear in the outcome probabilities |
 
 For example, a `polypus.SampleCost` can maximise the log-likelihood, i.e. minimise the cross-entropy:

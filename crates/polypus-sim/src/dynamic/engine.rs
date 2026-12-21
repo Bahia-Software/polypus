@@ -158,8 +158,9 @@ struct Engine<'a, 'c> {
 }
 
 /// Sample `shots` shots of the dynamic `circuit` seeded by `seed`, keeping at
-/// most `max_live` statevectors alive (at least one). Keys follow the
-/// terminal sampler's rules (C-3).
+/// most `max_live` statevectors alive (at least one). Each observed value
+/// comes once with its count, in ascending order; keys follow the terminal
+/// sampler's rules (C-3).
 ///
 /// # Errors
 ///
@@ -174,8 +175,11 @@ pub(crate) fn run_dynamic(
     seed: u64,
     cancel: Option<&mut dyn FnMut() -> bool>,
     max_live: usize,
-) -> Result<HashMap<usize, u64>, SimError> {
-    run(sim, circuit, shots, seed, cancel, max_live).map(|engine| engine.counts)
+) -> Result<Vec<(usize, u64)>, SimError> {
+    let counts = run(sim, circuit, shots, seed, cancel, max_live)?.counts;
+    let mut runs: Vec<(usize, u64)> = counts.into_iter().collect();
+    runs.sort_unstable_by_key(|&(key, _)| key);
+    Ok(runs)
 }
 
 #[cfg(test)]
@@ -386,11 +390,13 @@ impl Engine<'_, '_> {
     fn leaf(&mut self, b: &Branch, sv: &Statevector) {
         let mut rng = SplitMix64::new(leaf_key(b.key));
         let leaf_counts = if !self.measures {
-            sv.sample(b.shots, &mut rng)
+            sv.sample_runs(b.shots, &mut rng)
         } else if self.plan.deferred.is_empty() {
-            HashMap::from([(b.bits, b.shots as u64)])
+            vec![(b.bits, b.shots as u64)]
         } else {
-            project(sv.sample(b.shots, &mut rng), &self.plan.deferred, b.bits)
+            let mut runs = sv.sample_runs(b.shots, &mut rng);
+            project(&mut runs, &self.plan.deferred, b.bits);
+            runs
         };
         for (key, n) in leaf_counts {
             *self.counts.entry(key).or_insert(0) += n;
