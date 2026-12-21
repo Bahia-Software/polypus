@@ -225,6 +225,18 @@ def main() -> None:
     if slow is not None and os.path.exists(slow):
         # Test-only hook: start slowly (before the handshake) while the file exists.
         time.sleep(2)
+    pid_log = os.environ.get("WORKER_PID_LOG")
+    if pid_log is not None:
+        # Test-only hook: one line per worker started, with its pid.
+        with open(pid_log, "a") as fh:
+            fh.write(f"{os.getpid()}\n")
+    gate = os.environ.get("WORKER_START_GATE_FILE")
+    if gate is not None:
+        # Test-only hook: hold the handshake while the file exists (30 s at most),
+        # so a test can have two replacements starting at once.
+        deadline = time.monotonic() + 30
+        while os.path.exists(gate) and time.monotonic() < deadline:
+            time.sleep(0.01)
     _log("started")
     while True:
         req = _read_frame(stdin)

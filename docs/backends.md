@@ -579,7 +579,8 @@ working directory at that moment. The calls keep their seed numbering across the
 replacement (contract C-7), a cancel that arrives while the replacement starts
 aborts the call, and a closed backend starts no worker (its calls fail with "the
 backend is closed"). `SubprocessBackend::worker_pid` returns the current worker's
-pid.
+pid, or `0` from the moment the bridge finds the worker dead until a replacement
+takes its place; a cancel in that time signals no process.
 
 ### Orphans, and the `PR_SET_PDEATHSIG` caveat
 
