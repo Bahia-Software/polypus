@@ -133,6 +133,10 @@ def execute_circuits(circuits, shots, seed):
     return out
 
 
+# Run requests this worker has received (test hook WORKER_CRASH_ONCE_AFTER_RUNS).
+_RUNS = 0
+
+
 def _first_time(marker):
     """True, creating `marker`, when `marker` is set and does not exist yet."""
     if marker is None:
@@ -145,8 +149,9 @@ def _first_time(marker):
 
 
 def _run(req, stdout):
-    global _ABORT
+    global _ABORT, _RUNS
     _ABORT = False
+    _RUNS += 1
     # --- test-only hooks, gated behind env vars (harmless in production) ---
     crash_after = os.environ.get("WORKER_CRASH_AFTER_MS")
     if crash_after is not None:
@@ -163,7 +168,9 @@ def _run(req, stdout):
     # After the seed log, so a failed call still logs its seed. The
     # *_ONCE_FILE hooks fire only while their marker file does not exist,
     # creating it, so a replacement worker started by the bridge runs normally.
-    if _first_time(os.environ.get("WORKER_CRASH_ONCE_FILE")):
+    # WORKER_CRASH_ONCE_AFTER_RUNS=N lets the first N runs of each worker through.
+    crash_skip = int(os.environ.get("WORKER_CRASH_ONCE_AFTER_RUNS", "0"))
+    if _RUNS > crash_skip and _first_time(os.environ.get("WORKER_CRASH_ONCE_FILE")):
         _log("self-crashing once (os._exit) for the respawn test")
         os._exit(137)
     if _first_time(os.environ.get("WORKER_HANG_ONCE_FILE")):

@@ -164,6 +164,11 @@ impl CancelToken {
     }
 }
 
+/// How many times a planner makes a wave's call again after it failed with
+/// [`BackendError::Unresponsive`], on a backend that is
+/// [`retry_safe`](QuantumBackend::retry_safe).
+pub const MAX_UNRESPONSIVE_RETRIES: u32 = 2;
+
 /// How often the calling thread polls the token while a watched wave runs: the
 /// simulator's own floor between two calls of its cancellation hook, so an
 /// interrupt is acted on within about a frame.
@@ -172,6 +177,12 @@ const WAVE_WATCH_INTERVAL: Duration = Duration::from_millis(25);
 /// Make one wave's backend `call`, the wave of `tasks`, and map its error the
 /// way every planner does: a backend error while the token is cancelled is the
 /// cancellation, anything else is the backend's failure.
+///
+/// A call that fails with [`BackendError::Unresponsive`] on a
+/// [`retry_safe`](QuantumBackend::retry_safe) backend is made again, up to
+/// [`MAX_UNRESPONSIVE_RETRIES`] times, each logged as a `warn`, unless the
+/// token is cancelled by then or a pending interrupt is seen, which ends the
+/// run as between two waves.
 ///
 /// When the wave is watched ([`CancelToken::watches_mid_wave`]), `call` runs on a
 /// scoped thread while this thread polls the token every
@@ -183,6 +194,37 @@ const WAVE_WATCH_INTERVAL: Duration = Duration::from_millis(25);
 /// again. The thread is joined before this returns, whatever the outcome, and
 /// a panic in `call` is resumed here unchanged.
 fn run_wave<T: Send>(
+    backend: &dyn QuantumBackend,
+    tasks: &[CircuitTask<'_>],
+    cancel: &CancelToken,
+    call: &(dyn Fn() -> Result<T, BackendError> + Sync),
+) -> Result<T, InfrastructureError> {
+    let mut retries = 0;
+    loop {
+        match wave_once(backend, tasks, cancel, call) {
+            Err(InfrastructureError::Backend(e @ BackendError::Unresponsive(_)))
+                if retries < MAX_UNRESPONSIVE_RETRIES && backend.retry_safe() =>
+            {
+                // A retry is a new call: like any wave, it does not start once
+                // the run is cancelled or interrupted (a Ctrl+C may have caused
+                // the failure).
+                if cancel.is_cancelled() {
+                    return Err(InfrastructureError::Cancelled);
+                }
+                cancel.poll_interrupt()?;
+                retries += 1;
+                log::warn!(
+                    "{e}; calling the backend again (retry {retries} of \
+                     {MAX_UNRESPONSIVE_RETRIES})"
+                );
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// One attempt of [`run_wave`]'s call, with its error mapped.
+fn wave_once<T: Send>(
     backend: &dyn QuantumBackend,
     tasks: &[CircuitTask<'_>],
     cancel: &CancelToken,
@@ -1150,6 +1192,260 @@ mod tests {
             .execute_replicas(&backend, &one_task(&circuit, 8), &params(8), &token)
             .unwrap_err();
         assert!(matches!(err, InfrastructureError::Cancelled), "got {err:?}");
+    }
+
+    /// A backend whose first `failures` calls fail with `error`, then succeed. It
+    /// records the thread of every call, can cancel `cancel_on_failure` as a call
+    /// fails (a cancel that came while the call was blocked), can cancel
+    /// `cancel_when_asked` when asked whether it is retry-safe (a cancel that came
+    /// after the call failed), can set `interrupt_on_failure` (a Ctrl+C that killed
+    /// the call), and asks for its waves to be watched when `watched`.
+    struct Flaky {
+        failures: usize,
+        error: fn() -> BackendError,
+        retry_safe: bool,
+        calls: Mutex<Vec<std::thread::ThreadId>>,
+        cancel_on_failure: Option<CancelToken>,
+        cancel_when_asked: Option<CancelToken>,
+        interrupt_on_failure: Option<Arc<AtomicBool>>,
+        watched: bool,
+    }
+
+    impl Flaky {
+        fn new(failures: usize, retry_safe: bool) -> Self {
+            Self {
+                failures,
+                error: || BackendError::Unresponsive("worker process ended".to_string()),
+                retry_safe,
+                calls: Mutex::new(Vec::new()),
+                cancel_on_failure: None,
+                cancel_when_asked: None,
+                interrupt_on_failure: None,
+                watched: false,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.threads().len()
+        }
+
+        fn threads(&self) -> Vec<std::thread::ThreadId> {
+            self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+
+        fn call(&self, shots: &[u32]) -> Result<Vec<Counts>, BackendError> {
+            let earlier = {
+                let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+                calls.push(std::thread::current().id());
+                calls.len() - 1
+            };
+            if earlier < self.failures {
+                if let Some(token) = &self.cancel_on_failure {
+                    token.cancel();
+                }
+                if let Some(flag) = &self.interrupt_on_failure {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                return Err((self.error)());
+            }
+            Ok(shots
+                .iter()
+                .map(|&s| HashMap::from([("0".to_string(), u64::from(s))]))
+                .collect())
+        }
+    }
+
+    impl QuantumBackend for Flaky {
+        fn run_circuits(
+            &self,
+            qcs: &[BoundCircuit],
+            params: &RunParams,
+        ) -> Result<Vec<Counts>, BackendError> {
+            self.call(&vec![params.shots; qcs.len()])
+        }
+        fn run_shots_distributed(
+            &self,
+            _qc: &BoundCircuit,
+            shot_batches: &[u32],
+            _params: &RunParams,
+        ) -> Result<Vec<Counts>, BackendError> {
+            self.call(shot_batches)
+        }
+        fn retry_safe(&self) -> bool {
+            if let Some(token) = &self.cancel_when_asked {
+                token.cancel();
+            }
+            self.retry_safe
+        }
+        fn interrupts_mid_wave(&self, _tasks: &[CircuitTask<'_>]) -> bool {
+            self.watched
+        }
+    }
+
+    /// Run `backend` through both planners on one 8-shot circuit, with a fresh
+    /// default token each time, returning each planner's result.
+    fn through_both_planners(
+        make: impl Fn() -> Flaky,
+    ) -> Vec<(Result<Vec<Counts>, InfrastructureError>, usize)> {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let tasks = one_task(&circuit, 8);
+        let token = CancelToken::default();
+        let sequential = make();
+        let distributed = make();
+        vec![
+            (
+                SequentialPlanner.execute(&sequential, &tasks, &params(8), &token),
+                sequential.calls(),
+            ),
+            (
+                ShotDistributingPlanner::new(2).execute_replicas(
+                    &distributed,
+                    &tasks,
+                    &params(8),
+                    &token,
+                ),
+                distributed.calls(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_retry_safe_backend_that_stopped_responding_is_called_again() {
+        for (result, calls) in through_both_planners(|| Flaky::new(2, true)) {
+            let counts = result.expect("the third call succeeds");
+            assert_eq!(counts.iter().map(|c| c["0"]).sum::<u64>(), 8);
+            assert_eq!(calls, 3);
+        }
+    }
+
+    #[test]
+    fn a_backend_that_stops_responding_three_times_fails_the_run() {
+        assert_eq!(MAX_UNRESPONSIVE_RETRIES, 2);
+        for (result, calls) in through_both_planners(|| Flaky::new(3, true)) {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(&err, InfrastructureError::Backend(BackendError::Unresponsive(m))
+                    if m == "worker process ended"),
+                "got {err:?}"
+            );
+            assert_eq!(calls, 3);
+        }
+    }
+
+    #[test]
+    fn a_backend_that_is_not_retry_safe_is_called_once() {
+        for (result, calls) in through_both_planners(|| Flaky::new(1, false)) {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InfrastructureError::Backend(BackendError::Unresponsive(_))
+                ),
+                "got {err:?}"
+            );
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn only_a_backend_that_stopped_responding_is_called_again() {
+        let make = || Flaky {
+            error: || BackendError::External("provider failure".into()),
+            ..Flaky::new(1, true)
+        };
+        for (result, calls) in through_both_planners(make) {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(err, InfrastructureError::Backend(BackendError::External(_))),
+                "got {err:?}"
+            );
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn a_cancel_when_the_backend_stopped_responding_is_not_retried() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let token = CancelToken::default();
+        let backend = Flaky {
+            cancel_on_failure: Some(token.clone()),
+            ..Flaky::new(1, true)
+        };
+        let err = SequentialPlanner
+            .execute(&backend, &one_task(&circuit, 8), &params(8), &token)
+            .unwrap_err();
+        assert!(matches!(err, InfrastructureError::Cancelled), "got {err:?}");
+        assert_eq!(backend.calls(), 1);
+    }
+
+    #[test]
+    fn a_cancel_after_the_backend_stopped_responding_is_not_retried() {
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let token = CancelToken::default();
+        let backend = Flaky {
+            cancel_when_asked: Some(token.clone()),
+            ..Flaky::new(1, true)
+        };
+        let err = SequentialPlanner
+            .execute(&backend, &one_task(&circuit, 8), &params(8), &token)
+            .unwrap_err();
+        assert!(matches!(err, InfrastructureError::Cancelled), "got {err:?}");
+        assert_eq!(backend.calls(), 1);
+    }
+
+    #[test]
+    fn a_watched_wave_is_retried_on_a_thread_of_its_own() {
+        struct Quiet;
+        impl Interrupt for Quiet {
+            fn poll(&self) -> Result<(), BackendError> {
+                Ok(())
+            }
+        }
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let token = CancelToken::with_interrupt(Arc::new(Quiet));
+        let backend = Flaky {
+            watched: true,
+            ..Flaky::new(2, true)
+        };
+        let counts = SequentialPlanner
+            .execute(&backend, &one_task(&circuit, 8), &params(8), &token)
+            .expect("the third call succeeds");
+        assert_eq!(counts[0]["0"], 8);
+        let threads = backend.threads();
+        assert_eq!(threads.len(), 3);
+        assert!(
+            threads.iter().all(|&t| t != std::thread::current().id()),
+            "every attempt of a watched wave runs on its own thread"
+        );
+    }
+
+    #[test]
+    fn an_interrupt_when_the_backend_stopped_responding_is_not_retried() {
+        struct CtrlC(Arc<AtomicBool>);
+        impl Interrupt for CtrlC {
+            fn poll(&self) -> Result<(), BackendError> {
+                if self.0.load(Ordering::SeqCst) {
+                    return Err(BackendError::External("simulated Ctrl+C".into()));
+                }
+                Ok(())
+            }
+        }
+        let pressed = Arc::new(AtomicBool::new(false));
+        let token = CancelToken::with_interrupt(Arc::new(CtrlC(Arc::clone(&pressed))));
+        let backend = Flaky {
+            interrupt_on_failure: Some(pressed),
+            ..Flaky::new(1, true)
+        };
+        let circuit = BoundCircuit::Qasm2(String::new());
+        let err = SequentialPlanner
+            .execute(&backend, &one_task(&circuit, 8), &params(8), &token)
+            .unwrap_err();
+        assert!(
+            matches!(&err, InfrastructureError::Backend(BackendError::External(e))
+                if e.to_string() == "simulated Ctrl+C"),
+            "got {err:?}"
+        );
+        assert_eq!(backend.calls(), 1);
     }
 
     /// An empty batch must still honour the cancellation checkpoint (issue #162):
