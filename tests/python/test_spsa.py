@@ -174,7 +174,8 @@ class TestSPSAOptions:
     def test_negative_counts_are_rejected_at_construction(self, kwargs):
         import polypus
 
-        with pytest.raises(OverflowError):
+        (name,) = kwargs
+        with pytest.raises(polypus.ConfigurationError, match=f"^{name} must be"):
             polypus.SPSA(**kwargs)
 
     def test_a_non_method_names_spsa_in_its_type_error(self):

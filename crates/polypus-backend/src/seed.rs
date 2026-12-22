@@ -42,6 +42,13 @@ pub fn stream_seed(base_seed: u64, index: u64) -> u64 {
 /// order is the run's. The default
 /// [`run_shots_distributed`](crate::QuantumBackend::run_shots_distributed)
 /// makes one `run_circuits` call per shot group, so each group counts.
+///
+/// A backend whose failed call may be made again
+/// ([`retry_safe`](crate::QuantumBackend::retry_safe)) reads [`count`](Self::count)
+/// before the call and, if it fails as `Unresponsive`,
+/// [`rewind_to`](Self::rewind_to) it, so the retry gets the same seeds. For a
+/// shot-distributed call sent as several calls, that is done around the whole
+/// call ([`run_shot_groups`](crate::run_shot_groups)), not each of its parts.
 #[derive(Debug, Default)]
 pub struct CallSeeds {
     calls: AtomicU64,
@@ -58,6 +65,18 @@ impl CallSeeds {
     pub fn next(&self, base: Option<u64>) -> Option<u64> {
         let n = self.calls.fetch_add(1, Ordering::Relaxed);
         base.map(|base| if n == 0 { base } else { stream_seed(base, n) })
+    }
+
+    /// The calls counted so far, which is the index the next call gets.
+    pub fn count(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// Go back to `count`, a value [`count`](Self::count) returned, so the
+    /// calls counted since get their indices again. Meant for calls made one at
+    /// a time: a call counted by another thread meanwhile is numbered again too.
+    pub fn rewind_to(&self, count: u64) {
+        self.calls.store(count, Ordering::Relaxed);
     }
 }
 
@@ -95,6 +114,21 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(a.next(Some(7)), b.next(Some(7)));
         }
+    }
+
+    #[test]
+    fn a_rewound_counter_numbers_the_calls_since_again() {
+        let seeds = CallSeeds::new();
+        assert_eq!(seeds.count(), 0);
+        seeds.next(Some(7));
+        let mark = seeds.count();
+        assert_eq!(mark, 1);
+        let first = seeds.next(Some(7));
+        seeds.next(Some(7));
+        seeds.rewind_to(mark);
+        assert_eq!(seeds.count(), 1);
+        assert_eq!(seeds.next(Some(7)), first);
+        assert_eq!(seeds.next(Some(7)), Some(stream_seed(7, 2)));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::{
 };
 use polypus_backend::{shot_groups, stream_seed};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -26,6 +26,18 @@ use std::time::Duration;
 /// operation that detaches (`py.detach(|| Python::attach(..))`) makes that inner
 /// attach a fresh one again, which can panic or hang at shutdown; don't.
 type ReleaseFn = Box<dyn Fn(Python<'_>) -> PyResult<()> + Send + Sync>;
+
+/// Why the CUNQA path refuses a dynamic circuit (a mid-circuit measurement, a
+/// reset or an `IfBit`; for a Qiskit circuit, also classical control flow),
+/// before `qraise` at the entry points and before conversion in the seal.
+/// CUNQA 3.x's dynamic executor reads neither the conditions nor the resets
+/// its converter writes, logs the failure and runs the job without them, so
+/// the counts would be wrong with no error (ADR 0011, "CUNQA"). The gate opens
+/// when the opt-in real test passes with the seal's rewrite.
+pub const CUNQA_REJECTS_DYNAMIC: &str =
+    "infrastructure=\"cunqa\" does not run dynamic circuits (a mid-circuit measurement, a \
+     reset or a classically controlled gate) yet: CUNQA's dynamic executor drops conditions \
+     and resets without an error; see docs/adr/0011-dynamic-circuits.md";
 
 /// SLURM walltime of the virtual QPUs when the caller does not set one.
 pub const DEFAULT_WALLTIME: &str = "10:00:00";
@@ -196,25 +208,34 @@ impl CunqaBackend {
         if qcs.is_empty() {
             return Ok(Vec::new());
         }
+        // The seal's own C-4 gate for native circuits (ADR 0011): refused
+        // before anything is converted. The entry points refuse every dynamic
+        // circuit before `qraise`, and the Python seal the Qiskit ones.
+        if qcs
+            .iter()
+            .any(|qc| matches!(qc, BoundCircuit::Native(cc) if cc.is_dynamic()))
+        {
+            log::error!("CUNQA refused a circuit: {CUNQA_REJECTS_DYNAMIC}");
+            return Err(BackendError::Cunqa(CUNQA_REJECTS_DYNAMIC.to_string()));
+        }
+        // Native circuits are transpiled in pure Rust and written as OpenQASM
+        // 2.0 before attaching, so the export does not hold the GIL (#430);
+        // Qiskit circuits pass through untouched. An error here is reported
+        // once attached, after the interpreter check, as it always was.
+        let prepared = crate::circuit::prepare_for_seal(
+            qcs,
+            self.transpiler.as_ref(),
+            &TranspileOptions {
+                level: config.opt_level,
+            },
+        );
         // Called while the run is detached, so this attach is a fresh one: an
         // unreachable interpreter is a typed error, never a panic or a hang
         // (docs/ENGINEERING.md §9).
         attach_or(
             || Err(InterpreterUnavailable.into()),
             |py| {
-                // Native circuits are transpiled in pure Rust before submission;
-                // Qiskit circuits pass through untouched and every native circuit
-                // travels to Python as OpenQASM 2.0.
-                let opts = TranspileOptions {
-                    level: config.opt_level,
-                };
-                let qcs_pylist = PyList::empty(py);
-                for qc in qcs {
-                    let qc = qc.transpiled(self.transpiler.as_ref(), &opts);
-                    qcs_pylist
-                        .append(crate::to_py_object(&qc, py)?)
-                        .map_err(|e| BackendError::Conversion(e.to_string()))?;
-                }
+                let qcs_pylist = crate::circuit::seal_list(py, prepared?)?;
 
                 let module = PyModule::import(py, "polypus_python").map_err(crate::seam_error)?;
                 let kwargs = PyDict::new(py);
@@ -481,6 +502,36 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
+    /// The CUNQA backend transpiles and writes its circuits as OpenQASM
+    /// without holding the GIL (#430): another thread attaches while it does.
+    #[test]
+    fn openqasm_is_written_without_the_gil() {
+        use crate::circuit::gil_probe::{one_qubit, GilProbe, Seen};
+        use crate::OptLevel;
+        pyo3::Python::initialize();
+        let seen = Arc::new(Seen::default());
+        let mut backend = CunqaBackend::with_releaser(Box::new(|_py| Ok(())));
+        backend.transpiler = Box::new(GilProbe(Arc::clone(&seen)));
+        let params = RunParams {
+            id: "cunqa-test".to_string(),
+            shots: 8,
+            seed: Some(1),
+            opt_level: OptLevel::default(),
+        };
+
+        let result = backend.run_circuits(&[one_qubit()], &params);
+
+        assert_eq!(
+            seen.attached(),
+            Some(true),
+            "another thread must attach while the backend writes OpenQASM"
+        );
+        assert!(
+            matches!(result, Err(BackendError::UnsupportedCircuit(_))),
+            "{result:?}"
+        );
+    }
+
     /// QPU 0 runs with the call's seed, so a one-call run replays on it with
     /// the seed it reports; every seed is below 2**63 (contract C-7, #635).
     #[test]
@@ -704,6 +755,48 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "release must run exactly once across close/close/drop"
+        );
+    }
+
+    /// CUNQA's dynamic executor drops conditions and resets silently (ADR
+    /// 0011), so the seal refuses a dynamic native circuit, typed, before it
+    /// converts anything or attaches to the interpreter; the entry points
+    /// refuse it before `qraise`.
+    #[test]
+    fn cunqa_rejects_dynamic_before_qraise() {
+        use crate::OptLevel;
+        let backend = CunqaBackend::with_releaser(Box::new(|_py| Ok(())));
+        let params = RunParams {
+            id: "dynamic".to_string(),
+            shots: 8,
+            seed: Some(1),
+            opt_level: OptLevel::default(),
+        };
+        let dynamic = BoundCircuit::Native(
+            polypus_circuit::ParameterizedCircuit::new(1)
+                .measure(0, 0)
+                .x(0)
+                .assign_parameters(&[])
+                .unwrap(),
+        );
+        let attached = crate::attach::attach_calls();
+        for result in [
+            backend.run_circuits(std::slice::from_ref(&dynamic), &params),
+            backend.run_shots_distributed(&dynamic, &[4, 4], &params),
+        ] {
+            match result {
+                Err(BackendError::Cunqa(message)) => {
+                    assert_eq!(message, CUNQA_REJECTS_DYNAMIC)
+                }
+                other => panic!("expected Cunqa, got {other:?}"),
+            }
+        }
+        // Every seal call (conversion, run, `qraise`) attaches first: none was
+        // made.
+        assert_eq!(
+            crate::attach::attach_calls(),
+            attached,
+            "the seal was reached"
         );
     }
 

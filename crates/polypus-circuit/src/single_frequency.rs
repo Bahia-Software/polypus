@@ -513,6 +513,9 @@ fn gate_kind(gate: &GateInstruction) -> (String, bool) {
         G::Barrier(_) => ("barrier", false),
         G::Measure { .. } => ("measure", false),
         G::MeasureAll => ("measure", false),
+        G::Reset(_) => ("reset", false),
+        // A condition does not change the angle's frequency: the inner gate's.
+        G::IfBit { gate, .. } => return gate_kind(gate),
     };
     (name.to_string(), single)
 }

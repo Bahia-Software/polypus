@@ -272,9 +272,15 @@ class TestRejections:
             _circuit_calls()[call]([0.1, 0.2, 0.3])
 
     @pytest.mark.parametrize("call", range(3))
-    @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
-    def test_features_must_be_finite(self, call, value):
-        with pytest.raises(ValueError, match="non-finite feature at sample 0, index 1"):
+    @pytest.mark.parametrize(
+        ("value", "shown"), [(math.nan, "NaN"), (math.inf, "inf"), (-math.inf, "-inf")]
+    )
+    def test_features_must_be_finite(self, call, value, shown):
+        # Named by its position in the one sample, with its value (#695).
+        with pytest.raises(
+            ValueError,
+            match=rf"^x\[1\] is {shown}; every feature must be a finite number$",
+        ):
             _circuit_calls()[call]([0.1, value])
 
     @pytest.mark.parametrize("call", range(3))

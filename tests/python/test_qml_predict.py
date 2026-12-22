@@ -143,6 +143,20 @@ def test_predict_returns_counts_keys_in_ascending_bitstring_order(monkeypatch):
 # ── Validation (contract C-8): rejected with nothing executed ────────────────
 
 
+class _LyingRow:
+    """A row whose ``__len__`` claims ``claimed`` values but yields ``values``."""
+
+    def __init__(self, claimed, values):
+        self._claimed = claimed
+        self._values = values
+
+    def __len__(self):
+        return self._claimed
+
+    def __iter__(self):
+        return iter(self._values)
+
+
 @pytest.fixture
 def forbid_execution(monkeypatch):
     import polypus_python
@@ -159,6 +173,32 @@ class TestQmlPredictValidation:
         with pytest.raises(ValueError, match=r"x row 1 has 2 features.*expects 1"):
             _predict([[0.1], [0.2, 0.3]], [0.0])
 
+    @pytest.mark.parametrize(
+        ("yielded", "count"), [([], "0"), ([0.1, 0.2], "more than 1")], ids=["0", "2"]
+    )
+    def test_a_row_whose_len_disagrees_with_its_values_raises(self, yielded, count):
+        # #638: the row claims the feature map's 1 value but yields another
+        # number of them; reading stops one value past it.
+        with pytest.raises(
+            ValueError, match=rf"^x row 0 has {count} features.*expects 1"
+        ):
+            _predict([_LyingRow(1, yielded)], [0.0])
+
+    def test_an_endless_row_is_read_no_further_than_needed(self):
+        # #638: 10 000 values, so a regression fails rather than hangs.
+        pulled = []
+
+        def values():
+            for i in range(10_000):
+                pulled.append(i)
+                yield 0.1
+
+        with pytest.raises(
+            ValueError, match=r"^x row 0 has more than 1 features.*expects 1"
+        ):
+            _predict([_LyingRow(1, values())], [0.0])
+        assert len(pulled) <= 2
+
     def test_too_many_weights_raise(self):
         with pytest.raises(ValueError, match=r"params has 2 values.*1 free parameters"):
             _predict([[0.1]], [0.0, 1.0])
@@ -170,6 +210,39 @@ class TestQmlPredictValidation:
     def test_a_non_finite_weight_raises(self):
         with pytest.raises(ValueError, match=r"params\[0\] is NaN"):
             _predict([[0.1]], [float("nan")])
+
+    @pytest.mark.parametrize("value", [0.1 + 0j, 0.1 + 2j, "complex128-real-valued"])
+    @pytest.mark.parametrize("as_array", [False, True], ids=["list", "array"])
+    def test_a_complex_feature_raises_naming_its_position(self, value, as_array):
+        # #638: refused by its type, whatever its imaginary part, as in training.
+        import warnings
+
+        import numpy as np
+
+        if value == "complex128-real-valued":
+            value = np.complex128(0.1)
+        x = [[0.2], [value]]
+        at = r"x\[0\]\[0\]" if as_array else r"x\[1\]\[0\]"
+        if as_array:
+            x = np.array(x).astype(np.result_type(value))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(TypeError, match=rf"^{at} is .+, a complex number"):
+                _predict(x, [0.0])
+        assert not [w for w in caught if "Complex" in w.category.__name__]
+
+    @pytest.mark.parametrize(
+        ("value", "shown"), [(float("nan"), "NaN"), (float("inf"), "inf")]
+    )
+    def test_a_non_finite_feature_raises_naming_its_position(self, value, shown):
+        import polypus
+
+        with pytest.raises(polypus.ConfigurationError) as info:
+            _predict([[0.2], [value]], [0.0])
+        assert isinstance(info.value, ValueError)
+        assert str(info.value) == (
+            f"x[1][0] is {shown}; every feature must be a finite number"
+        )
 
     def test_an_empty_batch_raises(self):
         with pytest.raises(ValueError, match="at least one sample"):

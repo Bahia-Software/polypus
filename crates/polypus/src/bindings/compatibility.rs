@@ -1,11 +1,13 @@
 //! `polypus.backend_compatibility`: which backend can run a circuit, and why
 //! not (issues #218 and #254).
 //!
-//! The native `"polypus"` backend runs terminal-measurement circuits only
-//! (contract C-4, `docs/adr/0001-terminal-measurements.md`) while Aer also runs
-//! dynamic ones (`reset`, mid-circuit measurement, classical control), and Aer
-//! alone runs Qiskit circuits. CUNQA runs on Aer-based vQPUs behind its own
-//! converter, and QMIO takes a polypus circuit or OpenQASM 2.0 text only. This
+//! Aer runs dynamic circuits (a mid-circuit measurement, a reset or a
+//! classically controlled gate; contract C-4,
+//! `docs/adr/0011-dynamic-circuits.md`): a dynamic `polypus.Circuit` reaches it
+//! as OpenQASM 2.0 with one-bit registers for the bits its conditions read.
+//! Aer alone runs Qiskit circuits. CUNQA runs terminal circuits
+//! on Aer-based vQPUs behind its own converter, and QMIO takes a terminal
+//! polypus circuit or OpenQASM 2.0 text only. This
 //! check tells a caller, before switching backends, what each one would reject.
 //! It runs nothing and connects to nothing; it looks at resources (the native
 //! qubit ceiling and memory budget) only when asked to.
@@ -43,7 +45,10 @@ use pyo3::types::{PyDict, PyList};
 use crate::exceptions::{
     backend_error_to_pyerr, describe_python_error, qiskit_error_to_pyerr, BackendError,
 };
-use crate::infrastructure::{to_py_object, BoundCircuit, NativeStatevectorBackend};
+use crate::infrastructure::{
+    to_py_object, BoundCircuit, NativeStatevectorBackend, CUNQA_REJECTS_DYNAMIC,
+    QMIO_REJECTS_DYNAMIC,
+};
 
 /// Qiskit's classical control-flow operations: each makes a dynamic circuit.
 const CONTROL_FLOW: [&str; 4] = ["if_else", "while_loop", "for_loop", "switch_case"];
@@ -58,10 +63,12 @@ const CONTROL_FLOW: [&str; 4] = ["if_else", "while_loop", "for_loop", "switch_ca
 /// a QPU's size).
 ///
 /// - `"polypus"` rejects what the native backend rejects, with the message the
-///   run would raise: an OpenQASM program with `reset`, `if` or a gate after a
-///   measurement (C-4), one that does not parse, and any Qiskit
+///   run would raise: an OpenQASM program that does not parse (an `if` other
+///   than `== 1` on a one-bit register included), and any Qiskit
 ///   `QuantumCircuit`, for which the dynamic features found in it are listed
-///   as well. With `resources=True`, a circuit it accepts structurally is also
+///   as well. A dynamic `polypus.Circuit` or OpenQASM program is accepted: the
+///   run samples it by branch splitting (C-4). With `resources=True`, a
+///   circuit it accepts structurally is also
 ///   checked against the native qubit ceiling and the statevector memory
 ///   budget (`POLYPUS_MEM_BUDGET`, issue #215), and a failure is reported with
 ///   the message of the error the run raises (`polypus.NativeCircuitError`,
@@ -77,8 +84,13 @@ const CONTROL_FLOW: [&str; 4] = ["if_else", "while_loop", "for_loop", "switch_ca
 ///   would pay, which a circuit in the basis does not. Like the run, it lowers
 ///   into the basis of the default `AerSimulator()` whatever `sim_method` or
 ///   `noise_model` a run is given (either one narrows the simulator's target,
-///   not what Aer runs), with no cap on the width. `resources` does not apply.
-/// - `"cunqa"` rejects what the CUNQA path raises before it sends a circuit:
+///   not what Aer runs), with no cap on the width. A dynamic `polypus.Circuit`
+///   is accepted: the run exports it as OpenQASM 2.0 (one-bit registers for the
+///   bits its conditions read) and Aer runs it. `resources` does not apply.
+/// - `"cunqa"` rejects a dynamic circuit, in any of the three forms, with the
+///   one reason its entry points raise before `qraise` (`polypus.CunqaError`,
+///   C-4: CUNQA's dynamic executor drops conditions and resets silently), and
+///   otherwise what the CUNQA path raises before it sends a circuit:
 ///   the circuit is prepared as a run prepares it (parsed, lowered into what
 ///   CUNQA converts, read out in full if it measures nothing) and converted by
 ///   CUNQA's own converter (`cunqa.circuit.ir.to_ir`, CUNQA 3.x), with the
@@ -86,10 +98,11 @@ const CONTROL_FLOW: [&str; 4] = ["if_else", "while_loop", "for_loop", "switch_ca
 ///   site-installed dependency, `POLYPUS_CUNQA_PATH`), that is the reason. A
 ///   QPU's size is not checked: it needs a raised family.
 /// - `"qmio"` rejects a Qiskit `QuantumCircuit`, which the QMIO path cannot
-///   serialize, and a program it cannot build as a terminal-measurement circuit
-///   (`reset`, `if`, a gate after a measurement, a syntax error; QIR Base
-///   Profile, C-4), with the message its QIR formats raise. In a build without
-///   the `qmio` feature (the default wheel), that is the first reason.
+///   serialize, a dynamic `polypus.Circuit`, and a program it cannot build as a
+///   terminal circuit (`reset`, `if`, a gate after a measurement, a syntax
+///   error; QIR Base Profile, C-4), with the message its QIR formats raise. In
+///   a build without the `qmio` feature (the default wheel), that is the first
+///   reason.
 /// - A circuit with free parameters (a `polypus.Circuit` or a Qiskit
 ///   `QuantumCircuit`) cannot be run by any backend; every entry gives the
 ///   `ValueError` message the run raises first, then any reason binding would
@@ -131,6 +144,11 @@ struct Report {
 /// `resources` is set.
 fn reasons(circuit: &Bound<'_, PyAny>, resources: bool) -> PyResult<Report> {
     let py = circuit.py();
+    // An open `if_bit` block is an error of its own, not a reason a backend
+    // rejects the circuit: raise it instead of folding it into the report.
+    if let Ok(native) = circuit.extract::<pyo3::PyRef<'_, super::circuit::Circuit>>() {
+        native.native()?;
+    }
     let bound = match super::extract::extract_bound_circuit(circuit) {
         Ok(bound) => bound,
         // A circuit with free parameters: no backend can run it. Each entry
@@ -157,6 +175,10 @@ fn reasons(circuit: &Bound<'_, PyAny>, resources: bool) -> PyResult<Report> {
         }
         Err(err) => return Err(err),
     };
+    // The CUNQA entry points refuse a dynamic circuit before anything else
+    // they do with it (C-4, ADR 0011).
+    let cunqa_dynamic =
+        sends_a_dynamic_circuit(circuit, &bound).then(|| vec![CUNQA_REJECTS_DYNAMIC.to_string()]);
     if bound.is_foreign() {
         let qc = quantum_circuit(circuit)?;
         let mut native = vec![super::prepare::NATIVE_REJECTS_QISKIT.to_string()];
@@ -166,7 +188,10 @@ fn reasons(circuit: &Bound<'_, PyAny>, resources: bool) -> PyResult<Report> {
         return Ok(Report {
             aer: aer_quantum_circuit_rejections(qc)?,
             native,
-            cunqa: cunqa_rejections(qc)?,
+            cunqa: match cunqa_dynamic {
+                Some(reason) => reason,
+                None => cunqa_rejections(qc)?,
+            },
             qmio,
         });
     }
@@ -179,14 +204,32 @@ fn reasons(circuit: &Bound<'_, PyAny>, resources: bool) -> PyResult<Report> {
             native.push(message(py, &backend_error_to_pyerr(err)));
         }
     }
-    // What the CUNQA seal receives: the circuit as OpenQASM 2.0 text.
-    let qasm = to_py_object(&bound, py).map_err(backend_error_to_pyerr)?;
     let mut qmio = qmio_not_compiled();
     qmio.extend(qmio_program_rejection(&bound));
+    // What Aer and the CUNQA seal receive: the circuit as OpenQASM 2.0 text.
+    // A native circuit the export refuses is refused by both runs with its
+    // error, which is then their reason.
+    let (aer, cunqa) = match to_py_object(&bound, py) {
+        Ok(qasm) => (
+            aer_qasm_rejections(py, qasm.bind(py))?,
+            match cunqa_dynamic {
+                Some(reason) => reason,
+                None => cunqa_rejections(qasm.bind(py))?,
+            },
+        ),
+        Err(err) => {
+            let reason = message(py, &backend_error_to_pyerr(err));
+            let aer = match aer_parser(py) {
+                Some(_) => vec![reason.clone()],
+                None => vec![aer_missing(py)],
+            };
+            (aer, cunqa_dynamic.unwrap_or_else(|| vec![reason]))
+        }
+    };
     Ok(Report {
-        aer: aer_qasm_rejections(py, &bound)?,
+        aer,
         native,
-        cunqa: cunqa_rejections(qasm.bind(py))?,
+        cunqa,
         qmio,
     })
 }
@@ -218,15 +261,14 @@ fn quantum_circuit<'a, 'py>(circuit: &'a Bound<'py, PyAny>) -> PyResult<&'a Boun
     }
 }
 
-/// The Aer reasons for a native or OpenQASM circuit: it reaches Aer as
-/// OpenQASM 2.0 and is parsed there by `QuantumCircuit.from_qasm_str`, so a
+/// The Aer reasons for a native or OpenQASM circuit, given as the OpenQASM 2.0
+/// text it reaches Aer as: it is parsed there by `QuantumCircuit.from_qasm_str`, so a
 /// parse failure is quoted as the run would raise it (`polypus.BackendError`'s
 /// `module.Class: message`). A circuit that parses is accepted.
-fn aer_qasm_rejections(py: Python<'_>, bound: &BoundCircuit) -> PyResult<Vec<String>> {
+fn aer_qasm_rejections(py: Python<'_>, qasm: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let Some(from_qasm_str) = aer_parser(py) else {
         return Ok(vec![aer_missing(py)]);
     };
-    let qasm = to_py_object(bound, py).map_err(backend_error_to_pyerr)?;
     match from_qasm_str.call1((qasm,)) {
         Ok(_) => Ok(Vec::new()),
         Err(err) => Ok(vec![describe_python_error(py, &err)]),
@@ -351,15 +393,22 @@ fn qmio_not_compiled() -> Vec<String> {
     }
 }
 
-/// Why the QMIO path cannot build `circuit` as a terminal-measurement program,
-/// in the words of its QIR formats (`QmioError::Circuit`). An OpenQASM 2.0
-/// program is imported as those formats import it, so `reset`, `if`, a gate
-/// after a measurement and a syntax error are reasons (QIR Base Profile, C-4);
-/// the default OpenQASM format forwards the text without that check. A
-/// `polypus.Circuit` is a terminal-measurement circuit by construction and is
-/// checked by the OpenQASM 2.0 export the default format sends. `None` for a
-/// Qiskit circuit, which is reported on its own.
+/// Why the QMIO path cannot build `circuit` as a terminal program
+/// (`QmioError::Circuit`). A dynamic circuit, a `polypus.Circuit` or OpenQASM
+/// 2.0 text with a `reset`, an `if` or a gate after a measurement, is refused
+/// by every format before it is serialized, with [`QMIO_REJECTS_DYNAMIC`]
+/// (C-4). Otherwise an OpenQASM 2.0 program is imported as the QIR formats
+/// import it, so a syntax error is a reason (the default OpenQASM format
+/// forwards such text unread), and a terminal `polypus.Circuit` is checked by
+/// the OpenQASM 2.0 export the default format sends. `None` for a Qiskit
+/// circuit, which is reported on its own.
 fn qmio_program_rejection(circuit: &BoundCircuit) -> Option<String> {
+    // The run's own decision (`qmio_rejects_as_dynamic`), so both agree.
+    if crate::infrastructure::qmio_rejects_as_dynamic(circuit) {
+        return Some(format!(
+            "could not build a circuit for QMIO: {QMIO_REJECTS_DYNAMIC}"
+        ));
+    }
     let built = match circuit {
         BoundCircuit::Native(cc) => cc.try_to_qasm2().map(drop),
         BoundCircuit::Qasm2(qasm) => ParameterizedCircuit::from_qasm2(qasm)
@@ -427,12 +476,15 @@ fn outside_basis(
     Ok(false)
 }
 
-/// The dynamic-circuit features of the Qiskit circuit `qc` that a Polypus
-/// circuit cannot express (C-4), phrased like the OpenQASM importer's own
-/// rejections: `reset`, a gate on an already-measured qubit, classical control
-/// flow and legacy `c_if` conditions. A `barrier`, and measuring a qubit again,
-/// are allowed, exactly as in `polypus_circuit::terminal_measurement_violation`.
-fn dynamic_features(qc: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+/// The dynamic-circuit features of the Qiskit circuit `qc` (contract C-4, ADR
+/// 0011), as `polypus_circuit::is_dynamic` classifies them: a `reset`, a gate
+/// on an already-measured qubit, an `if_else` and a legacy `c_if` condition.
+/// An `if_else` a Polypus circuit can express (`IfBit`: one classical bit
+/// equal to 1, no `else`, unitary gates in the body) is listed as dynamic; any
+/// other control flow as what a Polypus circuit cannot express. A `barrier`,
+/// and measuring a qubit again, are not dynamic. Bodies are not walked: an
+/// `if_else` is one feature.
+pub(super) fn dynamic_features(qc: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let py = qc.py();
     let mut measured = HashSet::new();
     let mut reasons: Vec<String> = Vec::new();
@@ -446,11 +498,18 @@ fn dynamic_features(qc: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
         let operation = instruction.getattr(intern!(py, "operation"))?;
         let name: String = operation.getattr(intern!(py, "name"))?.extract()?;
         if CONTROL_FLOW.contains(&name.as_str()) {
-            report(format!(
-                "instruction '{name}' is classical control flow, which makes a dynamic \
-                 circuit; Polypus circuits use terminal measurement (contract C-4, \
-                 docs/adr/0001-terminal-measurements.md)"
-            ));
+            report(if name == "if_else" && is_single_bit_if(qc, &operation)? {
+                format!(
+                    "instruction 'if_else' conditions gates on one classical bit, which makes \
+                     the circuit dynamic ({ADR_0011})"
+                )
+            } else {
+                format!(
+                    "instruction '{name}' is classical control flow a Polypus circuit cannot \
+                     express: only an 'if' on one classical bit equal to 1, with unitary gates \
+                     and no 'else' ({ADR_0011})"
+                )
+            });
             continue;
         }
         // Qiskit < 2 conditioned single gates with `c_if`; 2.x has no such
@@ -460,9 +519,8 @@ fn dynamic_features(qc: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
             .is_ok_and(|condition| !condition.is_none())
         {
             report(format!(
-                "instruction '{name}' is classically conditioned, which makes a dynamic \
-                 circuit; Polypus circuits use terminal measurement (contract C-4, \
-                 docs/adr/0001-terminal-measurements.md)"
+                "instruction '{name}' is classically conditioned, which makes the circuit \
+                 dynamic ({ADR_0011})"
             ));
         }
         for qubit in instruction.getattr(intern!(py, "qubits"))?.try_iter()? {
@@ -476,17 +534,154 @@ fn dynamic_features(qc: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
                 }
                 "barrier" => {}
                 "reset" => report(format!(
-                    "'reset' on qubit {index} is not supported: Polypus circuits use terminal \
-                     measurement and no other non-unitary operation (contract C-4, \
-                     docs/adr/0001-terminal-measurements.md)"
+                    "'reset' on qubit {index} makes the circuit dynamic ({ADR_0011})"
                 )),
                 _ if measured.contains(&index) => report(format!(
-                    "'{name}' acts on qubit {index} after it was measured; Polypus circuits \
-                     use terminal measurement (contract C-4)"
+                    "'{name}' acts on qubit {index} after it was measured, which makes the \
+                     circuit dynamic ({ADR_0011})"
                 )),
                 _ => {}
             }
         }
     }
     Ok(reasons)
+}
+
+/// Where the dynamic-circuit reasons point.
+const ADR_0011: &str = "contract C-4, docs/adr/0011-dynamic-circuits.md";
+
+/// Whether the `if_else` `operation` of `qc` is one a Polypus `IfBit` expresses:
+/// a condition on one classical bit (a `Clbit`, not a register or an
+/// expression) equal to 1, no `else` body, and a body of gates only (no
+/// `measure`, `reset`, `barrier` or control flow).
+fn is_single_bit_if(qc: &Bound<'_, PyAny>, operation: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = qc.py();
+    let blocks: Vec<Bound<'_, PyAny>> = operation
+        .getattr(intern!(py, "blocks"))?
+        .try_iter()?
+        .collect::<PyResult<_>>()?;
+    let [body] = blocks.as_slice() else {
+        return Ok(false);
+    };
+    let Ok((target, value)) = operation
+        .getattr(intern!(py, "condition"))?
+        .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()
+    else {
+        return Ok(false);
+    };
+    let clbit = PyModule::import(py, "qiskit.circuit")?.getattr(intern!(py, "Clbit"))?;
+    if !target.is_instance(&clbit)? || !value.eq(1)? {
+        return Ok(false);
+    }
+    for instruction in body.getattr(intern!(py, "data"))?.try_iter()? {
+        let name: String = instruction?
+            .getattr(intern!(py, "operation"))?
+            .getattr(intern!(py, "name"))?
+            .extract()?;
+        if matches!(name.as_str(), "measure" | "reset" | "barrier")
+            || CONTROL_FLOW.contains(&name.as_str())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the Qiskit circuit `qc` is dynamic ([`dynamic_features`]). An object
+/// that cannot be read as a Qiskit circuit is not: the run then fails on its
+/// own terms.
+fn qiskit_is_dynamic(qc: &Bound<'_, PyAny>) -> bool {
+    dynamic_features(qc).is_ok_and(|features| !features.is_empty())
+}
+
+/// Whether the circuit a run sends, `circuit` as given (`bound` as extracted),
+/// is dynamic: a native circuit by `is_dynamic`, a Qiskit circuit by
+/// [`dynamic_features`], and an OpenQASM 2.0 program by those of the Qiskit
+/// circuit `QuantumCircuit.from_qasm_str` parses it into, as the CUNQA seal
+/// parses it. A program Qiskit cannot parse (or no Qiskit at all) is not: the
+/// run reports that failure itself.
+pub(super) fn sends_a_dynamic_circuit(circuit: &Bound<'_, PyAny>, bound: &BoundCircuit) -> bool {
+    match bound {
+        BoundCircuit::Native(cc) => cc.is_dynamic(),
+        BoundCircuit::Qasm2(qasm) => {
+            let py = circuit.py();
+            PyModule::import(py, "qiskit")
+                .and_then(|qiskit| qiskit.getattr("QuantumCircuit"))
+                .and_then(|class| class.call_method1("from_qasm_str", (qasm.as_str(),)))
+                .is_ok_and(|qc| qiskit_is_dynamic(&qc))
+        }
+        BoundCircuit::Foreign(_) => qiskit_is_dynamic(circuit),
+    }
+}
+
+/// [`sends_a_dynamic_circuit`] for a `train` template: a native
+/// `ParameterizedCircuit` or a Qiskit circuit with free parameters.
+pub(super) fn template_is_dynamic(
+    py: Python<'_>,
+    source: &crate::evaluation::CircuitSource,
+) -> bool {
+    match source {
+        crate::evaluation::CircuitSource::Native(pc) => pc.is_dynamic(),
+        crate::evaluation::CircuitSource::Qiskit(qc) => qiskit_is_dynamic(qc.bind(py)),
+    }
+}
+
+/// Contract C-4 on QMIO: the reason `backend_compatibility` gives for an
+/// OpenQASM 2.0 string and the error its QMIO run fails with agree, in every
+/// program format: a `reset` or a gate after a measurement is refused by both
+/// before any socket exists (the endpoint is dead, so a forwarded program would
+/// fail to connect instead), and a terminal program has no such reason.
+#[cfg(all(test, feature = "qmio"))]
+mod qmio_agreement_tests {
+    use super::qmio_program_rejection;
+    use crate::infrastructure::execution_config::QmioProgramFormat;
+    use crate::infrastructure::{
+        BoundCircuit, OptLevel, QmioBackend, QuantumBackend, RunParams, QMIO_REJECTS_DYNAMIC,
+    };
+
+    const HEAD: &str = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\ncreg c[1];\n";
+
+    #[test]
+    fn the_check_and_the_run_agree_on_a_dynamic_openqasm_string() {
+        let reset = format!("{HEAD}x q[0];\nreset q[0];\nmeasure q[0] -> c[0];\n");
+        let measure_x = format!("{HEAD}measure q[0] -> c[0];\nx q[0];\n");
+        let terminal = format!("{HEAD}h q[0];\nmeasure q[0] -> c[0];\n");
+        assert_eq!(qmio_program_rejection(&BoundCircuit::Qasm2(terminal)), None);
+        let params = RunParams {
+            id: "qmio-agreement".to_string(),
+            shots: 8,
+            seed: Some(1),
+            opt_level: OptLevel::default(),
+        };
+        for program in [reset, measure_x] {
+            let circuit = BoundCircuit::Qasm2(program.clone());
+            let reason = qmio_program_rejection(&circuit).expect("a dynamic program is refused");
+            assert_eq!(
+                reason,
+                format!("could not build a circuit for QMIO: {QMIO_REJECTS_DYNAMIC}")
+            );
+            for format in [
+                QmioProgramFormat::OpenQasm,
+                QmioProgramFormat::QirText,
+                QmioProgramFormat::QirBitcode,
+            ] {
+                let backend = QmioBackend::new(
+                    "tcp://127.0.0.1:1".to_string(),
+                    format,
+                    0,
+                    None,
+                    "binary_count".to_string(),
+                )
+                .unwrap();
+                let message = backend
+                    .run_circuits(std::slice::from_ref(&circuit), &params)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    message.contains(QMIO_REJECTS_DYNAMIC),
+                    "{format:?}, {program}: check {reason:?}, run {message:?}"
+                );
+            }
+        }
+    }
 }

@@ -270,7 +270,7 @@ fn skips_comments_and_blank_lines() {
 /// Helper: assert parsing fails with a message containing `needle` at `line`.
 fn assert_parse_err(src: &str, needle: &str, expected_line: usize) {
     match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line, message }) => {
+        Err(CircuitError::Parse { line, message, .. }) => {
             assert!(
                 message.contains(needle),
                 "expected message containing {needle:?}, got {message:?}"
@@ -345,26 +345,308 @@ fn rejects_duplicate_register_name() {
     assert_parse_err(src, "already declared", 3);
 }
 
+/// The OpenQASM 2.0 program the dynamic tests start from.
+const HEAD: &str = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n";
+
+/// An import of `body` after the header, or its parse error.
+fn dynamic(body: &str) -> Result<ParameterizedCircuit, CircuitError> {
+    ParameterizedCircuit::from_qasm2(&format!("{HEAD}{body}"))
+}
+
+/// The reject tests' common checks: the line, the reason, the ADR pointer, and
+/// that the error counts as a dynamic program for QMIO.
+fn assert_if_rejected(body: &str, line: usize, reason: &str) {
+    let err = dynamic(body).unwrap_err();
+    match &err {
+        CircuitError::Parse {
+            line: l, message, ..
+        } => {
+            assert_eq!(*l, line + 2, "{message}");
+            assert!(message.contains(reason), "{message}");
+            assert!(
+                message.contains("docs/adr/0011-dynamic-circuits.md"),
+                "{message}"
+            );
+            assert!(!message.contains("0001"), "{message}");
+        }
+        other => panic!("expected a parse error, got {other:?}"),
+    }
+    assert!(err.is_dynamic_program(), "{err}");
+}
+
 #[test]
-fn rejects_reset_and_if() {
-    assert_parse_err("OPENQASM 2.0;\nqreg q[1];\nreset q[0];\n", "'reset'", 3);
-    let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nif (c==1) x q[0];\n";
-    assert_parse_err(src, "'if'", 4);
+fn imports_reset_and_single_bit_if() {
+    let qc = dynamic(
+        "qreg q[3];\ncreg f[1];\nh q[0];\nmeasure q[0] -> f[0];\n\
+         if (f == 1) x q[2];\nreset q[0];\n",
+    )
+    .unwrap();
+    assert_eq!(
+        qc.gates(),
+        [
+            GateInstruction::H(0),
+            GateInstruction::Measure { qubit: 0, cbit: 0 },
+            GateInstruction::IfBit {
+                cbit: 0,
+                gate: Box::new(GateInstruction::X(2)),
+            },
+            GateInstruction::Reset(0),
+        ]
+    );
+    assert!(qc.is_dynamic());
+}
+
+#[test]
+fn reset_broadcasts_over_a_register() {
+    let qc = dynamic("qreg q[2];\nreset q;\n").unwrap();
+    assert_eq!(
+        qc.gates(),
+        [GateInstruction::Reset(0), GateInstruction::Reset(1)]
+    );
+}
+
+#[test]
+fn a_gate_after_a_measurement_imports() {
+    let qc = dynamic("qreg q[2];\ncreg c[2];\nmeasure q[0] -> c[0];\nx q[0];\n").unwrap();
+    assert_eq!(
+        qc.gates(),
+        [
+            GateInstruction::Measure { qubit: 0, cbit: 0 },
+            GateInstruction::X(0)
+        ]
+    );
+    assert!(qc.is_dynamic());
+}
+
+#[test]
+fn broadcast_if_imports_per_qubit_and_round_trips() {
+    let qc = dynamic("qreg q[3];\ncreg f[1];\nmeasure q[0] -> f[0];\nif (f == 1) x q;\n").unwrap();
+    let ifs: Vec<_> = qc.gates()[1..].to_vec();
+    let expected: Vec<_> = (0..3)
+        .map(|q| GateInstruction::IfBit {
+            cbit: 0,
+            gate: Box::new(GateInstruction::X(q)),
+        })
+        .collect();
+    assert_eq!(ifs, expected);
+    let text = qc.to_qasm2_with_params(&[]).unwrap();
+    let again = ParameterizedCircuit::from_qasm2(&text).unwrap();
+    assert_eq!(again.gates(), qc.gates());
+}
+
+#[test]
+fn if_on_a_declared_gate_and_with_angles() {
+    let qc = dynamic(
+        "gate g a { x a; }\nqreg q[2];\ncreg f[1];\nmeasure q[0] -> f[0];\n\
+         if (f == 1) g q[1];\nif (f == 1) rz(pi/2) q[1];\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        &qc.gates()[1],
+        GateInstruction::IfBit { gate, .. } if matches!(**gate, GateInstruction::Custom(_))
+    ));
+    assert!(matches!(
+        &qc.gates()[2],
+        GateInstruction::IfBit { gate, .. } if matches!(**gate, GateInstruction::Rz { .. })
+    ));
+    let text = qc.to_qasm2_with_params(&[]).unwrap();
+    assert_eq!(
+        ParameterizedCircuit::from_qasm2(&text).unwrap().gates(),
+        qc.gates()
+    );
+}
+
+#[test]
+fn if_eq_zero_rejected() {
+    assert_if_rejected(
+        "qreg q[1];\ncreg f[1];\nif (f == 0) x q[0];\n",
+        3,
+        "only `== 1` is supported",
+    );
+    assert_if_rejected(
+        "qreg q[1];\ncreg f[1];\nif (f == 2) x q[0];\n",
+        3,
+        "only `== 1` is supported",
+    );
+}
+
+#[test]
+fn if_wide_register_rejected() {
+    assert_if_rejected(
+        "qreg q[1];\ncreg c[2];\nif (c == 1) x q[0];\n",
+        3,
+        "register 'c' has 2 bits",
+    );
+    assert_if_rejected(
+        "qreg q[1];\ncreg c[2];\nif (c == 1) x q[0];\n",
+        3,
+        "declare a one-bit register",
+    );
+}
+
+#[test]
+fn if_reset_rejected() {
+    assert_if_rejected(
+        "qreg q[1];\ncreg f[1];\nif (f == 1) reset q[0];\n",
+        3,
+        "not 'reset'",
+    );
+}
+
+#[test]
+fn if_measure_rejected() {
+    assert_if_rejected(
+        "qreg q[1];\ncreg f[1];\nif (f == 1) measure q[0] -> f[0];\n",
+        3,
+        "not 'measure'",
+    );
+}
+
+#[test]
+fn if_on_a_bit_or_an_unknown_register_is_an_error() {
+    assert_if_rejected(
+        "qreg q[1];\ncreg c[2];\nif (c[0] == 1) x q[0];\n",
+        3,
+        "compares a whole register",
+    );
+    let err = dynamic("qreg q[1];\nif (f == 1) x q[0];\n").unwrap_err();
+    assert!(
+        err.to_string().contains("undeclared classical register"),
+        "{err}"
+    );
+}
+
+#[test]
+fn split_equals_sign_is_rejected() {
+    assert_if_rejected_or_error("qreg q[1];\ncreg f[1];\nif (f = = 1) x q[0];\n");
+}
+
+fn assert_if_rejected_or_error(body: &str) {
+    let err = dynamic(body).unwrap_err();
+    assert!(err.to_string().contains("expected '=='"), "{err}");
+    assert!(err.is_dynamic_program(), "{err}");
+}
+
+/// A parse error after a dynamic construct, or text with one it never reached.
+#[test]
+fn a_later_error_keeps_the_program_dynamic() {
+    for body in [
+        "qreg q[1];\ncreg c[1];\nreset q[0];\nfoo q[0];\n",
+        "qreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nx q[0];\nfoo q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif (c == 1) foo q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif (c == -1) x q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif ((c) == 1) x q[0];\n",
+        "qreg q[1];\ncreg c[1];\nif (q == 1) x q[0];\n",
+    ] {
+        let err = dynamic(body).unwrap_err();
+        assert!(err.is_dynamic_program(), "{body}: {err}");
+    }
+    let err = dynamic("qreg q[1];\nfoo q[0];\n").unwrap_err();
+    assert!(!err.is_dynamic_program(), "{err}");
+}
+
+#[test]
+fn the_text_scan_finds_a_statement_initial_reset_or_if() {
+    use polypus_circuit::qasm2_has_dynamic_statement as scan;
+    assert!(scan("foo q[0]; reset q[0];"));
+    assert!(scan("foo q[0];\n// c\nif(c==1) x q[0];"));
+    assert!(!scan("foo q[0];"));
+    assert!(!scan(
+        "// reset q[0];\nx q[0]; rx(1) q[0]; ifx q[0]; resetx q[0];"
+    ));
+}
+
+/// A condition does not leak to the statement after it.
+#[test]
+fn a_failed_or_finished_if_does_not_condition_the_next_gate() {
+    let qc = dynamic("qreg q[2];\ncreg f[1];\nif (f == 1) x q[0];\nh q[1];\n").unwrap();
+    assert_eq!(qc.gates()[1], GateInstruction::H(1));
+}
+
+/// Bits are numbered by `creg` declaration order, the order export uses, so a
+/// program with `creg b[2]; creg a[1];` reads `a` as bit 2.
+#[test]
+fn bits_are_numbered_by_creg_declaration_order() {
+    let qc = dynamic(
+        "qreg q[3];\ncreg b[2];\ncreg a[1];\nmeasure q[0] -> a[0];\nmeasure q[1] -> b[1];\n\
+         if (a == 1) x q[2];\n",
+    )
+    .unwrap();
+    assert_eq!(
+        qc.gates(),
+        [
+            GateInstruction::Measure { qubit: 0, cbit: 2 },
+            GateInstruction::Measure { qubit: 1, cbit: 1 },
+            GateInstruction::IfBit {
+                cbit: 2,
+                gate: Box::new(GateInstruction::X(2)),
+            },
+        ]
+    );
+    // The export names the bits by position, and reads back the same circuit.
+    let text = qc.to_qasm2_with_params(&[]).unwrap();
+    assert_eq!(
+        ParameterizedCircuit::from_qasm2(&text).unwrap().gates(),
+        qc.gates()
+    );
+}
+
+/// Every dynamic circuit the export tests write reads back as itself.
+#[test]
+fn export_import_round_trip_dynamic() {
+    let rt = |qc: ParameterizedCircuit| {
+        let text = qc.to_qasm2_with_params(&[]).unwrap();
+        let back =
+            ParameterizedCircuit::from_qasm2(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!(back.gates(), qc.gates(), "{text}");
+        assert_eq!(back.to_qasm2_with_params(&[]).unwrap(), text);
+    };
+    // Active reset on one qubit. (A run measuring every qubit in order is
+    // `MeasureAll`, the canonical form the export writes and the import reads.)
+    rt(ParameterizedCircuit::new(1)
+        .h(0)
+        .measure_all()
+        .reset(0)
+        .x(0)
+        .measure_all());
+    // An IfBit without any measurement: the bit is never written.
+    rt(ParameterizedCircuit::new(2).if_bit(0, GateInstruction::X(1)));
+    // Bit 2 of 5, others unread; the width 5 survives the round trip.
+    let five = ParameterizedCircuit::new(5)
+        .h(0)
+        .measure(2, 2)
+        .if_bit(2, GateInstruction::X(0))
+        .measure(4, 4);
+    rt(five);
+    // Two conditions, a three-qubit inner gate, a measure-all around them.
+    rt(ParameterizedCircuit::new(3)
+        .h(0)
+        .measure_all()
+        .if_bit(1, GateInstruction::Ccx(0, 1, 2))
+        .reset(2)
+        .measure_all());
+}
+
+#[test]
+fn from_qasm3_still_rejects_dynamic_programs() {
+    for body in ["reset q[0];", "bit[1] c;\nif (c[0]) x q[0];"] {
+        let src = format!("OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\n{body}\n");
+        match ParameterizedCircuit::from_qasm3(&src) {
+            Err(e @ CircuitError::Parse { .. }) => {
+                let text = e.to_string();
+                assert!(text.contains("OpenQASM 2.0"), "{text}");
+                assert!(text.contains("adr/0011"), "{text}");
+                assert!(e.is_dynamic_program(), "{text}");
+            }
+            other => panic!("expected a parse error, got {other:?}"),
+        }
+    }
 }
 
 /// The known limitations are reported by name, with the reason, rather than as
 /// a generic failure.
 #[test]
 fn known_limitations_have_actionable_errors() {
-    // Classical control: names the construct and the terminal-measurement model.
-    let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nif (c==1) x q[0];\n";
-    assert_parse_err(src, "classical control", 4);
-    assert_parse_err(src, "contract C-4", 4);
-    assert_parse_err(
-        "OPENQASM 2.0;\nqreg q[1];\nreset q[0];\n",
-        "known limitation",
-        3,
-    );
     // An arbitrary-control multi-controlled gate without a declaration...
     assert_parse_err(
         "OPENQASM 2.0;\nqreg q[4];\nmcx q[0],q[1],q[2],q[3];\n",

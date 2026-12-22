@@ -94,8 +94,56 @@ class TestShorOrderFinding:
             shor_order_finding(*args)
 
     @pytest.mark.parametrize("args", [(-7, 15), (7, -15), (7, 2**64), (7, 15, -1)])
-    def test_out_of_range_integers_raise_overflow_error(self, args):
+    def test_out_of_range_integers_raise_value_error(self, args):
+        import polypus
         from polypus.circuits.templates import shor_order_finding
 
-        with pytest.raises(OverflowError):
+        with pytest.raises(ValueError, match="must be") as err:
             shor_order_finding(*args)
+        assert not isinstance(err.value, polypus.ConfigurationError)
+
+
+class TestShorOrderFindingSemiclassical:
+    def test_docstring_example_runs_and_conserves_shots(self):
+        import polypus
+
+        namespace = {}
+        exec(
+            _python_example(
+                polypus.circuits.templates.shor_order_finding_semiclassical.__doc__
+            ),
+            namespace,
+        )
+        counts = namespace["counts"]
+        assert sum(counts.values()) == 1024
+        # Keys are y with clbit j its bit 2**j: the textbook peaks, not their
+        # bit reversals (0, 2, 1 and 3).
+        assert {int(key, 2) for key in counts} <= {0, 64, 128, 192}
+
+    def test_size_for_15(self):
+        from polypus.circuits.templates import shor_order_finding_semiclassical
+
+        qc = shor_order_finding_semiclassical(7, 15)
+        assert (
+            repr(qc) == "Circuit(num_qubits=11, num_params=0, gates=8572, dynamic=True)"
+        )
+        assert qc.is_dynamic
+        assert not shor_order_finding_semiclassical(7, 15, 1).is_dynamic
+
+    @pytest.mark.parametrize(
+        "args", [(2, 2), (2, 2**24 + 1), (0, 15), (6, 15), (7, 15, 0), (7, 15, 9)]
+    )
+    def test_invalid_arguments_raise_value_error(self, args):
+        from polypus.circuits.templates import shor_order_finding_semiclassical
+
+        with pytest.raises(ValueError):
+            shor_order_finding_semiclassical(*args)
+
+    @pytest.mark.parametrize("args", [(-7, 15), (7, -15), (7, 2**64), (7, 15, -1)])
+    def test_out_of_range_integers_raise_value_error(self, args):
+        import polypus
+        from polypus.circuits.templates import shor_order_finding_semiclassical
+
+        with pytest.raises(ValueError, match="must be") as err:
+            shor_order_finding_semiclassical(*args)
+        assert not isinstance(err.value, polypus.ConfigurationError)

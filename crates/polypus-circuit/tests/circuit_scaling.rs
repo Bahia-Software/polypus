@@ -26,13 +26,23 @@ const NUM_QUBITS: usize = 11;
 /// polluted by scheduling noise.
 const REPEATS: usize = 5;
 
+/// How long the smaller of the two timed runs must take before the ratio is
+/// measured. With a floor of 2 ms, the macOS runner of `test-portable` failed
+/// each of the three tests below at some point, every time on its first
+/// calibrated size: 3-4 ms grew to 10-17 ms when the size doubled (3.2-3.6x),
+/// while Linux gave 2.00-2.05x on the same sizes and a re-run passed. At that
+/// scale a pause of the shared VM, or a run that lands on an efficiency core,
+/// is a sizeable part of the timing. At 20 ms such a stretch is a small part
+/// of it, and the ratio threshold stays where it was.
+const MIN_TIMED: Duration = Duration::from_millis(20);
+
 /// Upper bound on the gate count the calibration loop below will grow to.
 /// Purely a safety net against an unbounded search (e.g. a broken clock
-/// always reading ~0); on any realistic hardware the 2ms floor is reached
-/// far below this (~30-60k gates on current dev/CI machines), so raising it
-/// costs nothing in practice but removes the (very unlikely) risk of the
-/// search being cut off before the floor is reached on unusually fast
-/// hardware, which would leave the ratio comparison on sub-millisecond,
+/// always reading ~0); on any realistic hardware [`MIN_TIMED`] is reached
+/// far below this (64k gates on a current dev machine in a debug build), so
+/// raising it costs nothing in practice but removes the (very unlikely) risk
+/// of the search being cut off before the floor is reached on unusually fast
+/// hardware, which would leave the ratio comparison on short,
 /// noise-sensitive timings.
 const MAX_CALIBRATION_GATES: usize = 1_000_000;
 
@@ -73,8 +83,8 @@ fn with_named_parameters(n: usize) -> ParameterizedCircuit {
 /// How much longer `run` takes when its size doubles: `run(n)` builds at size
 /// `n` and returns how long the part being timed took, and the fastest of
 /// [`REPEATS`] runs is kept. The size starts at `start` and doubles, up to
-/// `max`, until one run is long enough that timer noise cannot dominate the
-/// ratio. Returns the size, the two times and their ratio.
+/// `max`, until one run takes [`MIN_TIMED`], long enough that noise cannot
+/// dominate the ratio. Returns the size, the two times and their ratio.
 fn growth_when_doubled(
     start: usize,
     max: usize,
@@ -85,7 +95,7 @@ fn growth_when_doubled(
     // Under a quadratic cost the floor is reached immediately, which only
     // makes the ratio below more pronounced.
     let mut n = start;
-    while best(n) < Duration::from_millis(2) && n < max {
+    while best(n) < MIN_TIMED && n < max {
         n *= 2;
     }
     // The two sizes alternate, so a slowdown of the machine that lasts several

@@ -51,7 +51,7 @@ pub use mem_budget::{
 pub use params::RunParams;
 pub use planner::{
     merge_counts, BackendCapabilities, CancelToken, CircuitTask, Counts, Interrupt, Planner,
-    PlannerRequirements, SequentialPlanner, ShotDistributingPlanner,
+    PlannerRequirements, SequentialPlanner, ShotDistributingPlanner, MAX_UNRESPONSIVE_RETRIES,
 };
 pub use registry::{
     create_registered_backend, is_registered, register_backend, registered_names,
@@ -82,6 +82,32 @@ pub fn shot_groups(shot_batches: &[u32]) -> Vec<(usize, u32, usize)> {
     groups
 }
 
+/// What the default
+/// [`run_shots_distributed`](QuantumBackend::run_shots_distributed) does: one
+/// [`run_circuits`](QuantumBackend::run_circuits) call per group of
+/// [`shot_groups`], with `qc` replicated and that group's shots, and an empty
+/// map for each replica of a zero-shot group, which submits nothing. For a
+/// backend that overrides `run_shots_distributed` to wrap the default.
+pub fn run_shot_groups<B: QuantumBackend + ?Sized>(
+    backend: &B,
+    qc: &BoundCircuit,
+    shot_batches: &[u32],
+    params: &RunParams,
+) -> Result<Vec<HashMap<String, u64>>, BackendError> {
+    let mut out: Vec<HashMap<String, u64>> = Vec::with_capacity(shot_batches.len());
+    for (_, shots, len) in shot_groups(shot_batches) {
+        if shots > 0 {
+            let qcs: Vec<BoundCircuit> = (0..len).map(|_| qc.duplicate()).collect();
+            let mut cfg = params.clone();
+            cfg.shots = shots;
+            out.extend(backend.run_circuits(&qcs, &cfg)?);
+        } else {
+            out.extend((0..len).map(|_| HashMap::new()));
+        }
+    }
+    Ok(out)
+}
+
 /// Wave size a memory-budgeted backend (native/local) should report from
 /// [`capabilities_for`](QuantumBackend::capabilities_for) for a batch of
 /// `batch_len` circuits whose widest is `widest_qubits`, running on `cores`
@@ -96,19 +122,31 @@ pub fn shot_groups(shot_batches: &[u32]) -> Vec<(usize, u32, usize)> {
 /// Aer efficient.
 ///
 /// The "does it fit" test uses the **pure memory limit**
-/// `max_statevector_concurrency(widest, usize::MAX)` — how many statevectors the
-/// budget holds, with the thread count removed — **not** the thread-capped cap.
+/// `max_statevector_concurrency(widest, usize::MAX, statevectors_per_circuit)` —
+/// how many circuits the budget holds, with the thread count removed — **not**
+/// the thread-capped cap.
 /// That is what makes the decision independent of `cores`: a thread-based gate
 /// (`cap >= cores`) degenerates when `cores == 1`, where the cap always equals
 /// `cores` regardless of qubit count and would wrongly report a single wave for a
 /// memory-heavy batch. When a split *is* needed, the reported cap is the ordinary
-/// thread-and-budget bound `max_statevector_concurrency(widest, cores)`.
-pub fn wave_concurrency(widest_qubits: usize, cores: usize, batch_len: usize) -> usize {
+/// thread-and-budget bound
+/// `max_statevector_concurrency(widest, cores, statevectors_per_circuit)`.
+///
+/// Every circuit of the batch is counted as `statevectors_per_circuit`
+/// statevectors of the widest width: 1 for terminal circuits, more for dynamic
+/// ones (see [`max_statevector_concurrency`]).
+pub fn wave_concurrency(
+    widest_qubits: usize,
+    cores: usize,
+    batch_len: usize,
+    statevectors_per_circuit: usize,
+) -> usize {
     wave_concurrency_for(
         mem_budget::active_budget().bytes,
         widest_qubits,
         cores,
         batch_len,
+        statevectors_per_circuit,
     )
 }
 
@@ -119,17 +157,23 @@ fn wave_concurrency_for(
     widest_qubits: usize,
     cores: usize,
     batch_len: usize,
+    statevectors_per_circuit: usize,
 ) -> usize {
-    // Pure memory limit: how many `widest_qubits` statevectors the budget holds,
+    // Pure memory limit: how many circuits of `widest_qubits` the budget holds,
     // independent of the core count (pass `usize::MAX` as the thread bound).
-    let budget_concurrency = mem_budget::concurrency_for(budget_bytes, widest_qubits, usize::MAX);
+    let budget_concurrency = mem_budget::concurrency_for(
+        budget_bytes,
+        widest_qubits,
+        usize::MAX,
+        statevectors_per_circuit,
+    );
     if budget_concurrency >= batch_len {
         // The whole batch fits under the budget at once — one wave.
         usize::MAX
     } else {
         // The batch cannot all be held at once: expose the real cap so those
         // windows become interruptible planner waves.
-        mem_budget::concurrency_for(budget_bytes, widest_qubits, cores)
+        mem_budget::concurrency_for(budget_bytes, widest_qubits, cores, statevectors_per_circuit)
     }
 }
 
@@ -181,18 +225,7 @@ pub trait QuantumBackend: Send + Sync {
         shot_batches: &[u32],
         params: &RunParams,
     ) -> Result<Vec<HashMap<String, u64>>, BackendError> {
-        let mut out: Vec<HashMap<String, u64>> = Vec::with_capacity(shot_batches.len());
-        for (_, shots, len) in shot_groups(shot_batches) {
-            if shots > 0 {
-                let qcs: Vec<BoundCircuit> = (0..len).map(|_| qc.duplicate()).collect();
-                let mut cfg = params.clone();
-                cfg.shots = shots;
-                out.extend(self.run_circuits(&qcs, &cfg)?);
-            } else {
-                out.extend((0..len).map(|_| HashMap::new()));
-            }
-        }
-        Ok(out)
+        run_shot_groups(self, qc, shot_batches, params)
     }
 
     /// Release any held resources (SLURM jobs, cloud sessions, QPU reservations, …).
@@ -353,6 +386,26 @@ pub trait QuantumBackend: Send + Sync {
     fn walltime(&self) -> Option<Duration> {
         None
     }
+
+    /// Whether a call that failed with [`BackendError::Unresponsive`] may be
+    /// made again. When `true`, a [`Planner`] makes it again, up to
+    /// [`MAX_UNRESPONSIVE_RETRIES`] times with a `warn` each time, before the
+    /// failure ends the run; a call that fails while the run is cancelled or
+    /// interrupted is not made again.
+    ///
+    /// Answer `true` only when a call has no effect beyond its result (a
+    /// simulator, not a billed or queued QPU job), when the backend recovers
+    /// by itself (the subprocess bridge starts a new worker), and when a call
+    /// that failed as `Unresponsive` gives back the seed indices it took (see
+    /// [`CallSeeds::rewind_to`]), so the retry gets the same seeds (C-7). A
+    /// backend that sends a [`run_shots_distributed`](Self::run_shots_distributed)
+    /// call as several calls, as the default does, gives back the indices of the
+    /// whole call: it overrides that method to wrap [`run_shot_groups`]. The
+    /// default is `false`: no built-in backend is retry-safe, and the subprocess
+    /// bridge is only when its user says so.
+    fn retry_safe(&self) -> bool {
+        false
+    }
 }
 
 /// Centrally validate the measurement-count maps a backend returned for a batch,
@@ -459,30 +512,42 @@ mod wave_concurrency_tests {
 
     #[test]
     fn single_core_high_qubit_batch_reports_a_finite_cap_not_unbounded() {
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 4), 1);
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 4), 1);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 4, 1), 1);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 4, 1), 1);
     }
 
     #[test]
     fn a_batch_that_fits_the_budget_stays_a_single_wave_on_any_core_count() {
-        assert_eq!(wave_concurrency_for(BUDGET, 2, 1, 200), usize::MAX);
-        assert_eq!(wave_concurrency_for(BUDGET, 2, 32, 200), usize::MAX);
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 1), usize::MAX);
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 2, 1, 200, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 2, 32, 200, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 1, 1, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 32, 1, 1), usize::MAX);
     }
 
     #[test]
     fn split_reports_the_thread_and_budget_bound() {
-        assert_eq!(wave_concurrency_for(BUDGET, 30, 8, 4), 1);
-        assert_eq!(wave_concurrency_for(BUDGET, 28, 8, 10), 4);
-        assert_eq!(wave_concurrency_for(BUDGET, 28, 2, 10), 2);
+        assert_eq!(wave_concurrency_for(BUDGET, 30, 8, 4, 1), 1);
+        assert_eq!(wave_concurrency_for(BUDGET, 28, 8, 10, 1), 4);
+        assert_eq!(wave_concurrency_for(BUDGET, 28, 2, 10, 1), 2);
     }
 
     #[test]
     fn a_larger_budget_keeps_a_high_qubit_batch_in_one_wave() {
         // 128 GiB holds 32 four-GiB (28-qubit) vectors: a 10-circuit batch fits.
-        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 10), usize::MAX);
-        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 40), 8);
+        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 10, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(8 * BUDGET, 28, 8, 40, 1), 8);
+    }
+
+    #[test]
+    fn the_factor_counts_each_circuit_as_several_statevectors() {
+        // 16 GiB holds 16 one-GiB (26-qubit) statevectors: a batch of 2
+        // terminal circuits is one wave, 2 dynamic circuits of 12 are not.
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 2, 1), usize::MAX);
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 2, 12), 1);
+        // 4 GiB-sized circuits of 4: 4 at once, then the thread bound.
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 5, 4), 4);
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 2, 5, 4), 2);
+        assert_eq!(wave_concurrency_for(BUDGET, 26, 8, 4, 4), usize::MAX);
     }
 
     #[test]
@@ -494,13 +559,13 @@ mod wave_concurrency_tests {
         let bytes = mem_budget::active_budget().bytes;
         for (qubits, cores, batch) in [(1, 4, 2), (200, 4, 3), (20, 2, 1 << 20)] {
             assert_eq!(
-                wave_concurrency(qubits, cores, batch),
-                wave_concurrency_for(bytes, qubits, cores, batch),
+                wave_concurrency(qubits, cores, batch, 1),
+                wave_concurrency_for(bytes, qubits, cores, batch, 1),
                 "{qubits} qubits, {cores} cores, {batch} circuits"
             );
         }
-        assert_eq!(wave_concurrency(1, 4, 2), usize::MAX);
-        assert_eq!(wave_concurrency(200, 4, 3), 1);
+        assert_eq!(wave_concurrency(1, 4, 2, 1), usize::MAX);
+        assert_eq!(wave_concurrency(200, 4, 3, 1), 1);
     }
 }
 
@@ -586,6 +651,7 @@ mod default_method_tests {
         assert!(!backend.interrupts_mid_wave(&[]));
         assert_eq!(backend.replica_count(), None);
         assert_eq!(backend.walltime(), None);
+        assert!(!backend.retry_safe());
         let caps = backend.capabilities();
         assert_eq!(caps.max_concurrency, usize::MAX);
         assert!(caps.supports_shot_distribution);

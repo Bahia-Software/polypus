@@ -226,6 +226,10 @@ where
     fn walltime(&self) -> Option<Duration> {
         self.inner.walltime()
     }
+
+    fn retry_safe(&self) -> bool {
+        self.inner.retry_safe()
+    }
 }
 
 impl<B> fmt::Debug for TracingBackend<B> {
@@ -733,6 +737,11 @@ mod tests {
             self.note("walltime");
             Some(Duration::from_secs(42))
         }
+
+        fn retry_safe(&self) -> bool {
+            self.note("retry_safe");
+            true
+        }
     }
 
     /// A planner that notes the name of every method called on it, calls its
@@ -895,6 +904,7 @@ mod tests {
         assert!(Arc::ptr_eq(&traced.default_planner(), &spy.planner));
         assert_eq!(traced.replica_count(), Some(7));
         assert_eq!(traced.walltime(), Some(Duration::from_secs(42)));
+        assert!(traced.retry_safe());
         // One call per method, and no `run_circuits` behind `run_shots_distributed`,
         // which the trait's default implementation would make.
         assert_eq!(
@@ -910,6 +920,7 @@ mod tests {
                 "default_planner",
                 "replica_count",
                 "walltime",
+                "retry_safe",
             ]
         );
         // The trace reaches the sink once it is closed.
