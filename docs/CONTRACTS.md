@@ -983,9 +983,15 @@ and `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py` and
   `candidates.len()` finite `f64` values**, in order; higher is better.
   Python-backed oracles must validate length before returning across the FFI.
 - Preconditions validated with an error (not a panic): DE `population_size >= 4`
-  (with every `strategy`); PSO `population_size >= 1`; PSO/QNG/Adam
-  `bounds.0 < bounds.1`; `dimensions >= 1` for CMA-ES, Adam, SPSA, Rotosolve
-  and External (DE, PSO and QNG do not check it); `initial_point` as below.
+  (with every `strategy`); PSO `population_size >= 1`; PSO/QNG/Adam `bounds`
+  with finite ends and `bounds.0 < bounds.1` (`InvalidBounds`), and a finite
+  width `bounds.1 - bounds.0` (`InvalidConfig` for `bounds`); PSO also needs a
+  positive velocity range `(bounds.1 - bounds.0) * 0.1` (`InvalidConfig` for
+  `bounds`), checked last of the three. Each is checked before any RNG draw or
+  oracle call and, in Python, before any backend exists
+  (`polypus.ConfigurationError`); `dimensions >= 1` for CMA-ES, Adam, SPSA,
+  Rotosolve and External (DE, PSO and QNG do not check it); `initial_point` as
+  below.
   In Python, an integer setting of an optimizer object is first checked against
   its type (`u32`, `u64` for `seed`) when it is passed or assigned, with
   `polypus.ConfigurationError` (C-11, **Builder integers**); these minimums are
@@ -1458,8 +1464,9 @@ and `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py` and
     `beta1` and `beta2` in `[0, 1)`, `epsilon` finite and `> 0`,
     `patience >= 1` (`InvalidConfig`, with either rule, although momentum
     uses neither `beta2` nor `epsilon`; a `patience` of 0 would compare an
-    iteration with itself), `bounds` finite with `lb < ub` (`InvalidBounds`),
-    and `initial_point` as under *Starting point* above. `AdamRule` parses
+    iteration with itself), `bounds` finite with `lb < ub` (`InvalidBounds`)
+    and a finite width `ub - lb` (`InvalidConfig` for `bounds`), and
+    `initial_point` as under *Starting point* above. `AdamRule` parses
     only `"adam"` and `"momentum"` (`InvalidConfig` for `rule` otherwise);
     `polypus.Adam(rule=...)` raises `ValueError` for any other name when it
     is passed or set.
@@ -1911,6 +1918,24 @@ PSO's minimum `population_size` is enforced by
 `crates/polypus-optimizers/tests/optimizers.rs`, and in Python by
 `TestOptimizerMinimumsStayInTrain` in `tests/python/test_builder_integers.py`:
 the object is built, and `train` refuses it before any CUNQA call.
+PSO's, QNG's and Adam's `bounds` that cannot be sampled are enforced by
+`pso_rejects_bounds_whose_width_overflows`,
+`pso_rejects_bounds_too_narrow_for_a_velocity_range` and
+`pso_runs_on_the_edges_of_its_bounds` in
+`crates/polypus-optimizers/tests/optimizers.rs`,
+`bounds_whose_width_overflows_are_rejected` in
+`crates/polypus-optimizers/tests/adam.rs` and
+`rejects_bounds_whose_width_overflows` in
+`crates/polypus-optimizers/tests/qng_validation.rs` (with
+`wide_or_narrow_bounds_with_a_finite_width_run` in both, for the intervals
+that still run), by the `bounds` cases of
+`check_preconditions_agrees_with_dispatch`
+(`crates/polypus-orchestration/src/dispatch.rs`), and in Python by
+`test_bounds_that_cannot_be_sampled_request_nothing` in
+`tests/python/test_configuration_errors.py` (`train`, `qml.train`) and the
+`pso-width` and `pso-velocity` cases of `test_a_configuration_error_comes_first`
+in `tests/python/test_qml_native_initial_point_final_shots.py` (`Model.fit`):
+neither the oracle nor CUNQA is called.
 
 The DE strategies have their own suite,
 `crates/polypus-optimizers/tests/de_strategies.rs`: the pinned `"rand1bin"`

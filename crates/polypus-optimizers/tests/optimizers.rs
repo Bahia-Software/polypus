@@ -733,6 +733,92 @@ fn pso_rejects_non_finite_bounds() {
     }
 }
 
+/// PSO over `bounds` with nothing else out of range, and the oracle calls it
+/// makes.
+fn run_pso_with_bounds(bounds: (f64, f64)) -> (Result<OptimizationOutcome, OptimizerError>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = AlgorithmPSO.optimize(AlgorithmPSOArgs {
+        oracle: Box::new(CountingOracle(Arc::clone(&calls))),
+        population_size: 4,
+        generations: 2,
+        dimensions: 2,
+        bounds,
+        inertia_weight: 0.5,
+        cognitive_weight: 1.0,
+        social_weight: 1.0,
+        tolerance: 0.0,
+        seed: Some(1),
+        initial_point: None,
+    });
+    (result, calls.load(Ordering::Relaxed))
+}
+
+#[test]
+fn pso_rejects_bounds_whose_width_overflows() {
+    // Both ends are finite and ordered, but `ub - lb` is not: the position
+    // sampler panicked with `NonFinite` before the first oracle call.
+    let (result, calls) = run_pso_with_bounds((-1.7e308, 1.7e308));
+    let error = result.expect_err("a width that overflows is rejected");
+    assert!(
+        matches!(
+            error,
+            OptimizerError::InvalidConfig {
+                parameter: "bounds",
+                ..
+            }
+        ),
+        "got {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "invalid bounds: upper - lower must be finite, got [-1.7e308, 1.7e308]"
+    );
+    assert_eq!(calls, 0, "the oracle was called");
+}
+
+#[test]
+fn pso_rejects_bounds_too_narrow_for_a_velocity_range() {
+    // A width of 1 to 4 ulp of the smallest subnormal makes the velocity
+    // range, a tenth of it, round to 0: the velocity sampler panicked with
+    // "cannot sample empty range" before the first oracle call.
+    for (bounds, shown) in [
+        ((0.0, 5e-324), "[0.0, 5e-324]"),
+        ((0.0, f64::from_bits(4)), "[0.0, 2e-323]"),
+    ] {
+        let (result, calls) = run_pso_with_bounds(bounds);
+        let error = result.expect_err("no velocity range is rejected");
+        assert!(
+            matches!(
+                error,
+                OptimizerError::InvalidConfig {
+                    parameter: "bounds",
+                    ..
+                }
+            ),
+            "{bounds:?}: got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("(upper - lower) * 0.1 must be > 0"),
+            "{bounds:?}: got {message}"
+        );
+        assert!(message.ends_with(&format!("got {shown}")), "got {message}");
+        assert_eq!(calls, 0, "{bounds:?}: the oracle was called");
+    }
+}
+
+#[test]
+fn pso_runs_on_the_edges_of_its_bounds() {
+    // The narrowest width with a velocity range (5 ulp, whose tenth rounds up
+    // to the smallest subnormal) and a wide interval whose width is finite.
+    for bounds in [(0.0, f64::from_bits(5)), (-8e307, 8e307)] {
+        let (result, calls) = run_pso_with_bounds(bounds);
+        let outcome = result.unwrap_or_else(|e| panic!("{bounds:?} must run, got {e}"));
+        assert_eq!(outcome.iterations_run, 2, "{bounds:?}");
+        assert_eq!(calls, 3, "{bounds:?}");
+    }
+}
+
 #[test]
 fn qng_rejects_empty_bounds() {
     // QNG draws θ from [lb, ub) exactly like PSO, so an empty interval is the

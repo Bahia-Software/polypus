@@ -48,7 +48,8 @@ pub struct Adam {
     #[pyo3(get)]
     pub epsilon: f64,
     /// Range the initial parameters are drawn from, finite with
-    /// `lower < upper`. Defaults to `(-π, π)`. The run is not confined to it.
+    /// `lower < upper` and a finite width `upper - lower`. Defaults to
+    /// `(-π, π)`. The run is not confined to it.
     #[pyo3(get)]
     pub bounds: (f64, f64),
     /// Minimum improvement of the best fitness over the last `patience`

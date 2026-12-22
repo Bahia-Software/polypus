@@ -23,7 +23,8 @@ use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
 use crate::util::{
-    check_initial_point, check_oracle_len, fitness_stagnated, measure_last_point, BestMeasured,
+    check_initial_point, check_oracle_len, check_scalar_bounds, fitness_stagnated,
+    measure_last_point, BestMeasured,
 };
 use rand::{Rng, RngExt};
 use std::fmt;
@@ -135,9 +136,11 @@ impl FromStr for AdamRule {
 /// finite and `> 0` (with either rule, although momentum uses neither `beta2`
 /// nor `epsilon`), `patience >= 1` (the stagnation rule compares the best
 /// fitness with `patience` iterations earlier, and `0` would compare an
-/// iteration with itself), `bounds` finite with `lb < ub` (the initial `θ` is
-/// drawn uniformly from it), and `initial_point`, when given, `dimensions`
-/// finite values.
+/// iteration with itself), `bounds` finite with `lb < ub`
+/// ([`OptimizerError::InvalidBounds`]) and a finite width `ub - lb`
+/// ([`OptimizerError::InvalidConfig`] for `bounds`; the initial `θ` is drawn
+/// uniformly from it), and `initial_point`, when given, `dimensions` finite
+/// values.
 pub struct AlgorithmAdamArgs {
     /// Maps parameter vectors to fitness values (higher is better). Scores `θ`
     /// once per iteration to track the best solution, unless the gradient
@@ -214,9 +217,10 @@ impl AlgorithmAdam {
     /// Check the preconditions of [`AlgorithmAdamArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: the configuration
-    /// listed on [`AlgorithmAdamArgs`], `bounds`, then `initial_point`
-    /// (`dimensions` finite values, inside `bounds` or not). `train` and
-    /// `qml.train` call it before any backend exists.
+    /// listed on [`AlgorithmAdamArgs`], `bounds` (finite ends with `lb < ub`,
+    /// then a finite width), then `initial_point` (`dimensions` finite values,
+    /// inside `bounds` or not). `train` and `qml.train` call it before any
+    /// backend exists.
     pub fn check_preconditions(
         max_iters: u32,
         learning_rate: f64,
@@ -237,13 +241,9 @@ impl AlgorithmAdam {
             epsilon,
             patience,
         )?;
-        let (lb, ub) = bounds;
-        // The same check as QNG's: `lb >= ub` is empty, and a non-finite bound
-        // (`NaN` fails every comparison, an infinity would make the sampler panic)
-        // cannot be drawn from.
-        if !lb.is_finite() || !ub.is_finite() || lb >= ub {
-            return Err(OptimizerError::InvalidBounds { lb, ub });
-        }
+        // The same check as QNG's: θ is drawn from [lb, ub), which must be
+        // non-empty, with finite ends and a finite width, or the sampler panics.
+        check_scalar_bounds(bounds.0, bounds.1)?;
         check_initial_point(initial_point, dimensions as usize, None)
     }
 

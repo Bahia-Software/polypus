@@ -5,10 +5,11 @@
 //! stagnation rule) [`AlgorithmCmaEs`](crate::AlgorithmCmaEs), not part of the
 //! crate's public API, so the module is `pub(crate)`-scoped. Every optimizer,
 //! [`AlgorithmQNG`](crate::AlgorithmQNG) included, checks its optional starting
-//! point with [`check_initial_point`], DE, CMA-ES and
+//! point with [`check_initial_point`], PSO, QNG and
+//! [`AlgorithmAdam`](crate::AlgorithmAdam) check the `bounds` they draw from
+//! with [`check_scalar_bounds`], DE, CMA-ES and
 //! [`AlgorithmRotosolve`](crate::AlgorithmRotosolve) share [`wrap_angle`], and
-//! [`AlgorithmAdam`](crate::AlgorithmAdam),
-//! [`AlgorithmSPSA`](crate::AlgorithmSPSA), Rotosolve and
+//! Adam, [`AlgorithmSPSA`](crate::AlgorithmSPSA), Rotosolve and
 //! [`AlgorithmExternal`](crate::AlgorithmExternal) keep their best point with
 //! [`BestMeasured`], the first three measuring their last point with
 //! [`measure_last_point`].
@@ -180,6 +181,31 @@ pub(crate) fn check_oracle_len(expected: usize, got: usize) -> Result<(), Optimi
     } else {
         Err(OptimizerError::OracleLengthMismatch { expected, got })
     }
+}
+
+/// Validate the scalar `bounds` that PSO, QNG and Adam draw from uniformly:
+/// first finite ends with `lb < ub`, else [`OptimizerError::InvalidBounds`];
+/// then a finite width `ub - lb`, else [`OptimizerError::InvalidConfig`] for
+/// `bounds`.
+///
+/// These are the two conditions of the uniform sampler, which panics when
+/// either fails: `lb >= ub` is an empty interval, a non-finite end (`NaN`
+/// fails every comparison) is unbounded, and two finite ends can still be too
+/// far apart for `ub - lb` to be finite (`(-1.7e308, 1.7e308)`). The ends are
+/// checked first, so an infinite one stays `InvalidBounds`. Each optimizer
+/// calls this from its `check_preconditions`, before any RNG draw or oracle
+/// call; PSO then checks its velocity range itself.
+pub(crate) fn check_scalar_bounds(lb: f64, ub: f64) -> Result<(), OptimizerError> {
+    if !lb.is_finite() || !ub.is_finite() || lb >= ub {
+        return Err(OptimizerError::InvalidBounds { lb, ub });
+    }
+    if !(ub - lb).is_finite() {
+        return Err(OptimizerError::InvalidConfig {
+            parameter: "bounds",
+            reason: format!("upper - lower must be finite, got [{lb:?}, {ub:?}]"),
+        });
+    }
+    Ok(())
 }
 
 /// Validate an optimizer's optional starting point against its `dims`
@@ -543,6 +569,44 @@ mod tests {
             assert!((0.0..TAU).contains(&w), "{x} -> {w}");
         }
         assert!(wrap_angle(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn check_scalar_bounds_checks_the_ends_before_the_width() {
+        // An empty interval or a non-finite end keeps its own variant, an
+        // infinite end included, although its width is not finite either.
+        for (lb, ub) in [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let checked = check_scalar_bounds(lb, ub);
+            assert!(
+                matches!(checked, Err(OptimizerError::InvalidBounds { .. })),
+                "({lb}, {ub}): got {checked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_scalar_bounds_rejects_a_width_that_overflows() {
+        let checked = check_scalar_bounds(-1.7e308, 1.7e308);
+        assert_eq!(
+            checked,
+            Err(OptimizerError::InvalidConfig {
+                parameter: "bounds",
+                reason: "upper - lower must be finite, got [-1.7e308, 1.7e308]".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn check_scalar_bounds_accepts_a_finite_width() {
+        // A wide interval whose width is finite, and the narrowest one the
+        // sampler can draw from.
+        assert_eq!(check_scalar_bounds(-8e307, 8e307), Ok(()));
+        assert_eq!(check_scalar_bounds(0.0, 5e-324), Ok(()));
     }
 
     #[test]

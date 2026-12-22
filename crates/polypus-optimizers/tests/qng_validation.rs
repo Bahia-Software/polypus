@@ -2,14 +2,17 @@
 //!
 //! An out-of-domain configuration — zero iterations, a non-positive
 //! finite-difference step, a negative or non-finite Tikhonov term, a non-finite
-//! learning rate, an infinite bound — and a variance oracle that returns a
-//! wrong-length diagonal must all surface a typed [`OptimizerError`] *before or
-//! at the seam*, never a silent `-inf` result, a `NaN`, or an out-of-bounds
-//! panic deep in the optimization loop.
+//! learning rate, an infinite bound or bounds whose width overflows — and a
+//! variance oracle that returns a wrong-length diagonal must all surface a
+//! typed [`OptimizerError`] *before or at the seam*, never a silent `-inf`
+//! result, a `NaN`, or an out-of-bounds panic deep in the optimization loop.
 
 use polypus_optimizers::{
-    AlgorithmQNG, AlgorithmQNGArgs, EvaluationOracle, Optimizer, OptimizerError, VarianceOracle,
+    AlgorithmQNG, AlgorithmQNGArgs, EvaluationOracle, OptimizationOutcome, Optimizer,
+    OptimizerError, VarianceOracle,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Concave objective maximised at the origin; deterministic.
 struct Quadratic;
@@ -152,6 +155,61 @@ fn rejects_infinite_bounds() {
         AlgorithmQNG.optimize(args),
         Err(OptimizerError::InvalidBounds { .. })
     ));
+}
+
+/// [`Quadratic`], counting the `evaluate_batch` calls it receives.
+struct CountingQuadratic(Arc<AtomicUsize>);
+impl EvaluationOracle for CountingQuadratic {
+    fn evaluate_batch(&self, candidates: &[Vec<f64>]) -> Vec<f64> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Quadratic.evaluate_batch(candidates)
+    }
+}
+
+/// QNG over `bounds` with nothing else out of range, and the oracle calls it
+/// makes.
+fn run_with_bounds(bounds: (f64, f64)) -> (Result<OptimizationOutcome, OptimizerError>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = AlgorithmQNG.optimize(AlgorithmQNGArgs {
+        oracle: Box::new(CountingQuadratic(Arc::clone(&calls))),
+        bounds,
+        ..valid_args()
+    });
+    (result, calls.load(Ordering::Relaxed))
+}
+
+#[test]
+fn rejects_bounds_whose_width_overflows() {
+    // Finite and ordered, but `ub - lb` is not finite: the draw of θ panicked
+    // with `NonFinite`.
+    let (result, calls) = run_with_bounds((-1.7e308, 1.7e308));
+    let error = result.expect_err("a width that overflows is rejected");
+    assert!(
+        matches!(
+            error,
+            OptimizerError::InvalidConfig {
+                parameter: "bounds",
+                ..
+            }
+        ),
+        "got {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "invalid bounds: upper - lower must be finite, got [-1.7e308, 1.7e308]"
+    );
+    assert_eq!(calls, 0, "the oracle was called");
+}
+
+#[test]
+fn wide_or_narrow_bounds_with_a_finite_width_run() {
+    // QNG has no velocity range: the narrowest interval is drawn from too.
+    for bounds in [(-8e307, 8e307), (0.0, 5e-324)] {
+        let (result, calls) = run_with_bounds(bounds);
+        let outcome = result.unwrap_or_else(|e| panic!("{bounds:?} must run, got {e}"));
+        assert_eq!(outcome.iterations_run, 5, "{bounds:?}");
+        assert!(calls > 0, "{bounds:?}: the oracle was not called");
+    }
 }
 
 #[test]

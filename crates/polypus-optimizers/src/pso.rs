@@ -6,13 +6,25 @@ use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
 use crate::util::{
-    argmax, check_initial_point, check_oracle_len, population_converged, rows_to_candidates,
+    argmax, check_initial_point, check_oracle_len, check_scalar_bounds, population_converged,
+    rows_to_candidates,
 };
 use ndarray::Array2;
 use rand::{Rng, RngExt};
+use std::cmp::Ordering;
 
 /// Particle Swarm Optimization optimizer.
 pub struct AlgorithmPSO;
+
+/// The fraction of the width `ub - lb` that bounds the initial velocities,
+/// drawn uniformly from `[-velocity_range, velocity_range)`.
+const VELOCITY_RANGE_FRACTION: f64 = 0.1;
+
+/// The bound of the initial velocities for `bounds` `(lb, ub)`: the one value
+/// both [`AlgorithmPSO::check_preconditions`] checks and the run draws from.
+fn velocity_range(lb: f64, ub: f64) -> f64 {
+    (ub - lb) * VELOCITY_RANGE_FRACTION
+}
 
 /// Arguments for the Particle Swarm Optimization optimizer.
 ///
@@ -22,9 +34,13 @@ pub struct AlgorithmPSO;
 /// # Preconditions
 ///
 /// `population_size` must be at least 1: an empty swarm has no particle to
-/// evaluate. `bounds` must be a non-empty interval (`lb < ub`); positions and
-/// velocities are drawn uniformly from ranges derived from it. `initial_point`,
-/// when given, holds `dimensions` finite values within `[lb, ub]`.
+/// evaluate. `bounds` must be a non-empty interval with finite ends
+/// (`lb < ub`, else [`OptimizerError::InvalidBounds`]) and a finite width
+/// `ub - lb`, and its velocity range `(ub - lb) * 0.1` must be `> 0` (each
+/// [`OptimizerError::InvalidConfig`] for `bounds`); positions are drawn
+/// uniformly from `[lb, ub)` and velocities from
+/// `[-velocity range, velocity range)`. `initial_point`, when given, holds
+/// `dimensions` finite values within `[lb, ub]`.
 pub struct AlgorithmPSOArgs {
     /// Oracle that maps parameter vectors → fitness values.
     pub oracle: Box<dyn EvaluationOracle>,
@@ -53,9 +69,10 @@ impl AlgorithmPSO {
     /// Check the preconditions of [`AlgorithmPSOArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: `population_size` (at
-    /// least 1), `bounds`, then `initial_point` (`dimensions` finite values
-    /// within `bounds`). `train` and `qml.train` call it before any backend
-    /// exists.
+    /// least 1), `bounds` (finite ends with `lb < ub`, a finite width, then a
+    /// positive velocity range), then `initial_point` (`dimensions` finite
+    /// values within `bounds`). `train` and `qml.train` call it before any
+    /// backend exists.
     pub fn check_preconditions(
         population_size: u32,
         dimensions: u32,
@@ -73,14 +90,23 @@ impl AlgorithmPSO {
             });
         }
         let (lb, ub) = bounds;
-        // Positions are drawn from the half-open interval [lb, ub); reject an
-        // empty or unbounded interval. `lb >= ub` covers the empty case; the
-        // finiteness checks reject `NaN` (which fails every comparison) and an
-        // infinite bound (which would make `random_range` draw from an unbounded
-        // interval — a panic in the `Uniform` sampler, either for the position
-        // draw or for the derived infinite `vel_range` velocity draw).
-        if !lb.is_finite() || !ub.is_finite() || lb >= ub {
-            return Err(OptimizerError::InvalidBounds { lb, ub });
+        // Positions are drawn from the half-open interval [lb, ub), which must
+        // be non-empty, with finite ends and a finite width: otherwise the
+        // `Uniform` sampler panics, for the position draw or for the derived
+        // velocity draw.
+        check_scalar_bounds(lb, ub)?;
+        // Velocities are drawn from [-velocity_range, velocity_range), empty
+        // when the range rounds to 0 (a width of a few subnormals). Last, since
+        // an infinite width would give an infinite, positive range. Anything
+        // but a positive range is refused, a `NaN` included.
+        if velocity_range(lb, ub).partial_cmp(&0.0) != Some(Ordering::Greater) {
+            return Err(OptimizerError::InvalidConfig {
+                parameter: "bounds",
+                reason: format!(
+                    "the interval is too narrow for PSO's velocity range ((upper - lower) * \
+                     {VELOCITY_RANGE_FRACTION:?} must be > 0), got [{lb:?}, {ub:?}]"
+                ),
+            });
         }
         // Every position is clamped to [lb, ub], so a point outside would be
         // silently moved: it is rejected.
@@ -129,7 +155,7 @@ impl AlgorithmPSO {
         )?;
         let (lb, ub) = bounds;
         let max_vel = (ub - lb) * 0.2;
-        let vel_range = (ub - lb) * 0.1;
+        let vel_range = velocity_range(lb, ub);
 
         // Initialise positions uniformly in [lb, ub)
         let mut positions = Array2::<f64>::zeros((popsize, dims));
