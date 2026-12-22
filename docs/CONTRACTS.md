@@ -3913,6 +3913,9 @@ them changes every energy or qubit layout downstream.
   `UnknownElement`: a symbol that is not an element. `UnsupportedOperation`:
   an element other than H and He, more than `MAX_MOLECULE_ATOMS` (32) atoms,
   or an overlap matrix whose smallest eigenvalue is below `1e-5`.
+  `InvalidIntegrals`: a finite coordinate so large that the position in bohr,
+  or an integral, is not finite. `SimulationError`: the diagonalization of the
+  overlap matrix does not converge, which no known geometry causes.
 - **(d) Orbitals and qubits.** Löwdin orbitals (`S^{-1/2}`), orbital `p` on
   atom `p` in the order given. Spin-orbitals in block order: `p↑` is mode
   `p`, `p↓` mode `p + K`; in Jordan–Wigner, qubit `q` is mode `q`. The

@@ -129,6 +129,10 @@ impl Molecule {
     ///   number of electrons, the multiplicity is 0, has the wrong parity for
     ///   the electron count or exceeds `N + 1`, or more electrons of one spin
     ///   than orbitals result.
+    /// - [`PhysicsError::InvalidIntegrals`] if a coordinate is finite but so
+    ///   large that the position in bohr, or an integral, is not.
+    /// - [`PhysicsError::SimulationError`] if the diagonalization of the
+    ///   overlap matrix does not converge, which no known geometry causes.
     pub fn new(atoms: Vec<Atom>, charge: i32, multiplicity: u32) -> Result<Self, PhysicsError> {
         Self::with_orbitals(atoms, charge, multiplicity, lowdin)
     }
@@ -139,7 +143,7 @@ impl Molecule {
     ///
     /// # Errors
     /// As [`new`](Self::new), the errors of `orbitals`, and
-    /// [`PhysicsError::InvalidIntegrals`] if it returns other than `K²`
+    /// [`PhysicsError::InvalidIntegrals`] also if it returns other than `K²`
     /// coefficients.
     pub(crate) fn with_orbitals(
         atoms: Vec<Atom>,
@@ -745,6 +749,7 @@ mod tests {
         let invalid_sector: Check = |e| matches!(e, PhysicsError::InvalidSector { .. });
         let unsupported: Check = |e| matches!(e, PhysicsError::UnsupportedOperation { .. });
         let unknown: Check = |e| matches!(e, PhysicsError::UnknownElement { .. });
+        let invalid_integrals: Check = |e| matches!(e, PhysicsError::InvalidIntegrals { .. });
         // (atoms, charge, multiplicity, expected error, a fact the message states)
         let cases: Vec<(Vec<Atom>, i32, u32, Check, &str)> = vec![
             (vec![], 0, 1, invalid_molecule, "no atoms"),
@@ -800,6 +805,22 @@ mod tests {
                 1,
                 invalid_molecule,
                 "nuclear repulsion",
+            ),
+            // Finite in angstrom, but not in bohr.
+            (
+                vec![h(1e308)],
+                0,
+                2,
+                invalid_integrals,
+                "orbital center is not finite",
+            ),
+            // Finite in bohr, but the integrals overflow.
+            (
+                vec![h(1e200), h(1e200 + 0.74e186)],
+                0,
+                1,
+                invalid_integrals,
+                "integral is not finite",
             ),
             (far_apart, 1, 1, unsupported, "32"),
             // Negative electron count: two protons, charge +3.
