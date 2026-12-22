@@ -355,6 +355,10 @@ class _SimulatorCache:
         ``noise_model``, built only when none is kept for them."""
         basis = () if noise_model is None else tuple(noise_model.basis_gates)
         key = (simulator_class, method, id(noise_model), basis)
+        # Hashed before the lookup: from Python 3.14 a dict reports an
+        # unhashable key as "cannot use 'tuple' as a dict key (unhashable
+        # type: ...)", while `hash` raises "unhashable type: ...", as Aer does.
+        hash(key)
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None:
