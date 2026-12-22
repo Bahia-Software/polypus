@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 
 use super::extract::UnsignedArg;
-use super::targets::{target_from_strings, ProgramFormat, Target};
+use super::targets::{ProgramFormat, Target};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::{validate_walltime, BackendConfig, OptionValue, DEFAULT_WALLTIME};
 
@@ -44,34 +44,6 @@ pub(super) fn build_backend_config(target: Target) -> PyResult<BackendConfig> {
         } => build_qmio_registered(program_format, options)?,
         Target::Registered { name, options } => BackendConfig::Registered { name, options },
     })
-}
-
-/// The [`BackendConfig`] the `infrastructure`/`backend` strings select:
-/// [`target_from_strings`], then [`build_backend_config`]. For callers that
-/// take only the strings (the native QML model).
-pub(super) fn config_from_strings(
-    infrastructure: &str,
-    backend: &str,
-    sim_method: &str,
-    noise_model: Option<Py<PyAny>>,
-    nodes: u32,
-    cores_per_qpu: u32,
-    walltime: Option<&str>,
-    fusion: Option<bool>,
-    options: Option<HashMap<String, OptionValue>>,
-) -> PyResult<BackendConfig> {
-    let target = target_from_strings(
-        infrastructure,
-        backend,
-        sim_method,
-        noise_model,
-        nodes,
-        cores_per_qpu,
-        walltime,
-        fusion,
-        options,
-    )?;
-    build_backend_config(target)
 }
 
 /// Reject the Aer-only arguments on an infrastructure that cannot honour them:
@@ -180,7 +152,8 @@ pub(super) fn validate_shots_and_qpus(shots: u32, n_qpus: u32) -> PyResult<()> {
 /// Validate the CUNQA allocation parameters at the Python-facing boundary. Only
 /// the `"cunqa"` infrastructure consumes `nodes`/`cores_per_qpu`/`walltime` (they
 /// flow to SLURM's `qraise` as the C-1 kwargs `n_nodes`/`cores_per_qpu`/`t` via
-/// `CunqaBackend`); the `local` and `qmio` arms of [`target_from_strings`]
+/// `CunqaBackend`); the `local` and `qmio` arms of
+/// [`target_from_strings`](super::targets::target_from_strings)
 /// ignore them, so validating unconditionally would reject harmless non-cunqa
 /// calls. A zero for either count has no sane meaning once it reaches SLURM, and
 /// a `walltime` that is not `HH:MM:SS` would only fail inside `qraise`, so
@@ -293,14 +266,37 @@ pub(super) fn checked_seed(
         .map_err(wrap)
 }
 
-/// The `dimensions` of `train` and `qml.train` within a `u32`, checked right
-/// before it is compared with the circuit's or the ansatz's parameters: a
+/// The `dimensions` of `train` and `qml.train`: the `count` free parameters
+/// of the `what` (`"circuit"` or `"ansatz"`) the optimizer binds a candidate
+/// to. Omitted, it is `count`. Given, it is checked within a `u32` first (a
 /// negative one is `dimensions must be an integer >= 0, got -1`, the bound of
-/// its type, since the binding takes `0` (some optimizers refuse it, C-5).
-pub(super) fn checked_dimensions(dimensions: &UnsignedArg<u32>) -> PyResult<u32> {
-    dimensions
-        .in_range("dimensions", NON_NEGATIVE, u32::MAX)
-        .map_err(configuration_error)
+/// its type, since the binding takes `0`; some optimizers refuse it, C-5), then
+/// against `count`, through `count()`, which is read only after that check.
+pub(super) fn resolved_dimensions(
+    dimensions: Option<&UnsignedArg<u32>>,
+    what: &str,
+    count: impl FnOnce() -> PyResult<usize>,
+) -> PyResult<u32> {
+    let given = dimensions
+        .map(|d| {
+            d.in_range("dimensions", NON_NEGATIVE, u32::MAX)
+                .map_err(configuration_error)
+        })
+        .transpose()?;
+    let count = count()?;
+    match given {
+        Some(given) if given as usize == count => Ok(given),
+        Some(given) => Err(configuration_error(format!(
+            "dimensions ({given}) does not match the {what}'s free parameters ({count})"
+        ))),
+        None => u32::try_from(count).map_err(|_| {
+            configuration_error(format!(
+                "the {what} has {count} free parameters, more than the {} an optimizer \
+                 can search",
+                u32::MAX
+            ))
+        }),
+    }
 }
 
 /// Maximum length accepted for the caller-supplied `id` prefix
@@ -354,6 +350,35 @@ pub(super) fn validate_id(id: &str) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bindings::targets::target_from_strings;
+
+    /// The [`BackendConfig`] the `infrastructure`/`backend` strings select:
+    /// [`target_from_strings`], then [`build_backend_config`], as the entry
+    /// points' `prepare::backend_config` resolves a string selection.
+    fn config_from_strings(
+        infrastructure: &str,
+        backend: &str,
+        sim_method: &str,
+        noise_model: Option<Py<PyAny>>,
+        nodes: u32,
+        cores_per_qpu: u32,
+        walltime: Option<&str>,
+        fusion: Option<bool>,
+        options: Option<HashMap<String, OptionValue>>,
+    ) -> PyResult<BackendConfig> {
+        let target = target_from_strings(
+            infrastructure,
+            backend,
+            sim_method,
+            noise_model,
+            nodes,
+            cores_per_qpu,
+            walltime,
+            fusion,
+            options,
+        )?;
+        build_backend_config(target)
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Direct unit coverage of the private entry-point helpers.
@@ -787,6 +812,7 @@ mod tests {
 
     #[test]
     fn validate_cunqa_allocation_checks_the_walltime_only_for_cunqa() {
+        pyo3::Python::initialize();
         let msg = |r: PyResult<()>| r.expect_err("must be rejected").to_string();
         assert!(
             msg(validate_cunqa_allocation("cunqa", 1, 2, Some("1-00:00:00"))).contains("HH:MM:SS")

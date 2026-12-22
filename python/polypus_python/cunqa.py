@@ -36,6 +36,7 @@ try:
 except ImportError:
     to_ir = None
 
+from . import cunqa_families  # noqa: E402
 from .infrastructure import Infraestructure  # noqa: E402
 from .local import (  # noqa: E402
     _SESSION_EQUIVALENCE_LOCK,
@@ -78,6 +79,53 @@ def _lower_to_cunqa_basis(qc):
         return transpile(qc, basis_gates=basis_gates, optimization_level=0)
 
 
+# Why the CUNQA path refuses a dynamic circuit (contract C-4, ADR 0011): the
+# text of `CUNQA_REJECTS_DYNAMIC` in crates/polypus-infrastructure/src/cunqa.rs,
+# which the entry points raise before `qraise`. This seal refuses one again for
+# a circuit that reaches it without them (the circuits of a QML model).
+_REJECTS_DYNAMIC = (
+    'infrastructure="cunqa" does not run dynamic circuits (a mid-circuit '
+    "measurement, a reset or a classically controlled gate) yet: CUNQA's dynamic "
+    "executor drops conditions and resets without an error; see "
+    "docs/adr/0011-dynamic-circuits.md"
+)
+
+# Qiskit's classical control flow; each makes a dynamic circuit.
+_CONTROL_FLOW = ("if_else", "while_loop", "for_loop", "switch_case")
+
+
+def _is_dynamic(qc):
+    """Whether the Qiskit circuit ``qc`` is dynamic, as
+    ``polypus_circuit::is_dynamic`` and ``dynamic_features`` in
+    ``crates/polypus/src/bindings/compatibility.rs`` classify it: a ``reset``,
+    classical control flow, a legacy ``c_if`` condition, or a gate on a qubit
+    after its measurement (a ``barrier`` and a second ``measure`` are not)."""
+    measured = set()
+    for instruction in qc.data:
+        operation = instruction.operation
+        name = operation.name
+        if name in _CONTROL_FLOW or name == "reset":
+            return True
+        if getattr(operation, "condition", None) is not None:
+            return True
+        qubits = {qc.find_bit(q).index for q in instruction.qubits}
+        if name == "measure":
+            measured |= qubits
+        elif name != "barrier" and qubits & measured:
+            return True
+    return False
+
+
+def _reject_dynamic(qc):
+    if _is_dynamic(qc):
+        # Imported here, not at module level: `polypus` (the extension)
+        # imports this package at runtime, so a top-level import would be
+        # circular.
+        from polypus import CunqaError
+
+        raise CunqaError(_REJECTS_DYNAMIC)
+
+
 def _prepare(qc):
     """The circuit ``run_qcs`` sends for ``qc`` and the classical bits to read
     its counts from (``_with_full_readout``).
@@ -89,9 +137,12 @@ def _prepare(qc):
     Contract C-3 reads a circuit without measurements out on the full quantum
     register. CUNQA's vQPUs return no counts for one (CUNQA 3.0.0 fails the job
     with "key 'counts' not found", #253), so the read-out is added here as on
-    the local Aer path, after lowering."""
+    the local Aer path, after lowering.
+
+    A dynamic circuit raises ``polypus.CunqaError`` (``_reject_dynamic``)."""
     if isinstance(qc, str):
         qc = QuantumCircuit.from_qasm_str(qc)
+    _reject_dynamic(qc)
     return _with_full_readout(_lower_to_cunqa_basis(qc))
 
 
@@ -114,7 +165,9 @@ def _convert(qc):
 # a wave fails, so a family raised again under the same name, or one whose
 # handles went bad, is looked up afresh.
 _QPUS = {}
-_QPUS_LOCK = threading.Lock()
+# Reentrant: the SIGTERM handler (`cunqa_families`) forgets a family's handles
+# on the main thread, which may be inside `_qpus_for` when the signal lands.
+_QPUS_LOCK = threading.RLock()
 
 
 def _qpus_for(family_id):
@@ -128,6 +181,12 @@ def _qpus_for(family_id):
 def _forget(family_id):
     with _QPUS_LOCK:
         _QPUS.pop(family_id, None)
+
+
+def _release(family):
+    """The family's release on SIGTERM (`cunqa_families`)."""
+    _forget(family)
+    qdrop(family)
 
 
 class Cunqa(Infraestructure):
@@ -157,7 +216,19 @@ class Cunqa(Infraestructure):
         if backend:
             qraise_kwargs["backend"] = backend
 
-        family = qraise(n, t, **qraise_kwargs)
+        # Families left by processes of this host that died without releasing
+        # them, and the release of this one on SIGTERM (#437), tracked from
+        # before `qraise`, which waits for SLURM to start the job.
+        cunqa_families.reap(qdrop)
+        cunqa_families.register(
+            family_name, lambda: _release(family_name), pending=True
+        )
+        try:
+            family = qraise(n, t, **qraise_kwargs)
+        except BaseException:
+            cunqa_families.abandon(family_name, qdrop)
+            raise
+        cunqa_families.raised(family_name, family, lambda: _release(family))
         return family
 
     def drop_qpus(self, **kwargs) -> object:
@@ -168,7 +239,8 @@ class Cunqa(Infraestructure):
         # take a job id), so `family` is what must be forwarded here.
         family = kwargs["family"]
         _forget(family)
-        qdrop(family)
+        # Not dropped twice when the SIGTERM handler released it already.
+        cunqa_families.drop(family, qdrop)
         return None
 
     def run_qcs(self, **args) -> object:
@@ -207,6 +279,11 @@ class Cunqa(Infraestructure):
         # Absent/empty keeps CUNQA's own default rather than guessing one.
         sim_method = args.get("sim_method") or None
 
+        if cunqa_families.released(family_id):
+            raise RuntimeError(
+                f"CUNQA family {family_id!r} was released on SIGTERM; "
+                "nothing more runs on it"
+            )
         qpus = _qpus_for(family_id)
 
         # Asynchronously run the quantum circuits on the QPUs

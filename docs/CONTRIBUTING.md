@@ -135,7 +135,8 @@ Optional git hooks run the formatting checks before each commit:
 A few tests skip when what they need is missing. CI provides it and sets a
 variable that turns those skips into failures: `POLYPUS_REQUIRE_LLVM_AS=1`
 for the QIR tests that run `llvm-as` (Rust and Python), `POLYPUS_REQUIRE_AER=1`
-for the Aer conformance battery, and `POLYPUS_REQUIRE_FIXTURES_QISKIT=1` in the
+for the Aer conformance battery and the dynamic-circuit Aer parity tests
+(`just dynamic-aer`), and `POLYPUS_REQUIRE_FIXTURES_QISKIT=1` in the
 leg that installs the Qiskit `tests/python/qasm3_fixtures.py` names, for the
 pinned OpenQASM 3 fixtures (contract C-10). The other legs use the latest
 Qiskit, where those fixture tests skip. The latest-Python leg installs pinned
@@ -163,7 +164,7 @@ Four jobs use another toolchain, the one the justfile names: `msrv` checks
 the workspace with the MSRV (`rust-version` in `Cargo.toml`);
 `rust-minimal-versions` resolves the dependency floors with a dated nightly
 (and builds with the pinned Rust); `fuzz` and `miri` fuzz the OpenQASM
-importers and run Miri over `polypus-sim`'s `unsafe` kernels on that nightly.
+importers and run Miri over `polypus-sim`'s parallel kernels on that nightly.
 
 A green run is a **precondition** for opening a PR, not something to fix
 afterwards.
@@ -291,7 +292,7 @@ against each. A mutant the tests fail on is *caught*; one they pass on is
 *missed*, a behaviour no test checks. One job runs each crate, except the three
 slowest, which are split into round-robin shards sized to keep each job well
 under the step's 180-minute limit: `polypus-circuit` in two, `polypus-sim` in
-three and `polypus-physics` in eight (`--shard K/N --sharding round-robin`,
+five and `polypus-physics` in eight (`--shard K/N --sharding round-robin`,
 every N-th mutant). Each job writes its caught, missed, timed-out and unviable
 mutants and the score, caught / (caught + missed), in its summary, and keeps
 `missed.txt` and `outcomes.json` as the `mutants-<crate>-<K>of<N>` artifact for
@@ -320,11 +321,11 @@ cargo install cargo-mutants --locked --version 27.1.0
 cargo mutants --package polypus-observable --all-features           # the whole crate
 cargo mutants --package polypus-observable --all-features --list    # its mutants, without running them
 cargo mutants --package polypus-observable --all-features --file crates/polypus-observable/src/qubo.rs --re 'from_matrix'
-cargo mutants --package polypus-sim --all-features --shard 1/3 --sharding round-robin   # one CI job's shard
+cargo mutants --package polypus-sim --all-features --shard 1/5 --sharding round-robin   # one CI job's shard
 # As the CI job runs it, with the same cap on each test process (x86-64 Linux, util-linux's prlimit;
 # on another target the variable name changes, and without the right one the cap is silently not applied):
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --as=6442450944" \
-  cargo mutants --package polypus-sim --all-features --jobs 2 --shard 1/3 --sharding round-robin
+  cargo mutants --package polypus-sim --all-features --jobs 2 --shard 1/5 --sharding round-robin
 ```
 
 Kill a missed mutant with a test of the behaviour it changes, not by

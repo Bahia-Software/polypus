@@ -82,18 +82,11 @@ class TestTypes:
             (entry, argument)
             for entry in QISKIT_ENTRY_POINTS
             for argument in ["shots", "n_qpus"]
-        ]
-        + [
-            (entry, argument)
-            for entry in ["train", "qml.train"]
-            for argument in ["dimensions", "nodes", "cores_per_qpu"]
         ],
     )
     def test_none_is_a_type_error_where_the_argument_does_not_take_it(
         self, monkeypatch, entry, argument
     ):
-        # Guard: in `train` and `qml.train`, `nodes=None` is still the missing
-        # argument's `TypeError` without `target=`.
         fake = FakeCunqa().install(monkeypatch)
         with pytest.raises(TypeError):
             QISKIT_ENTRY_POINTS[entry](**{argument: None})
@@ -103,7 +96,7 @@ class TestTypes:
 class TestNone:
     """Guards: `None` keeps meaning "not given" where it did."""
 
-    @pytest.mark.parametrize("entry", ["run_quantum_circuit", "qml.predict"])
+    @pytest.mark.parametrize("entry", sorted(QISKIT_ENTRY_POINTS))
     def test_none_allocation_reaches_cunqa_as_the_defaults(self, monkeypatch, entry):
         fake = FakeCunqa().install(monkeypatch)
         QISKIT_ENTRY_POINTS[entry](nodes=None, cores_per_qpu=None, seed=None)
@@ -225,7 +218,12 @@ class TestOrder:
         unbound = polypus.Circuit(1).ry(0, polypus.Param(0)).measure_all()
         with pytest.raises(polypus.ConfigurationError, match="unbound parameters"):
             polypus.run_quantum_circuit(
-                unbound, 16, infrastructure="cunqa", nodes=1, cores_per_qpu=1, seed=-1
+                unbound,
+                shots=16,
+                infrastructure="cunqa",
+                nodes=1,
+                cores_per_qpu=1,
+                seed=-1,
             )
         assert fake.calls == []
 
@@ -387,8 +385,8 @@ class TestSignatures:
             (
                 polypus.train,
                 {
-                    "nodes": None,
-                    "cores_per_qpu": None,
+                    "nodes": 1,
+                    "cores_per_qpu": 2,
                     "seed": None,
                     "final_shots": None,
                 },
@@ -396,8 +394,8 @@ class TestSignatures:
             (
                 polypus.qml.train,
                 {
-                    "nodes": None,
-                    "cores_per_qpu": None,
+                    "nodes": 1,
+                    "cores_per_qpu": 2,
                     "seed": None,
                     "final_shots": None,
                 },

@@ -35,31 +35,34 @@ use polypus_qml::{
     RotationAxis, SimplifiedTwoDesignAnsatz, StronglyEntanglingAnsatz, ValidationError,
 };
 
-use super::backend_config::{
-    checked_allocation, checked_seed, checked_shots_and_qpus, config_from_strings, validate_id,
-};
+use super::backend_config::checked_seed;
 use super::callback::validate_callback;
 use super::circuit::Circuit;
-use super::extract::{extract_labels, extract_unsigned, OutOfRangeCount, RealReader, UnsignedArg};
+use super::extract::{
+    extract_labels, extract_unsigned, non_finite_feature, non_finite_label, real_arg,
+    OutOfRangeCount, RealReader, UnsignedArg,
+};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     is_rotosolve, method_from_pyclass, training_observer, validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
-use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
-use super::seeds::{
-    check_seed_for_backend, method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id,
+use super::prepare::{self, CheckedArguments, Entry, TargetArgs};
+use super::results::{
+    counts_to_pylist, finish_optimization, log_training_start, program_format_field, RunResult,
 };
+use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
+use super::targets::{Manifest, Selection};
 use crate::evaluation::{
     candidate_window_size, Label, MinibatchConfig, OracleErrorSlot, QmlOracleFactory, QmlSource,
 };
 use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::{
-    AdjointTask, BackendError, BoundCircuit, CancelToken, Counts, ExecutionConfig, Infrastructure,
-    InfrastructureError, NativeStatevectorBackend, OptLevel, QuantumBackend, RunParams,
+    AdjointTask, BackendError, BoundCircuit, CancelToken, Counts, ExecutionConfig,
+    InfrastructureError, NativeStatevectorBackend, QuantumBackend, RunParams,
 };
-use crate::orchestration::{Resources, RunCircuitFlow, Scheduler, TrainFlow};
+use crate::orchestration::{RunCircuitFlow, Scheduler, TrainFlow};
 
 /// A `polypus-qml` [`ValidationError`] as a Python `ValueError`. A free function
 /// because both types are foreign here (the orphan rule forbids a `From`), as
@@ -75,6 +78,62 @@ fn validation_to_py_err(e: ValidationError) -> PyErr {
 /// `ValueError`, as `polypus.Circuit`'s do.
 fn validation_to_config_err(e: ValidationError) -> PyErr {
     configuration_error(e.to_string())
+}
+
+/// How a native reader's rows came from Python, to name a value in them.
+#[derive(Clone, Copy)]
+enum RowsArg<'a> {
+    /// Rows of the argument (`x`, `x1`, `x2`): a value is `x[r][c]`.
+    Rows(&'a str),
+    /// The one sample `x` of `circuit`, read as a single row: a value is
+    /// `x[c]`.
+    Sample(&'a str),
+}
+
+/// The message for a [`ValidationError::NonFiniteFeature`] that
+/// `Dataset::from_rows(rows, labels)` returned, naming the value as the Qiskit
+/// path names one of `x_train` (C-8): the Python argument, its 0-based
+/// position and the value, read back from `rows`. The variant holds no value
+/// and the pure crate knows no argument names, hence this (#695). `None` for
+/// any other error, or if the position does not hold a non-finite value: the
+/// caller then keeps the error's own `Display`.
+fn named_non_finite_feature(
+    err: &ValidationError,
+    rows: &[Vec<f64>],
+    rows_arg: RowsArg<'_>,
+) -> Option<String> {
+    let ValidationError::NonFiniteFeature { sample, index } = *err else {
+        return None;
+    };
+    let value = rows
+        .get(sample)?
+        .get(index)
+        .copied()
+        .filter(|v| !v.is_finite())?;
+    Some(match rows_arg {
+        RowsArg::Rows(name) => non_finite_feature(format_args!("{name}[{sample}][{index}]"), value),
+        RowsArg::Sample(name) => non_finite_feature(format_args!("{name}[{index}]"), value),
+    })
+}
+
+/// The message for a [`ValidationError::NonFiniteLabel`], as
+/// [`named_non_finite_feature`] names a feature: `labels_name[i]` and the
+/// value, read back from `labels`. Only `qml.Dataset(x, y)` needs it: `fit`'s
+/// `y` is refused earlier, by [`extract_labels`], with the same text. `None`
+/// as for a feature.
+fn named_non_finite_label(
+    err: &ValidationError,
+    labels: &[f64],
+    labels_name: &str,
+) -> Option<String> {
+    let ValidationError::NonFiniteLabel { sample } = *err else {
+        return None;
+    };
+    let value = labels.get(sample).copied().filter(|v| !v.is_finite())?;
+    Some(non_finite_label(
+        format_args!("{labels_name}[{sample}]"),
+        value,
+    ))
 }
 
 /// `ob` as a `usize`, the conversion every count-like argument of the native
@@ -411,7 +470,9 @@ pub struct PyObservable {
 #[pymethods]
 impl PyObservable {
     #[new]
-    fn new(terms: Vec<(f64, Bound<'_, PyAny>)>) -> PyResult<Self> {
+    fn new(
+        #[pyo3(from_py_with = real_arg::terms)] terms: Vec<(f64, Bound<'_, PyAny>)>,
+    ) -> PyResult<Self> {
         let mut parsed = Vec::with_capacity(terms.len());
         for (at, (coefficient, term)) in terms.iter().enumerate() {
             let factors = term_factors(term, ("term", at))?;
@@ -915,7 +976,7 @@ impl PyReadout {
     fn new(
         observables: Vec<Bound<'_, PyAny>>,
         decision: &str,
-        threshold: Option<f64>,
+        #[pyo3(from_py_with = real_arg::threshold)] threshold: Option<f64>,
     ) -> PyResult<Self> {
         let decision = parse_decision(decision, threshold)?;
         let observables = observables
@@ -991,8 +1052,11 @@ impl PyDataset {
             // labels; `labeled` keeps them from ever reaching a supervised loss.
             None => (vec![0.0; rows.len()], false),
         };
-        let inner =
-            polypus_qml::Dataset::from_rows(&rows, &labels).map_err(validation_to_py_err)?;
+        let inner = polypus_qml::Dataset::from_rows(&rows, &labels).map_err(|e| {
+            named_non_finite_feature(&e, &rows, RowsArg::Rows("x"))
+                .or_else(|| named_non_finite_label(&e, &labels, "y"))
+                .map_or_else(|| validation_to_py_err(e), PyValueError::new_err)
+        })?;
         Ok(PyDataset { inner, labeled })
     }
 
@@ -1028,7 +1092,7 @@ impl PyDataset {
     #[pyo3(signature = (test_fraction, seed=None))]
     fn train_test_split(
         &self,
-        test_fraction: f64,
+        #[pyo3(from_py_with = real_arg::test_fraction)] test_fraction: f64,
         seed: Option<UnsignedArg<u64>>,
     ) -> PyResult<(Self, Self)> {
         // A builder: a plain `ValueError`, as `test_fraction`'s (C-11).
@@ -1054,7 +1118,11 @@ impl PyDataset {
     /// Min–max scale every feature in place into `[lo, hi]`, with ranges taken
     /// from this dataset. A constant feature maps to `lo`. `[0, π]` suits angle
     /// encoding.
-    fn scale_features_to(&mut self, lo: f64, hi: f64) {
+    fn scale_features_to(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::lo)] lo: f64,
+        #[pyo3(from_py_with = real_arg::hi)] hi: f64,
+    ) {
         self.inner.scale_features_to(lo, hi);
     }
 
@@ -1067,7 +1135,12 @@ impl PyDataset {
     /// Min–max scale every feature in place into `[lo, hi]` with the given
     /// `ranges` (one per feature, else `ValueError`). Values outside a range map
     /// linearly outside `[lo, hi]`, as a frozen scaler should.
-    fn scale_features_with(&mut self, ranges: Vec<(f64, f64)>, lo: f64, hi: f64) -> PyResult<()> {
+    fn scale_features_with(
+        &mut self,
+        #[pyo3(from_py_with = real_arg::ranges)] ranges: Vec<(f64, f64)>,
+        #[pyo3(from_py_with = real_arg::lo)] lo: f64,
+        #[pyo3(from_py_with = real_arg::hi)] hi: f64,
+    ) -> PyResult<()> {
         self.inner
             .scale_features_with(&ranges, lo, hi)
             .map_err(validation_to_py_err)
@@ -1218,8 +1291,13 @@ impl Model {
 
     /// Bind trained parameters (typically a `TrainResult.best_params`) into a
     /// [`TrainedModel`] for inference. There must be exactly `num_params` of
-    /// them, all finite. The model itself is unchanged.
-    fn bind(&self, params: Vec<f64>) -> PyResult<TrainedModel> {
+    /// them, all finite (a `ValueError` otherwise), and real: a complex one,
+    /// Python's or NumPy's, whatever its imaginary part, is a `TypeError`
+    /// naming its position (`params[i]`). The model itself is unchanged.
+    fn bind(
+        &self,
+        #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
+    ) -> PyResult<TrainedModel> {
         let inner = polypus_qml::TrainedModel::new(self.spec.clone(), params)
             .map_err(validation_to_py_err)?;
         Ok(TrainedModel { inner })
@@ -1237,7 +1315,11 @@ impl Model {
     /// not finite, is a `ValueError`; a complex value (Python's or NumPy's,
     /// whatever its imaginary part) is a `TypeError` naming its position.
     #[pyo3(signature = (x, params=None))]
-    fn circuit(&self, x: &Bound<'_, PyAny>, params: Option<Vec<f64>>) -> PyResult<Circuit> {
+    fn circuit(
+        &self,
+        x: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = real_arg::params)] params: Option<Vec<f64>>,
+    ) -> PyResult<Circuit> {
         match params {
             None => sample_circuit(&self.spec, x, None),
             Some(params) => self.bind(params)?.circuit(x),
@@ -1264,7 +1346,8 @@ impl Model {
     ///   reported `best_fitness` is always on the whole training set (C-5).
     /// - **`initial_point`** starts the optimizer from a given point, such as
     ///   the `params` of a `TrainedModel` read back with `qml.load` to keep
-    ///   training it: `num_params` finite numbers, with `train`'s rules (C-5).
+    ///   training it: `num_params` finite numbers, with `train`'s rules (C-5);
+    ///   a complex one is a `TypeError` naming its position.
     /// - **`final_shots`** re-evaluates the best candidates with that many
     ///   shots once the optimizer has stopped, as in `train`, on every training
     ///   sample even with `batch_size`, into `TrainResult.final_params` and
@@ -1329,7 +1412,7 @@ impl Model {
         id: &str,
         exact: bool,
         batch_size: Option<BatchSizeArg>,
-        initial_point: Option<Vec<f64>>,
+        #[pyo3(from_py_with = real_arg::initial_point)] initial_point: Option<Vec<f64>>,
         final_shots: Option<UnsignedArg<u32>>,
         callback: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
@@ -1337,10 +1420,28 @@ impl Model {
         let py = x.py();
         // Read Python's log levels before the GIL is released below (`python_log`).
         super::python_log::refresh_levels(py);
-        let (shots, n_qpus) = checked_shots_and_qpus(&shots, &n_qpus)?;
-        let (nodes, cores_per_qpu) =
-            checked_allocation(infrastructure, &nodes, &cores_per_qpu, walltime.as_deref())?;
-        validate_id(id)?;
+        let backend = resolve_backend(backend, infrastructure);
+        let selection = prepare::select(TargetArgs {
+            target: None,
+            infrastructure: Some(infrastructure.to_owned()),
+            backend,
+            sim_method,
+            noise_model,
+            // Native circuits never ask for fusion here: `None` keeps the
+            // backend's default.
+            fusion: None,
+            nodes: Some(nodes),
+            cores_per_qpu: Some(cores_per_qpu),
+            walltime,
+        })?;
+        let checked = prepare::check_arguments(
+            Entry::ModelFit,
+            &selection,
+            &shots,
+            &n_qpus,
+            Some(id.to_owned()),
+        )?;
+        let (shots, n_qpus) = (checked.shots, checked.n_qpus);
         let loss = loss.map(parse_loss).transpose()?;
         let seed = checked_seed(seed.as_ref(), configuration_error)?;
         let effective_seed = resolve_optimizer_seed(seed, method_seed(method), random_seed)?;
@@ -1355,7 +1456,6 @@ impl Model {
         validate_method(method, dimensions, initial_point.as_deref())?;
         let final_shots = validate_final_shots(final_shots.as_ref())?;
         let callback = validate_callback(callback.as_ref())?;
-        let backend = resolve_backend(backend, infrastructure);
         if exact && !(infrastructure == "local" && super::targets::is_native_device(backend)) {
             return Err(configuration_error(
                 "exact=True needs infrastructure=\"local\" and backend=\"polypus\": only the \
@@ -1394,32 +1494,29 @@ impl Model {
             }
             None => None,
         };
-        let exact = exact.then(|| Arc::new(NativeStatevectorBackend::new(effective_seed)));
-
-        // Native circuits never ask for fusion here: `None` keeps the backend's
-        // default.
-        let backend_config = config_from_strings(
-            infrastructure,
-            backend,
-            sim_method,
-            noise_model.map(|nm| nm.unbind()),
-            nodes,
-            cores_per_qpu,
-            walltime.as_deref(),
-            None,
-            options.map(OptionsArg::into_inner),
+        // `manifest` is what the start record reports: `"qmio"` and the program
+        // format on QMIO, as in `run_quantum_circuit`.
+        // On the native simulator, its gate-parallel threshold is calibrated
+        // here, as in `run_quantum_circuit` and `train` (#615).
+        let (backend_config, manifest) = prepare::backend_config(
+            py,
+            selection,
+            checked.allocation,
+            options,
+            Some(effective_seed),
         )?;
-        check_seed_for_backend(Some(effective_seed), &backend_config)?;
-        let effective_id = unique_id(id)?;
-        let config = Arc::new(ExecutionConfig {
-            id: effective_id.clone(),
+        // Built only now: building a simulator fixes the process's threshold,
+        // so the exact path runs with the one just calibrated (#615).
+        let exact = exact.then(|| Arc::new(NativeStatevectorBackend::new(effective_seed)));
+        let effective_id = unique_id(&checked.id)?;
+        let config = Arc::new(prepare::execution_config(
+            effective_id.clone(),
             shots,
             n_qpus,
-            infrastructure: infrastructure.to_string(),
+            infrastructure.to_owned(),
             backend_config,
-            opt_level: OptLevel::default(),
-            seed: Some(effective_seed),
-        });
+            Some(effective_seed),
+        ));
         // Converted before the backend exists, as in `train`, so a failure here
         // cannot leave it (a CUNQA `qraise`) unclosed.
         let errors = OracleErrorSlot::new();
@@ -1427,7 +1524,8 @@ impl Model {
         log_training_start(
             &effective_id,
             infrastructure,
-            backend,
+            &manifest.backend,
+            manifest.program_format,
             n_qpus,
             shots,
             effective_seed,
@@ -1452,36 +1550,17 @@ impl Model {
         // GIL released for the run, as in `train`; the interrupt token keeps
         // Ctrl+C prompt between waves. The backend is created, run, closed and
         // dropped inside that `detach`, its pairing's error path included
-        // (`scheduler_over` closes it there), as in `train` (#657).
+        // (`prepare::scheduler_over` closes it there), as in `train` (#657).
         let token = interruptible_token();
         let result = py
             .detach(|| -> Result<_, InfrastructureError> {
-                let backend = Infrastructure::create_backend(&config)
-                    .map_err(InfrastructureError::Backend)?;
-                let scheduler = scheduler_over(backend, config.run_params())?;
+                let scheduler = prepare::scheduler(&config, None)?;
                 let out = scheduler.run_cancellable(flow, &token);
                 scheduler.close();
                 Ok(out)
             })
             .map_err(crate::exceptions::infrastructure_error_to_pyerr)?;
         finish_optimization(py, result, effective_seed, effective_id, start)
-    }
-}
-
-/// One scheduler over `backend`, with its default planner, for a run that
-/// owns the backend. Should the pairing fail (`Resources::new`), the backend
-/// is closed before the error returns, so no allocation it holds (a CUNQA
-/// `qraise`) outlives the call.
-fn scheduler_over(
-    backend: Arc<dyn QuantumBackend>,
-    params: RunParams,
-) -> Result<Scheduler, InfrastructureError> {
-    match Resources::new(Arc::clone(&backend), None, Arc::new(params)) {
-        Ok(resources) => Ok(Scheduler::ephemeral(resources)),
-        Err(e) => {
-            backend.close();
-            Err(e)
-        }
     }
 }
 
@@ -1547,8 +1626,10 @@ fn native_dataset(
     // Unlabeled: zeros satisfy the pure crate; `labeled` keeps a supervised loss
     // from ever training against them (plan F3).
     let labels = labels.unwrap_or_else(|| vec![0.0; rows.len()]);
-    let dataset =
-        polypus_qml::Dataset::from_rows(&rows, &labels).map_err(validation_to_config_err)?;
+    let dataset = polypus_qml::Dataset::from_rows(&rows, &labels).map_err(|e| {
+        named_non_finite_feature(&e, &rows, RowsArg::Rows("x"))
+            .map_or_else(|| validation_to_config_err(e), configuration_error)
+    })?;
     Ok((dataset, labeled))
 }
 
@@ -1615,7 +1696,7 @@ impl ExactResult {
 /// The execution arguments `TrainedModel.predict` and `run`, and `qml.expval`,
 /// `qml.jacobian`, `qml.vjp` and `qml.kernel_matrix`, share, as they come
 /// from Python: the integers not yet checked against their types' range
-/// ([`check`](Self::check) and [`into_config`](Self::into_config) do it).
+/// ([`check`](Self::check) and [`CheckedExecution::into_config`] do it).
 struct Execution<'a, 'py> {
     shots: UnsignedArg<u32>,
     infrastructure: &'a str,
@@ -1631,32 +1712,43 @@ struct Execution<'a, 'py> {
     exact: bool,
 }
 
-/// What [`Execution::check`] has checked: the backend it resolved, and the
-/// integers, each within its type and past its own rule.
+/// What [`Execution::check`] has checked: the backend it resolved, the
+/// [`Selection`] and the [`CheckedArguments`] of `bindings/prepare.rs`, and
+/// what [`into_config`](Self::into_config) still checks or reads.
 struct CheckedExecution<'a> {
+    infrastructure: &'a str,
     backend: &'a str,
-    shots: u32,
-    n_qpus: u32,
-    nodes: u32,
-    cores_per_qpu: u32,
+    exact: bool,
+    options: Option<OptionsArg>,
+    seed: Option<UnsignedArg<u64>>,
+    selection: Selection,
+    arguments: CheckedArguments,
 }
 
 impl<'a> Execution<'a, '_> {
-    /// The checks that need no data: `shots` and `n_qpus`
-    /// ([`checked_shots_and_qpus`]), `nodes`, `cores_per_qpu` and the CUNQA
-    /// allocation ([`checked_allocation`]), then `exact` against the backend,
-    /// which it resolves (`backend=None` by infrastructure). Each a
+    /// The checks that need no data, for `entry`: [`prepare::select`] and
+    /// [`prepare::check_arguments`] (`shots` and `n_qpus`, then `nodes`,
+    /// `cores_per_qpu` and the CUNQA allocation), then `exact` against the
+    /// backend, which it resolves (`backend=None` by infrastructure). Each a
     /// `polypus.ConfigurationError`. The `seed` waits for
-    /// [`into_config`](Self::into_config).
-    fn check(&self) -> PyResult<CheckedExecution<'a>> {
-        let (shots, n_qpus) = checked_shots_and_qpus(&self.shots, &self.n_qpus)?;
-        let (nodes, cores_per_qpu) = checked_allocation(
-            self.infrastructure,
-            &self.nodes,
-            &self.cores_per_qpu,
-            self.walltime.as_deref(),
-        )?;
+    /// [`into_config`](CheckedExecution::into_config).
+    fn check(self, entry: Entry) -> PyResult<CheckedExecution<'a>> {
         let backend = resolve_backend(self.backend, self.infrastructure);
+        let selection = prepare::select(TargetArgs {
+            target: None,
+            infrastructure: Some(self.infrastructure.to_owned()),
+            backend,
+            sim_method: self.sim_method,
+            noise_model: self.noise_model,
+            // Native circuits never ask for fusion here: `None` keeps the
+            // backend's default.
+            fusion: None,
+            nodes: Some(self.nodes),
+            cores_per_qpu: Some(self.cores_per_qpu),
+            walltime: self.walltime,
+        })?;
+        let arguments =
+            prepare::check_arguments(entry, &selection, &self.shots, &self.n_qpus, None)?;
         if self.exact
             && !(self.infrastructure == "local" && super::targets::is_native_device(backend))
         {
@@ -1666,24 +1758,28 @@ impl<'a> Execution<'a, '_> {
             ));
         }
         Ok(CheckedExecution {
+            infrastructure: self.infrastructure,
             backend,
-            shots,
-            n_qpus,
-            nodes,
-            cores_per_qpu,
+            exact: self.exact,
+            options: self.options,
+            seed: self.seed,
+            selection,
+            arguments,
         })
     }
+}
 
-    /// The run's [`ExecutionConfig`] for what [`check`](Self::check) returned,
-    /// with an `id` of `id_prefix` plus a UUID and the seed: an explicit one
-    /// outside a `u64` is a `polypus.ConfigurationError`; then `None` on
-    /// `qmio`, where an explicit one is a `polypus.ConfigurationError`, else
-    /// the explicit one or one drawn from OS entropy (C-7).
-    fn into_config(
-        self,
-        checked: CheckedExecution<'_>,
-        id_prefix: &str,
-    ) -> PyResult<ExecutionConfig> {
+impl CheckedExecution<'_> {
+    /// The run's [`ExecutionConfig`], with an `id` of the entry point's prefix
+    /// plus a UUID and the seed: an explicit one outside a `u64` is a
+    /// `polypus.ConfigurationError`; then `None` on `qmio`, where an explicit
+    /// one is a `polypus.ConfigurationError`, else the explicit one or one
+    /// drawn from OS entropy (C-7). Then [`prepare::backend_config`], which,
+    /// when the run goes to the native simulator, exact runs included,
+    /// calibrates its gate-parallel threshold, as in `run_quantum_circuit`
+    /// (#615). With it, the run's [`Manifest`]: on QMIO, `"qmio"` and the
+    /// program format.
+    fn into_config(self, py: Python<'_>) -> PyResult<(ExecutionConfig, Manifest)> {
         let explicit_seed = checked_seed(self.seed.as_ref(), configuration_error)?;
         // As in `run_quantum_circuit` (C-7): `qmio` is hardware, so a seed there
         // would be silently ineffective.
@@ -1697,27 +1793,22 @@ impl<'a> Execution<'a, '_> {
         } else {
             Some(seed_or_entropy(explicit_seed, random_seed)?)
         };
-        let backend_config = config_from_strings(
-            self.infrastructure,
-            checked.backend,
-            self.sim_method,
-            self.noise_model.map(|nm| nm.unbind()),
-            checked.nodes,
-            checked.cores_per_qpu,
-            self.walltime.as_deref(),
-            None,
-            self.options.map(OptionsArg::into_inner),
-        )?;
-        check_seed_for_backend(seed, &backend_config)?;
-        Ok(ExecutionConfig {
-            id: unique_id(id_prefix)?,
-            shots: checked.shots,
-            n_qpus: checked.n_qpus,
-            infrastructure: self.infrastructure.to_string(),
-            backend_config,
-            opt_level: OptLevel::default(),
+        let (backend_config, manifest) = prepare::backend_config(
+            py,
+            self.selection,
+            self.arguments.allocation,
+            self.options,
             seed,
-        })
+        )?;
+        let config = prepare::execution_config(
+            unique_id(&self.arguments.id)?,
+            self.arguments.shots,
+            self.arguments.n_qpus,
+            self.infrastructure.to_owned(),
+            backend_config,
+            seed,
+        );
+        Ok((config, manifest))
     }
 }
 
@@ -1729,6 +1820,8 @@ struct RowsRun {
     id: String,
     seed: Option<u64>,
     backend: String,
+    /// On QMIO, the program format the rows went in (C-7).
+    program_format: Option<&'static str>,
     infrastructure: String,
 }
 
@@ -1826,6 +1919,7 @@ impl TrainedModel {
     fn run_rows(
         &self,
         x: &Bound<'_, PyAny>,
+        entry: Entry,
         exec: Execution<'_, '_>,
         read: RowRead,
     ) -> PyResult<RowsRun> {
@@ -1833,8 +1927,7 @@ impl TrainedModel {
         // Read Python's log levels before the GIL is released below (`python_log`).
         super::python_log::refresh_levels(py);
         let start = Instant::now();
-        let checked = exec.check()?;
-        let backend = checked.backend;
+        let checked = exec.check(entry)?;
         // The labels play no part in inference.
         let (rows, _) = native_dataset(x, None)?;
         let compiled = self
@@ -1850,17 +1943,21 @@ impl TrainedModel {
             })
             .collect::<PyResult<Vec<_>>>()?;
         let (infrastructure, n_qpus, shots, exact) = (
-            exec.infrastructure,
-            checked.n_qpus,
-            checked.shots,
-            exec.exact,
+            checked.infrastructure,
+            checked.arguments.n_qpus,
+            checked.arguments.shots,
+            checked.exact,
         );
-        let config = exec.into_config(checked, &format!("qml_{n_qpus}_{infrastructure}"))?;
+        let (config, manifest) = checked.into_config(py)?;
+        // The device the run reports: `"qmio"` on QMIO, as in
+        // `run_quantum_circuit`.
+        let backend = manifest.backend;
         let (id, seed) = (config.id.clone(), config.seed);
         log::info!(
             "qml inference {id} starting: rows={}, infrastructure={infrastructure}, \
-             backend={backend}, n_qpus={n_qpus}, shots={shots}, exact={exact}, seed={seed:?}",
+             backend={backend}{}, n_qpus={n_qpus}, shots={shots}, exact={exact}, seed={seed:?}",
             circuits.len(),
+            program_format_field(manifest.program_format),
         );
         let results = if exact {
             let native = NativeStatevectorBackend::new(seed.unwrap_or_default());
@@ -1879,9 +1976,7 @@ impl TrainedModel {
             // One run, GIL released, the rows in waves of the backend's
             // concurrency; Ctrl+C is honoured between waves.
             py.detach(move || -> Result<Vec<Counts>, InfrastructureError> {
-                let backend = Infrastructure::create_backend(&config)
-                    .map_err(InfrastructureError::Backend)?;
-                let scheduler = scheduler_over(backend, config.run_params())?;
+                let scheduler = prepare::scheduler(&config, None)?;
                 let out = scheduler.run_cancellable(
                     RunCircuitFlow {
                         circuits,
@@ -1905,7 +2000,8 @@ impl TrainedModel {
             results,
             id,
             seed,
-            backend: backend.to_string(),
+            backend,
+            program_format: manifest.program_format,
             infrastructure: infrastructure.to_string(),
         })
     }
@@ -1981,6 +2077,7 @@ impl TrainedModel {
     ) -> PyResult<Bound<'py, PyList>> {
         let run = self.run_rows(
             x,
+            Entry::TrainedPredict,
             Execution {
                 shots,
                 infrastructure,
@@ -2058,6 +2155,7 @@ impl TrainedModel {
     ) -> PyResult<Py<PyAny>> {
         let run = self.run_rows(
             x,
+            Entry::TrainedRun,
             Execution {
                 shots,
                 infrastructure,
@@ -2084,6 +2182,7 @@ impl TrainedModel {
                     id: run.id,
                     seed: run.seed,
                     backend: run.backend,
+                    program_format: run.program_format.map(str::to_owned),
                     infrastructure: run.infrastructure,
                 },
             )
@@ -2148,8 +2247,11 @@ fn sample_circuit(
             e
         }
     })?;
-    let rows = polypus_qml::Dataset::from_rows(std::slice::from_ref(&x), &[0.0])
-        .map_err(validation_to_py_err)?;
+    let sample = std::slice::from_ref(&x);
+    let rows = polypus_qml::Dataset::from_rows(sample, &[0.0]).map_err(|e| {
+        named_non_finite_feature(&e, sample, RowsArg::Sample("x"))
+            .map_or_else(|| validation_to_py_err(e), PyValueError::new_err)
+    })?;
     let compiled = spec
         .clone()
         .compile(rows.num_features())
@@ -2161,7 +2263,7 @@ fn sample_circuit(
             .and_then(|bound| parameterized_from_concrete(bound).map_err(QmlError::from)),
     }
     .map_err(qml_to_py_err)?;
-    Ok(Circuit { inner })
+    Ok(Circuit { inner, block: None })
 }
 
 /// `concrete` as a [`ParameterizedCircuit`], the type a `polypus.Circuit`
@@ -2266,8 +2368,9 @@ enum BlockRunner {
 }
 
 impl BlockRunner {
-    /// One scheduler over `backend` ([`scheduler_over`], which closes the
-    /// backend if it cannot be built).
+    /// One scheduler over `backend` ([`prepare::scheduler_over`], which closes
+    /// the backend if it cannot be built). The backend's concurrency is read
+    /// first: the scheduler does not expose its backend.
     fn sampled(
         backend: Arc<dyn QuantumBackend>,
         params: RunParams,
@@ -2275,7 +2378,7 @@ impl BlockRunner {
     ) -> Result<Self, InfrastructureError> {
         let max_concurrency = backend.capabilities().max_concurrency;
         Ok(BlockRunner::Sampled {
-            scheduler: scheduler_over(backend, params)?,
+            scheduler: prepare::scheduler_over(backend, None, params)?,
             max_concurrency,
             shots,
         })
@@ -3229,27 +3332,27 @@ fn primitive_inputs(
     Ok((compiled, rows, bound.params().to_vec()))
 }
 
-/// Run `primitive` on the backend `exec` names (`checked`, from
+/// Run `primitive` on the backend `checked` names (from
 /// [`Execution::check`]), with the GIL released for the whole block loop.
-/// Draws the seed and the id (logged, not returned: pass a `seed` to replay).
+/// Draws the seed and the id (logged, not returned: pass a `seed` to replay);
+/// `entry` names the primitive in the log.
 fn run_primitive<P: Primitive + Send>(
     py: Python<'_>,
     entry: &str,
     primitive: &mut P,
-    exec: Execution<'_, '_>,
     checked: CheckedExecution<'_>,
 ) -> PyResult<()> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     super::python_log::refresh_levels(py);
     let start = Instant::now();
     let (infrastructure, backend, n_qpus, shots, exact) = (
-        exec.infrastructure,
+        checked.infrastructure,
         checked.backend,
-        checked.n_qpus,
-        checked.shots,
-        exec.exact,
+        checked.arguments.n_qpus,
+        checked.arguments.shots,
+        checked.exact,
     );
-    let config = exec.into_config(checked, &format!("qml_{entry}_{n_qpus}_{infrastructure}"))?;
+    let (config, _) = checked.into_config(py)?;
     let (id, seed) = (config.id.clone(), config.seed);
     let circuits_per_sample = primitive.circuits_per_sample();
     log::info!(
@@ -3266,9 +3369,7 @@ fn run_primitive<P: Primitive + Send>(
                     params: config.run_params(),
                 });
             }
-            let backend =
-                Infrastructure::create_backend(&config).map_err(InfrastructureError::Backend)?;
-            BlockRunner::sampled(backend, config.run_params(), shots)
+            BlockRunner::sampled(prepare::backend(&config)?, config.run_params(), shots)
         };
         run_in_blocks(
             primitive,
@@ -3311,7 +3412,7 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 /// - **`model`** is a `polypus.qml.Model` (anything else is a `TypeError`);
 ///   **`x`** is rows of features or a `Dataset` (its labels are not used);
 ///   **`params`** is a list, tuple or NumPy array of exactly `num_params` finite
-///   values, as `Model.bind` takes them.
+///   values, as `Model.bind` takes them, each a real number.
 /// - **Every observable**, whatever the readout's decision: one column per class
 ///   for `"argmax"`, the weighted sum for an `Observable`.
 /// - **Execution** takes `TrainedModel.run`'s arguments with its rules: with
@@ -3326,10 +3427,12 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 ///   whole call, with the GIL released; Ctrl+C stops it between blocks.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
-/// rows of real numbers (a complex value, Python's or NumPy's, whatever its
-/// imaginary part, names its position) and a `bool` or another non-integer as
-/// `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a `TypeError`.
+/// `polypus.ConfigurationError` (a `ValueError`), except a complex value in
+/// `params` (the first error, raised as the arguments are read), an `x` that
+/// is not rows of real numbers (a complex value, Python's or NumPy's, whatever
+/// its imaginary part, names its position) and a `bool` or another
+/// non-integer as `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a
+/// `TypeError`.
 #[pyfunction(
     name = "expval",
     signature = (
@@ -3346,7 +3449,7 @@ fn shape_to_py_err(e: ShapeError) -> PyErr {
 pub fn expval<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
-    params: Vec<f64>,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
     shots: UnsignedArg<u32>,
     infrastructure: &str,
     n_qpus: UnsignedArg<u32>,
@@ -3376,7 +3479,7 @@ pub fn expval<'py>(
         exact,
     };
     let model = primitive_model(model, "expval")?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::Expval)?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let templates = (0..rows.num_samples())
         .map(|i| compiled.template_for(rows.sample(i)))
@@ -3389,7 +3492,7 @@ pub fn expval<'py>(
         params,
         values: Vec::with_capacity(num_samples * num_observables),
     };
-    run_primitive(py, "expval", &mut primitive, exec, checked)?;
+    run_primitive(py, "expval", &mut primitive, checked)?;
     let values = array2(num_samples, num_observables, primitive.values).map_err(shape_to_py_err)?;
     Ok(values.into_pyarray(py))
 }
@@ -3416,10 +3519,12 @@ pub fn expval<'py>(
 ///   circuit.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
-/// rows of real numbers (a complex value, Python's or NumPy's, whatever its
-/// imaginary part, names its position) and a `bool` or another non-integer as
-/// `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a `TypeError`.
+/// `polypus.ConfigurationError` (a `ValueError`), except a complex value in
+/// `params` (the first error, raised as the arguments are read), an `x` that
+/// is not rows of real numbers (a complex value, Python's or NumPy's, whatever
+/// its imaginary part, names its position) and a `bool` or another
+/// non-integer as `shots`, `n_qpus`, `nodes`, `cores_per_qpu` or `seed`: a
+/// `TypeError`.
 #[pyfunction(
     name = "jacobian",
     signature = (
@@ -3436,7 +3541,7 @@ pub fn expval<'py>(
 pub fn jacobian<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
-    params: Vec<f64>,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
     wrt: &str,
     shots: UnsignedArg<u32>,
     infrastructure: &str,
@@ -3468,7 +3573,7 @@ pub fn jacobian<'py>(
     };
     let model = primitive_model(model, "jacobian")?;
     let wrt = parse_wrt(wrt)?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::Jacobian)?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let samples: Vec<&[f64]> = (0..rows.num_samples()).map(|i| rows.sample(i)).collect();
     let plan = compiled
@@ -3482,7 +3587,7 @@ pub fn jacobian<'py>(
         by_params: Vec::new(),
         by_inputs: Vec::new(),
     };
-    run_primitive(py, "jacobian", &mut primitive, exec, checked)?;
+    run_primitive(py, "jacobian", &mut primitive, checked)?;
     let array = |columns: usize, values: Vec<f64>| {
         array3(n, k, columns, values)
             .map(|a| a.into_pyarray(py).into_any())
@@ -3626,10 +3731,11 @@ fn cotangent_values(
 ///   [`jacobian`]'s, with its rules.
 ///
 /// Every check runs before a backend exists and raises
-/// `polypus.ConfigurationError` (a `ValueError`), except an `x` that is not
-/// rows of real numbers ([`expval`]'s `TypeError`), a cotangent value that is
-/// not a real number (the `TypeError` `x` raises for one), and a `bool` or
-/// another non-integer as an execution integer: a `TypeError`.
+/// `polypus.ConfigurationError` (a `ValueError`), except a complex value in
+/// `params` (the first error, raised as the arguments are read), an `x` that
+/// is not rows of real numbers ([`expval`]'s `TypeError`), a cotangent value
+/// that is not a real number (the `TypeError` `x` raises for one), and a
+/// `bool` or another non-integer as an execution integer: a `TypeError`.
 #[pyfunction(
     name = "vjp",
     signature = (
@@ -3646,7 +3752,7 @@ fn cotangent_values(
 pub fn vjp<'py>(
     model: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
-    params: Vec<f64>,
+    #[pyo3(from_py_with = real_arg::params)] params: Vec<f64>,
     cotangent: &Bound<'py, PyAny>,
     wrt: &str,
     shots: UnsignedArg<u32>,
@@ -3679,7 +3785,7 @@ pub fn vjp<'py>(
     };
     let model = primitive_model(model, "vjp")?;
     let wrt = parse_wrt(wrt)?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::Vjp)?;
     let (compiled, rows, params) = primitive_inputs(model.get(), x, params)?;
     let cotangent = cotangent_values(cotangent, rows.num_samples(), compiled.num_observables())?;
     let samples: Vec<&[f64]> = (0..rows.num_samples()).map(|i| rows.sample(i)).collect();
@@ -3688,7 +3794,7 @@ pub fn vjp<'py>(
         .map_err(qml_to_config_err)?;
     let (n, num_features) = (plan.num_samples(), plan.num_features());
     let mut primitive = VjpRun::new(plan, params, cotangent);
-    run_primitive(py, "vjp", &mut primitive, exec, checked)?;
+    run_primitive(py, "vjp", &mut primitive, checked)?;
     let VjpRun {
         by_params,
         by_inputs,
@@ -3733,14 +3839,20 @@ fn kernel_encoder<'py>(encoder: &Bound<'py, PyAny>) -> PyResult<Bound<'py, Encod
 /// `qml.kernel_matrix`, checked as `qml.expval` checks its rows: a complex
 /// value is a `TypeError` naming `name` and its position (see
 /// [`RealReader`]); then empty, zero-width, ragged or non-finite rows, each a
-/// `polypus.ConfigurationError` naming `name`.
+/// `polypus.ConfigurationError` naming `name`: a non-finite value as
+/// `name[r][c]`, as `qml.expval` names one of `x`; the others after a
+/// `name: ` prefix.
 fn kernel_rows(x: &Bound<'_, PyAny>, name: &str) -> PyResult<polypus_qml::Dataset> {
     if let Ok(dataset) = x.cast::<PyDataset>() {
         return Ok(dataset.try_borrow()?.inner.clone());
     }
     let rows = RealReader::new(x.py())?.rows(x, name, |e| e)?;
-    polypus_qml::Dataset::from_rows(&rows, &vec![0.0; rows.len()])
-        .map_err(|e| configuration_error(format!("{name}: {e}")))
+    polypus_qml::Dataset::from_rows(&rows, &vec![0.0; rows.len()]).map_err(|e| {
+        named_non_finite_feature(&e, &rows, RowsArg::Rows(name)).map_or_else(
+            || configuration_error(format!("{name}: {e}")),
+            configuration_error,
+        )
+    })
 }
 
 /// The states of every row of `rows` under `feature_map`, each rejection (a
@@ -3828,7 +3940,7 @@ pub fn kernel_matrix<'py>(
         exact,
     };
     let encoder = kernel_encoder(encoder)?;
-    let checked = exec.check()?;
+    let checked = exec.check(Entry::KernelMatrix)?;
     let (feature_map, rows) = {
         // A copy: the encoder can be built on afterwards without changing it.
         let stack = encoder.try_borrow()?.stack.clone();
@@ -3861,7 +3973,7 @@ pub fn kernel_matrix<'py>(
     let kernel = FidelityKernel::from_states(rows, columns).map_err(qml_to_config_err)?;
     let (num_rows, num_columns) = (kernel.num_rows(), kernel.num_columns());
     let mut primitive = KernelRun::new(kernel);
-    run_primitive(py, "kernel_matrix", &mut primitive, exec, checked)?;
+    run_primitive(py, "kernel_matrix", &mut primitive, checked)?;
     let matrix = primitive.into_matrix().map_err(qml_to_py_err)?;
     let matrix = array2(num_rows, num_columns, matrix).map_err(shape_to_py_err)?;
     Ok(matrix.into_pyarray(py))
@@ -3913,8 +4025,114 @@ pub(crate) fn register(qml: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use crate::bindings::extract::index_only;
+    use crate::bindings::test_support::UnpairableBackend;
+    use crate::infrastructure::OptLevel;
     use polypus_qml::SizeLimit;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // `named_non_finite_feature`/`_label` are pure (no Python): these run on a
+    // bare interpreter.
+
+    #[test]
+    fn a_non_finite_feature_is_named_by_its_row_and_column_with_its_value() {
+        let rows = [vec![0.3, 1.2], vec![f64::NAN, 0.1]];
+        let err = ValidationError::NonFiniteFeature {
+            sample: 1,
+            index: 0,
+        };
+        assert_eq!(
+            named_non_finite_feature(&err, &rows, RowsArg::Rows("x1")).as_deref(),
+            Some("x1[1][0] is NaN; every feature must be a finite number")
+        );
+    }
+
+    #[test]
+    fn a_non_finite_value_of_one_sample_is_named_by_its_index_alone() {
+        let sample = [vec![0.3, f64::INFINITY]];
+        let err = ValidationError::NonFiniteFeature {
+            sample: 0,
+            index: 1,
+        };
+        assert_eq!(
+            named_non_finite_feature(&err, &sample, RowsArg::Sample("x")).as_deref(),
+            Some("x[1] is inf; every feature must be a finite number")
+        );
+    }
+
+    #[test]
+    fn a_non_finite_label_is_named_by_its_index_with_its_value() {
+        let err = ValidationError::NonFiniteLabel { sample: 1 };
+        assert_eq!(
+            named_non_finite_label(&err, &[1.0, f64::NEG_INFINITY], "y").as_deref(),
+            Some("y[1] is -inf; labels must be finite numbers")
+        );
+    }
+
+    #[test]
+    fn a_feature_is_named_only_for_a_non_finite_value_in_range() {
+        let rows = [vec![0.3, 1.2], vec![0.5, 0.1]];
+        let named =
+            |err: ValidationError| named_non_finite_feature(&err, &rows, RowsArg::Rows("x"));
+        // Any other variant, the label's included.
+        assert_eq!(
+            named(ValidationError::RaggedRows {
+                sample: 1,
+                expected: 2,
+                got: 1
+            }),
+            None
+        );
+        assert_eq!(named(ValidationError::NonFiniteLabel { sample: 0 }), None);
+        // Out of range: `None`, never a panic.
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 2,
+                index: 0
+            }),
+            None
+        );
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 0,
+                index: 2
+            }),
+            None
+        );
+        // A finite value there is never called non-finite.
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 1,
+                index: 0
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_label_is_named_only_for_a_non_finite_value_in_range() {
+        let labels = [1.0, -1.0];
+        let named = |err: ValidationError| named_non_finite_label(&err, &labels, "y");
+        // Any other variant, the feature's included.
+        assert_eq!(
+            named(ValidationError::RaggedRows {
+                sample: 1,
+                expected: 2,
+                got: 1
+            }),
+            None
+        );
+        assert_eq!(
+            named(ValidationError::NonFiniteFeature {
+                sample: 0,
+                index: 0
+            }),
+            None
+        );
+        // Out of range: `None`, never a panic.
+        assert_eq!(named(ValidationError::NonFiniteLabel { sample: 2 }), None);
+        // A finite value there is never called non-finite.
+        assert_eq!(named(ValidationError::NonFiniteLabel { sample: 0 }), None);
+    }
 
     #[test]
     fn every_loss_round_trips_through_its_name() {
@@ -4063,6 +4281,42 @@ mod tests {
         assert_eq!(resolve_backend(None, "cunqa"), "aer");
         assert_eq!(resolve_backend(None, "qmio"), "aer");
         assert_eq!(resolve_backend(Some("aer"), "local"), "aer");
+    }
+
+    /// The manifest of a native model's run: on QMIO the device and the
+    /// program format apart, as `run_quantum_circuit` reports them (#434).
+    #[test]
+    fn a_native_model_run_reports_its_device_and_program_format() {
+        Python::initialize();
+        let manifest = |infrastructure: &str, backend: Option<&str>| {
+            let exec = Execution {
+                shots: UnsignedArg::of(8),
+                infrastructure,
+                n_qpus: UnsignedArg::of(1),
+                nodes: UnsignedArg::of(1),
+                cores_per_qpu: UnsignedArg::of(2),
+                walltime: None,
+                options: None,
+                sim_method: "automatic",
+                noise_model: None,
+                backend,
+                seed: None,
+                exact: false,
+            };
+            let checked = exec.check(Entry::TrainedRun).unwrap();
+            Python::attach(|py| checked.into_config(py)).unwrap().1
+        };
+        let device = |backend: &str, program_format| Manifest {
+            backend: backend.to_owned(),
+            program_format,
+        };
+        assert_eq!(manifest("local", None), device("polypus", None));
+        assert_eq!(manifest("local", Some("aer")), device("aer", None));
+        #[cfg(feature = "qmio")]
+        {
+            assert_eq!(manifest("qmio", None), device("qmio", Some("openqasm")));
+            assert_eq!(manifest("qmio", Some("qir")), device("qmio", Some("qir")));
+        }
     }
 
     #[test]
@@ -4774,60 +5028,20 @@ mod tests {
         assert_eq!(counters.get(), (1, 3, 1));
     }
 
-    /// A backend whose own default planner it cannot serve (shot
-    /// distribution it does not support), so no scheduler can be built over
-    /// it; it counts its closes.
-    struct UnpairableBackend {
-        closes: Arc<AtomicUsize>,
-    }
-
-    impl QuantumBackend for UnpairableBackend {
-        fn run_circuits(
-            &self,
-            qcs: &[BoundCircuit],
-            _params: &RunParams,
-        ) -> Result<Vec<Counts>, crate::infrastructure::BackendError> {
-            Ok(qcs.iter().map(|_| Counts::new()).collect())
-        }
-
-        fn capabilities(&self) -> crate::infrastructure::BackendCapabilities {
-            crate::infrastructure::BackendCapabilities {
-                max_concurrency: 1,
-                supports_shot_distribution: false,
-            }
-        }
-
-        fn default_planner(&self) -> Arc<dyn crate::infrastructure::Planner> {
-            Arc::new(crate::infrastructure::ShotDistributingPlanner::new(2))
-        }
-
-        fn close(&self) {
-            self.closes.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
     #[test]
-    fn a_scheduler_that_cannot_be_built_closes_its_backend() {
-        // What `run_rows` and `fit` call, and `BlockRunner::sampled` through it:
-        // each failure closes the backend exactly once and returns the error.
+    fn a_block_runner_that_cannot_pair_its_backend_closes_it() {
+        // `BlockRunner::sampled` pairs through `prepare::scheduler_over`: the
+        // failure closes the backend exactly once and returns the error.
         let closes = Arc::new(AtomicUsize::new(0));
-        let backend = || {
-            Arc::new(UnpairableBackend {
-                closes: Arc::clone(&closes),
-            })
-        };
-        match scheduler_over(backend(), run_params(1, 8)) {
+        let backend = Arc::new(UnpairableBackend {
+            closes: Arc::clone(&closes),
+        });
+        match BlockRunner::sampled(backend, run_params(1, 8), 8) {
             Err(InfrastructureError::IncompatiblePlanner(_)) => {}
             Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
             Ok(_) => panic!("the pairing must fail"),
         }
         assert_eq!(closes.load(Ordering::SeqCst), 1);
-        match BlockRunner::sampled(backend(), run_params(1, 8), 8) {
-            Err(InfrastructureError::IncompatiblePlanner(_)) => {}
-            Err(other) => panic!("expected IncompatiblePlanner, got {other:?}"),
-            Ok(_) => panic!("the pairing must fail"),
-        }
-        assert_eq!(closes.load(Ordering::SeqCst), 2);
     }
 
     /// Wraps a primitive: counts the blocks it builds, and cancels `token`
@@ -4941,14 +5155,11 @@ mod tests {
     fn an_invalid_concrete_circuit_is_an_error_not_a_panic() {
         use polypus_circuit::GateInstruction;
 
-        // A gate after the terminal measurement breaks C-4.
-        let invalid = ConcreteCircuit::new_unchecked(
-            1,
-            vec![GateInstruction::MeasureAll, GateInstruction::H(0)],
-        );
+        // A gate on a qubit outside the register.
+        let invalid = ConcreteCircuit::new_unchecked(1, vec![GateInstruction::H(1)]);
         assert!(matches!(
             parameterized_from_concrete(invalid),
-            Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
+            Err(CircuitError::QubitOutOfRange { qubit: 1, .. })
         ));
     }
 

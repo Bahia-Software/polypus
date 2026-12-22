@@ -15,6 +15,7 @@ import dataclasses
 import gc
 import math
 import re
+import sys
 import weakref
 
 import pytest
@@ -22,6 +23,12 @@ import pytest
 DIMENSIONS = 2
 SHOTS = 64
 FINAL_SHOTS = 4096
+
+# PyO3 names the argument in a note, which `match` reads only on Python 3.11 and
+# later; before, the message has only the type it wanted.
+ON_FAILURE_TYPE_ERROR = (
+    "on_failure" if sys.version_info >= (3, 11) else "instance of 'str'"
+)
 
 _RY = re.compile(r"^ry\(([^)]*)\) q\[(\d+)\];$", re.MULTILINE)
 
@@ -405,7 +412,7 @@ def test_on_failure_is_checked_before_anything_runs(connections, entry):
         match=re.escape('on_failure must be "raise" or "return", got "ignore"'),
     ):
         run(infrastructure="cunqa", on_failure="ignore")
-    with pytest.raises(TypeError, match="on_failure"):
+    with pytest.raises(TypeError, match=ON_FAILURE_TYPE_ERROR):
         run(infrastructure="cunqa", on_failure=None)
     assert connections == []
     # The control: a valid value gets to the seam.

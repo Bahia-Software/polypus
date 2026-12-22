@@ -360,7 +360,7 @@ fn test_parameterized_circuit_from_qasm2_unsupported_statement() {
     let qasm = r#"
     OPENQASM 2.0;
     qreg q[1];
-    reset q[0];
+    opaque magic a;
     "#;
 
     let result = ParameterizedCircuit::from_qasm2(qasm);
@@ -470,74 +470,56 @@ fn test_parameterized_circuit_try_push_track_params() {
     assert_eq!(qc.num_params(), 4);
 }
 
-// Push-time C-4 state (contract C-4 enforced incrementally by `try_push`).
+// Push-time dynamic-circuit state (`is_dynamic`, kept incrementally by `try_push`).
 
 #[test]
-fn try_push_rejects_unitary_on_a_measured_qubit() {
+fn try_push_accepts_a_unitary_on_a_measured_qubit_and_turns_dynamic() {
     let mut qc = ParameterizedCircuit::new(2);
     qc.try_push(GateInstruction::Measure { qubit: 0, cbit: 0 })
         .unwrap();
-
-    assert_eq!(
-        qc.try_push(GateInstruction::X(0)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
     // The other qubit is untouched by the measurement, and re-measuring and
-    // barriers remain legal on the measured one.
-    assert_eq!(qc.try_push(GateInstruction::H(1)), Ok(()));
-    assert_eq!(
-        qc.try_push(GateInstruction::Measure { qubit: 0, cbit: 1 }),
-        Ok(())
-    );
-    assert_eq!(qc.try_push(GateInstruction::Barrier(vec![0])), Ok(()));
-    assert_eq!(
-        qc.try_push(GateInstruction::Cx(1, 0)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
+    // barriers keep the circuit terminal.
+    qc.try_push(GateInstruction::H(1)).unwrap();
+    qc.try_push(GateInstruction::Measure { qubit: 0, cbit: 1 })
+        .unwrap();
+    qc.try_push(GateInstruction::Barrier(vec![0])).unwrap();
+    assert!(!qc.is_dynamic());
+    qc.try_push(GateInstruction::Cx(1, 0)).unwrap();
+    assert!(qc.is_dynamic());
 }
 
 #[test]
-fn try_push_rejects_any_unitary_after_measure_all() {
+fn try_push_after_measure_all_any_unitary_is_dynamic() {
     let mut qc = ParameterizedCircuit::new(3);
     qc.try_push(GateInstruction::MeasureAll).unwrap();
-
-    for q in 0..3 {
-        assert_eq!(
-            qc.try_push(GateInstruction::H(q)),
-            Err(CircuitError::QubitAlreadyMeasured { qubit: q })
-        );
-    }
-    // Two-qubit gates report the first offending operand, as before.
-    assert_eq!(
-        qc.try_push(GateInstruction::Cx(2, 1)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 2 })
-    );
-    // `MeasureAll` covers indices past the register too: the C-4 check runs
-    // before the range check, so this is "already measured", not "out of range".
+    // Measurements and barriers keep it terminal.
+    qc.try_push(GateInstruction::MeasureAll).unwrap();
+    qc.try_push(GateInstruction::Barrier(vec![])).unwrap();
+    assert!(!qc.is_dynamic());
+    // A qubit past the register is out of range, measured or not.
     assert_eq!(
         qc.try_push(GateInstruction::H(9)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 9 })
+        Err(CircuitError::QubitOutOfRange {
+            qubit: 9,
+            num_qubits: 3
+        })
     );
-    // Measurements and barriers still go through.
-    assert_eq!(qc.try_push(GateInstruction::MeasureAll), Ok(()));
-    assert_eq!(qc.try_push(GateInstruction::Barrier(vec![])), Ok(()));
-    assert_eq!(qc.gates().len(), 3);
+    assert!(!qc.is_dynamic());
+    qc.try_push(GateInstruction::H(2)).unwrap();
+    assert!(qc.is_dynamic());
 }
 
-/// A rejected push must leave the circuit — including the incremental C-4
-/// state — exactly as it was, so later legal pushes still behave.
+/// A rejected push must leave the circuit — including the incremental
+/// dynamic state — exactly as it was, so later legal pushes still behave.
 #[test]
-fn try_push_rejections_do_not_disturb_the_measured_state() {
+fn try_push_rejections_do_not_disturb_the_dynamic_state() {
     let mut qc = ParameterizedCircuit::new(3);
     qc.try_push(GateInstruction::H(0)).unwrap();
     qc.try_push(GateInstruction::Measure { qubit: 1, cbit: 0 })
         .unwrap();
 
-    // A mix of rejections: C-4, out of range, identical qubits, non-finite angle.
-    assert_eq!(
-        qc.try_push(GateInstruction::Cx(0, 1)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 1 })
-    );
+    // A mix of rejections: out of range, identical qubits, non-finite angle,
+    // and an `IfBit` that conditions a measurement.
     assert_eq!(
         qc.try_push(GateInstruction::H(7)),
         Err(CircuitError::QubitOutOfRange {
@@ -546,49 +528,48 @@ fn try_push_rejections_do_not_disturb_the_measured_state() {
         })
     );
     assert_eq!(
-        qc.try_push(GateInstruction::Cx(2, 2)),
-        Err(CircuitError::IdenticalQubits { qubit: 2 })
+        qc.try_push(GateInstruction::Cx(1, 1)),
+        Err(CircuitError::IdenticalQubits { qubit: 1 })
     );
     assert_eq!(
         qc.try_push(GateInstruction::Rz {
-            qubit: 2,
+            qubit: 1,
             theta: GateParam::Fixed(f64::NAN),
         }),
         Err(CircuitError::NonFiniteParam)
     );
+    assert!(matches!(
+        qc.try_push(GateInstruction::IfBit {
+            cbit: 0,
+            gate: Box::new(GateInstruction::Measure { qubit: 1, cbit: 0 }),
+        }),
+        Err(CircuitError::InvalidConditionalGate { .. })
+    ));
     assert_eq!(qc.gates().len(), 2);
+    assert!(!qc.is_dynamic());
 
-    // Unmeasured qubits are still usable, and measuring one more is tracked.
-    assert_eq!(qc.try_push(GateInstruction::Cx(0, 2)), Ok(()));
-    assert_eq!(
-        qc.try_push(GateInstruction::Measure { qubit: 2, cbit: 1 }),
-        Ok(())
-    );
-    assert_eq!(
-        qc.try_push(GateInstruction::Cx(0, 2)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 2 })
-    );
-    assert_eq!(qc.try_push(GateInstruction::H(0)), Ok(()));
+    // Unmeasured qubits keep it terminal; the measured one turns it dynamic.
+    qc.try_push(GateInstruction::Cx(0, 2)).unwrap();
+    assert!(!qc.is_dynamic());
+    qc.try_push(GateInstruction::Cx(0, 1)).unwrap();
+    assert!(qc.is_dynamic());
 }
 
-/// The C-4 state is derived from `gates`, not assumed empty: a circuit whose
-/// instruction list was assembled without the builder (hand-written, or produced
-/// by the QASM importer) is still checked against its own measurements.
+/// The dynamic state is derived from `gates`, not assumed empty: a circuit
+/// whose instruction list was assembled without the builder (hand-written, or
+/// produced by the QASM importer) is classified by its own measurements.
 #[test]
-fn try_push_derives_the_measured_state_from_existing_gates() {
-    let mut hand_assembled = ParameterizedCircuit::from_parts_unchecked(
-        2,
-        0,
-        vec![
-            GateInstruction::H(0),
-            GateInstruction::Measure { qubit: 0, cbit: 0 },
-        ],
-    );
-    assert_eq!(
-        hand_assembled.try_push(GateInstruction::X(0)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
-    assert_eq!(hand_assembled.try_push(GateInstruction::X(1)), Ok(()));
+fn try_push_derives_the_dynamic_state_from_existing_gates() {
+    let gates = vec![
+        GateInstruction::H(0),
+        GateInstruction::Measure { qubit: 0, cbit: 0 },
+    ];
+    let mut hand_assembled = ParameterizedCircuit::from_parts_unchecked(2, 0, gates.clone());
+    hand_assembled.try_push(GateInstruction::X(1)).unwrap();
+    assert!(!hand_assembled.is_dynamic());
+    let mut hand_assembled = ParameterizedCircuit::from_parts_unchecked(2, 0, gates);
+    hand_assembled.try_push(GateInstruction::X(0)).unwrap();
+    assert!(hand_assembled.is_dynamic());
 
     // Same via the importer, whose `finish` synthesises `MeasureAll`.
     let mut imported = ParameterizedCircuit::from_qasm2(
@@ -596,10 +577,9 @@ fn try_push_derives_the_measured_state_from_existing_gates() {
     )
     .unwrap();
     assert_eq!(imported.gates().last(), Some(&GateInstruction::MeasureAll));
-    assert_eq!(
-        imported.try_push(GateInstruction::H(1)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 1 })
-    );
+    assert!(!imported.is_dynamic());
+    imported.try_push(GateInstruction::H(1)).unwrap();
+    assert!(imported.is_dynamic());
 }
 
 #[test]
@@ -804,8 +784,13 @@ fn concrete_circuit_try_new_validates_like_the_builder() {
             },
         ),
         (
-            vec![G::Measure { qubit: 0, cbit: 0 }, G::X(0)],
-            CircuitError::QubitAlreadyMeasured { qubit: 0 },
+            vec![G::IfBit {
+                cbit: 0,
+                gate: Box::new(G::Reset(0)),
+            }],
+            CircuitError::InvalidConditionalGate {
+                reason: "it conditions reset; only a unitary gate may be conditioned".into(),
+            },
         ),
         (
             vec![rx(GateParam::Param(3))],
@@ -1272,23 +1257,22 @@ fn test_builder_exports_are_unchanged_by_the_classical_width() {
     }
 }
 
-/// #347: the C-4 cache follows the instruction list through every public path.
-/// Mutating `gates` directly is no longer possible from outside the crate (a
-/// `compile_fail` doctest on the field pins that); a measurement makes a later
-/// gate on the same qubit fail, and a circuit without one accepts it, whether
-/// the circuit was built, hand-assembled or cloned after its cache was derived.
+/// #347: the dynamic cache follows the instruction list through every public
+/// path. Mutating `gates` directly is no longer possible from outside the
+/// crate (a `compile_fail` doctest on the field pins that); a measurement makes
+/// a later gate on the same qubit dynamic, and a circuit without one stays
+/// terminal, whether the circuit was built, hand-assembled or cloned after its
+/// cache was derived.
 #[test]
-fn try_push_measured_cache_tracks_the_gates_it_was_derived_from() {
+fn try_push_dynamic_cache_tracks_the_gates_it_was_derived_from() {
     let mut built = ParameterizedCircuit::new(1).h(0);
     built
         .try_push(GateInstruction::Measure { qubit: 0, cbit: 0 })
         .unwrap();
     let mut cloned = built.clone();
     for qc in [&mut built, &mut cloned] {
-        assert_eq!(
-            qc.try_push(GateInstruction::X(0)),
-            Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-        );
+        qc.try_push(GateInstruction::X(0)).unwrap();
+        assert!(qc.is_dynamic());
     }
 
     let mut hand = ParameterizedCircuit::from_parts_unchecked(
@@ -1296,14 +1280,14 @@ fn try_push_measured_cache_tracks_the_gates_it_was_derived_from() {
         0,
         vec![GateInstruction::Measure { qubit: 0, cbit: 0 }],
     );
-    assert_eq!(
-        hand.try_push(GateInstruction::X(0)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
+    hand.try_push(GateInstruction::X(0)).unwrap();
+    assert!(hand.is_dynamic());
 
     let mut empty = ParameterizedCircuit::from_parts_unchecked(1, 0, Vec::new());
-    assert_eq!(empty.try_push(GateInstruction::X(0)), Ok(()));
+    empty.try_push(GateInstruction::X(0)).unwrap();
+    assert!(!empty.is_dynamic());
     // The unmeasured prefix of a measured circuit.
     let mut rebuilt = ParameterizedCircuit::from_parts_unchecked(1, 0, built.gates()[..1].to_vec());
-    assert_eq!(rebuilt.try_push(GateInstruction::X(0)), Ok(()));
+    rebuilt.try_push(GateInstruction::X(0)).unwrap();
+    assert!(!rebuilt.is_dynamic());
 }

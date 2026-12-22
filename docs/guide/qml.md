@@ -40,18 +40,13 @@ result = polypus.qml.train(
     X_train,  # shape (n_samples, 4)
     polypus.DE(generations=50, population_size=20),
     shots=1024,
-    n_qpus=1,
-    dimensions=len(ansatz.parameters),
     expectation_function=correct,  # fitness = expected training accuracy
-    infrastructure="local",
-    nodes=1,
-    cores_per_qpu=1,
     id="qml_classifier",
     y_train=y_train,  # shape (n_samples,): class indices
 )
 ```
 
-Like `train()`, it takes a keyword-only `callback`, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run with what it has reached (see [Watching and stopping a run](training.md#watching-and-stopping-a-run)). Its `evaluations` count candidates, each one circuit per training sample.
+As in `train()`, every argument after `method` is keyword-only, and `dimensions` defaults to `len(ansatz.parameters)`. Like `train()`, it takes a `callback`, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run with what it has reached (see [Watching and stopping a run](training.md#watching-and-stopping-a-run)). Its `evaluations` count candidates, each one circuit per training sample.
 
 As with `train()`, an error carries `partial_result`, what the run had reached, and `on_failure="return"` returns it instead of raising (see [When a run fails](training.md#when-a-run-fails)).
 
@@ -185,7 +180,7 @@ The `Ansatz` may also re-encode the data between its trainable layers (data re-u
 
 ### Training
 
-`model.fit(x, y=None, *, method, loss=None, ...)` takes rows of features (a list or a NumPy array of real numbers: a complex feature or label, even a NumPy one with no imaginary part, is a `TypeError` naming its position) or a `qml.Dataset`, and any optimizer: `polypus.Adam` gets the exact gradient, and `DE`, `PSO`, `QNG`, `CMAES`, `SPSA` and `polypus.External` work as in `train()`. `polypus.Rotosolve` needs a fitness that is a sinusoid of each parameter, so it takes only `loss="expectation"` and models whose trainable parameters each sit in one rotation: a `conv` or `pool` layer over more than one pair shares its parameters, and `fit` raises `polypus.ConfigurationError` for it before anything runs.
+`model.fit(x, y=None, *, method, loss=None, ...)` takes rows of features (a list or a NumPy array of real numbers: a complex feature or label, even a NumPy one with no imaginary part, is a `TypeError` naming its position, and so is one in `initial_point` or in the `params` of `model.bind`) or a `qml.Dataset`, and any optimizer: `polypus.Adam` gets the exact gradient, and `DE`, `PSO`, `QNG`, `CMAES`, `SPSA` and `polypus.External` work as in `train()`. `polypus.Rotosolve` needs a fitness that is a sinusoid of each parameter, so it takes only `loss="expectation"` and models whose trainable parameters each sit in one rotation: a `conv` or `pool` layer over more than one pair shares its parameters, and `fit` raises `polypus.ConfigurationError` for it before anything runs.
 
 | `loss` | Labels | Scores `⟨O₀⟩` (or all `⟨O_k⟩`) as |
 |---|---|---|
@@ -252,7 +247,7 @@ c2: ═════════════════════════�
                                                                       0   1
 ```
 
-`S†` then `H` rotates `Y` onto `Z`, which is what the measurement reads (`X` needs only the `H`). `model.circuit(x, params)` fixes the trainable angles too, and `trained.circuit(x)` does so with the trained model's own parameters: it is exactly the circuit `trained.run([x])` executes, so `polypus.run_quantum_circuit(trained.circuit(x), shots, "local", backend="polypus", seed=s)` gives the counts of `trained.run([x], shots=shots, seed=s)`. `x` is checked as a row of `fit` is: a feature count the encoders cannot carry or a non-finite value raises `ValueError`.
+`S†` then `H` rotates `Y` onto `Z`, which is what the measurement reads (`X` needs only the `H`). `model.circuit(x, params)` fixes the trainable angles too, and `trained.circuit(x)` does so with the trained model's own parameters: it is exactly the circuit `trained.run([x])` executes, so `polypus.run_quantum_circuit(trained.circuit(x), shots=shots, backend="polypus", seed=s)` gives the counts of `trained.run([x], shots=shots, seed=s)`. `x` is checked as a row of `fit` is: a feature count the encoders cannot carry or a non-finite value raises `ValueError`.
 
 ### Your own training loop: `qml.expval`, `qml.jacobian` and `qml.vjp`
 
@@ -261,7 +256,7 @@ c2: ═════════════════════════�
 - `qml.expval(model, x, params)` returns the expectation of **every** readout observable, shape `(rows, observables)`, whatever the decision: one column per class for `"argmax"`.
 - `qml.jacobian(model, x, params, wrt="params")` returns their derivatives with respect to the parameters, shape `(rows, observables, num_params)`. `wrt="inputs"` differentiates with respect to the features instead, shape `(rows, observables, features)`, and `wrt="both"` returns the two arrays as a tuple.
 
-Both take `params` as a list or an array of `num_params` values and the execution arguments of `run` (with `exact=True`, the exact values; with shots, estimates). The Jacobian is that of the expectations, not of a loss, so the chain rule is yours. For a squared error:
+Both take `params` as a list or an array of `num_params` real values (a complex one, even a NumPy one with no imaginary part, is a `TypeError` naming its position, as for `x`) and the execution arguments of `run` (with `exact=True`, the exact values; with shots, estimates). The Jacobian is that of the expectations, not of a loss, so the chain rule is yours. For a squared error:
 
 ```python
 params = np.zeros(model.num_params)

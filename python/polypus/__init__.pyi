@@ -14,6 +14,7 @@
 # depending on its configuration); pyright/Pylance resolve them by reading
 # Qiskit's source.
 
+from contextlib import AbstractContextManager
 from os import PathLike
 from typing import (
     Any,
@@ -455,6 +456,10 @@ class Circuit:
     def barrier(self, qubits: Optional[Sequence[int]] = None) -> Circuit: ...
     def measure(self, qubit: int, cbit: int) -> Circuit: ...
     def measure_all(self) -> Circuit: ...
+    def reset(self, qubit: int) -> Circuit: ...
+    def if_bit(self, cbit: int) -> AbstractContextManager[Circuit]: ...
+    @property
+    def is_dynamic(self) -> bool: ...
     def compose(
         self, other: Circuit, qubits: Optional[Sequence[int]] = None
     ) -> Circuit: ...
@@ -486,8 +491,12 @@ class RunResult:
     # `None` only for the `qmio` infrastructure (real hardware).
     @property
     def seed(self) -> Optional[int]: ...
+    # `"qmio"` on QMIO, whose program format is `program_format`.
     @property
     def backend(self) -> str: ...
+    # `"openqasm"`, `"qir"` or `"qir_bitcode"` on QMIO; `None` elsewhere.
+    @property
+    def program_format(self) -> Optional[Literal["openqasm", "qir", "qir_bitcode"]]: ...
     @property
     def infrastructure(self) -> str: ...
 
@@ -648,15 +657,15 @@ _Target = Union[Aer, Native, Cunqa, Qmio, Registered]
 def train(
     qc: Union[QuantumCircuit, Circuit],
     method: _Method,
+    *,
     shots: int,
-    n_qpus: int,
-    dimensions: int,
+    n_qpus: int = 1,
+    dimensions: Optional[int] = None,
     expectation_function: _CostFunction,
-    # Required unless `target` is given; `id` is always required.
-    infrastructure: Optional[str] = None,
-    nodes: Optional[int] = None,
-    cores_per_qpu: Optional[int] = None,
-    id: Optional[str] = None,
+    infrastructure: str = "local",
+    nodes: int = 1,
+    cores_per_qpu: int = 2,
+    id: str,
     sim_method: str = "automatic",
     noise_model: Optional[NoiseModel] = None,
     backend: str = "aer",
@@ -666,7 +675,6 @@ def train(
     walltime: Optional[str] = None,
     initial_point: Optional[_FloatVector] = None,
     final_shots: Optional[SupportsIndex] = None,
-    *,
     callback: Optional[_TrainCallback] = None,
     trace: Optional[Union[str, PathLike[str]]] = None,
     target: Optional[_Target] = None,
@@ -674,8 +682,9 @@ def train(
 ) -> TrainResult: ...
 def run_quantum_circuit(
     qc: Union[QuantumCircuit, Circuit, str],
+    *,
     shots: int,
-    infrastructure: Optional[str] = None,  # required unless `target` is given
+    infrastructure: str = "local",
     n_qpus: int = 1,
     nodes: int = 1,
     cores_per_qpu: int = 2,
@@ -686,7 +695,6 @@ def run_quantum_circuit(
     fusion: Optional[bool] = None,
     options: Optional[_Options] = None,
     walltime: Optional[str] = None,
-    *,
     trace: Optional[Union[str, PathLike[str]]] = None,
     target: Optional[_Target] = None,
 ) -> RunResult: ...

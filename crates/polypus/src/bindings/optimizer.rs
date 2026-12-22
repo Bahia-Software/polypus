@@ -269,15 +269,34 @@ mod tests {
         use polypus_optimizers::DeStrategy;
         Python::initialize();
         Python::attach(|py| {
-            let err = DE::new(100, 50, 0.01, 20, None, "LSHADE", None, None)
-                .err()
-                .expect("an unknown strategy is rejected");
+            let err = DE::new(
+                UnsignedArg::of(100),
+                UnsignedArg::of(50),
+                0.01,
+                UnsignedArg::of(20),
+                None,
+                "LSHADE",
+                None,
+                None,
+            )
+            .err()
+            .expect("an unknown strategy is rejected");
             assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
             assert!(err.to_string().contains("\"lshade\""), "{err}");
 
             let de = Py::new(
                 py,
-                DE::new(100, 50, 0.01, 20, None, "shade", None, None).unwrap(),
+                DE::new(
+                    UnsignedArg::of(100),
+                    UnsignedArg::of(50),
+                    0.01,
+                    UnsignedArg::of(20),
+                    None,
+                    "shade",
+                    None,
+                    None,
+                )
+                .unwrap(),
             )
             .unwrap();
             let bound = de.bind(py);
@@ -307,14 +326,14 @@ mod tests {
         Python::attach(|py| {
             let new = |rule| {
                 Adam::new(
-                    100,
+                    UnsignedArg::of(100),
                     0.05,
                     0.9,
                     0.999,
                     1e-8,
                     (-1.0, 1.0),
                     0.01,
-                    20,
+                    UnsignedArg::of(20),
                     0.1,
                     rule,
                     None,
@@ -356,8 +375,20 @@ mod tests {
     fn cmaes_reaches_the_method_and_its_seed_is_read() {
         Python::initialize();
         Python::attach(|py| {
-            let cmaes = Py::new(py, CMAES::new(40, Some(12), 0.75, 0.5, 7, 3, Some(99)))
-                .expect("the pyclass instantiates");
+            let cmaes = Py::new(
+                py,
+                CMAES::new(
+                    UnsignedArg::of(40),
+                    Some(UnsignedArg::of(12)),
+                    0.75,
+                    0.5,
+                    UnsignedArg::of(7),
+                    UnsignedArg::of(3),
+                    Some(UnsignedArg::of(99)),
+                )
+                .expect("valid settings"),
+            )
+            .expect("the pyclass instantiates");
             let bound = cmaes.bind(py);
             assert_eq!(method_seed(bound.as_any()), Some(99));
             match method_from_pyclass(bound.as_any(), 1, &OracleErrorSlot::new(), "run") {
@@ -397,17 +428,17 @@ mod tests {
             let adam = Py::new(
                 py,
                 Adam::new(
-                    40,
+                    UnsignedArg::of(40),
                     0.2,
                     0.8,
                     0.99,
                     1e-6,
                     (-1.0, 2.0),
                     0.5,
-                    7,
+                    UnsignedArg::of(7),
                     0.05,
                     "momentum",
-                    Some(99),
+                    Some(UnsignedArg::of(99)),
                 )
                 .expect("a valid rule"),
             )
@@ -445,8 +476,22 @@ mod tests {
     fn spsa_reaches_the_method_and_its_seed_is_read() {
         Python::initialize();
         Python::attach(|py| {
-            let spsa = Py::new(py, Spsa::new(40, 8, 0.2, 1.2, 1.0, 0.25, 5, Some(99), 4.0))
-                .expect("the pyclass instantiates");
+            let spsa = Py::new(
+                py,
+                Spsa::new(
+                    UnsignedArg::of(40),
+                    UnsignedArg::of(8),
+                    0.2,
+                    1.2,
+                    1.0,
+                    0.25,
+                    UnsignedArg::of(5),
+                    Some(UnsignedArg::of(99)),
+                    4.0,
+                )
+                .expect("valid settings"),
+            )
+            .expect("the pyclass instantiates");
             let bound = spsa.bind(py);
             assert_eq!(method_seed(bound.as_any()), Some(99));
             match method_from_pyclass(bound.as_any(), 1, &OracleErrorSlot::new(), "run") {
@@ -479,8 +524,18 @@ mod tests {
     fn rotosolve_reaches_the_method_and_its_seed_is_read() {
         Python::initialize();
         Python::attach(|py| {
-            let rotosolve = Py::new(py, Rotosolve::new(7, 3, 0.25, 4, Some(99)))
-                .expect("the pyclass instantiates");
+            let rotosolve = Py::new(
+                py,
+                Rotosolve::new(
+                    UnsignedArg::of(7),
+                    UnsignedArg::of(3),
+                    0.25,
+                    UnsignedArg::of(4),
+                    Some(UnsignedArg::of(99)),
+                )
+                .expect("valid settings"),
+            )
+            .expect("the pyclass instantiates");
             let bound = rotosolve.bind(py);
             assert!(is_rotosolve(bound.as_any()));
             assert_eq!(method_seed(bound.as_any()), Some(99));
@@ -541,7 +596,18 @@ mod tests {
                     .starts_with("polypus.External takes no initial_point"),
                 "{err}"
             );
-            let rotosolve = Py::new(py, Rotosolve::new(7, 3, 0.25, 4, None)).unwrap();
+            let rotosolve = Py::new(
+                py,
+                Rotosolve::new(
+                    UnsignedArg::of(7),
+                    UnsignedArg::of(3),
+                    0.25,
+                    UnsignedArg::of(4),
+                    None,
+                )
+                .expect("valid settings"),
+            )
+            .unwrap();
             assert!(
                 check_external_initial_point(rotosolve.bind(py).as_any(), Some(&[0.5])).is_ok()
             );

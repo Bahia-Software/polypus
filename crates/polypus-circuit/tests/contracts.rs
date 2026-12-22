@@ -15,9 +15,11 @@
 //!   kept as built. A built-in gate's angles, as `GateInstruction::angles`
 //!   numbers them (the order of `AngleRef`), are its OpenQASM 2.0 arguments
 //!   in order.
-//! - **C-4 · Terminal measurement placement.** A gate acting on an
-//!   already-measured qubit is rejected by the builder, the QASM importer and
-//!   the QIR exporter (the simulator half lives in the `polypus-sim` tests).
+//! - **C-4 · Dynamic circuits.** A gate acting on an already-measured qubit
+//!   makes a circuit dynamic: the builder accepts it; the OpenQASM 2.0
+//!   importer (until the export can write it, keeping C-2 symmetric) and the
+//!   QIR exporter reject it (the simulator half lives in the `polypus-sim`
+//!   tests).
 
 use polypus_circuit::{
     CircuitError, ConcreteCircuit, GateInstruction, GateParam, Param, ParamExpr,
@@ -86,6 +88,25 @@ fn full_vocabulary() -> ParameterizedCircuit {
         .measure(2, 1)
 }
 
+/// One instruction of each dynamic kind (ADR 0011). `full_vocabulary` stays
+/// terminal, so that it exports to every format; these cover the rest.
+fn dynamic_kinds() -> [GateInstruction; 2] {
+    [
+        GateInstruction::Reset(3),
+        GateInstruction::IfBit {
+            cbit: 1,
+            gate: Box::new(GateInstruction::Cu {
+                control: 0,
+                target: 2,
+                theta: GateParam::Fixed(0.3),
+                phi: GateParam::Param(0),
+                lam: GateParam::Fixed(-0.1),
+                gamma: GateParam::Fixed(0.9),
+            }),
+        },
+    ]
+}
+
 /// A call of a gate declared with a `gate` block (only the importer creates
 /// declarations): `g(0.25) q[2],q[0];`, whose body calls a second declared gate.
 fn declared_gate_call() -> GateInstruction {
@@ -111,6 +132,7 @@ fn c2_full_vocabulary_covers_every_instruction() {
         .gates()
         .iter()
         .chain([&GateInstruction::MeasureAll])
+        .chain(&dynamic_kinds())
     {
         seen[gate.kind_index()] = true;
     }
@@ -247,7 +269,8 @@ fn c2_full_in_order_barrier_and_measure_runs_are_canonical() {
 /// `ConcreteCircuit::inverse` is an operation over the whole vocabulary: every
 /// instruction kind is either inverted into instructions of the vocabulary
 /// (which export and read back as themselves) or refused with the typed
-/// `NotInvertible` — exactly the measurements and the calls of declared gates.
+/// `NotInvertible` — exactly the measurements and the calls of declared gates
+/// — or, for the dynamic kinds, refused with `DynamicCircuit`.
 /// The kinds are counted, so a new instruction fails here until
 /// `full_vocabulary` exercises it; `push_inverse`'s exhaustive match fails the
 /// build until it says how it is inverted. That each inverse undoes its gate is
@@ -261,7 +284,18 @@ fn c2_every_instruction_kind_is_inverted_or_refused() {
     ];
     let mut seen = [false; GateInstruction::KINDS];
     let bound = full_vocabulary().assign_parameters(&[0.4, -0.9]).unwrap();
-    for gate in bound.gates().iter().chain([&GateInstruction::MeasureAll]) {
+    let dynamic = ParameterizedCircuit::new(5)
+        .push(dynamic_kinds()[0].clone())
+        .push(dynamic_kinds()[1].clone())
+        .assign_parameters(&[0.4])
+        .unwrap();
+    let dynamic_kinds: Vec<usize> = dynamic.gates().iter().map(|g| g.kind_index()).collect();
+    for gate in bound
+        .gates()
+        .iter()
+        .chain([&GateInstruction::MeasureAll])
+        .chain(dynamic.gates())
+    {
         seen[gate.kind_index()] = true;
         let single = bound.try_with_gates(vec![gate.clone()]).unwrap();
         match single.inverse() {
@@ -278,6 +312,10 @@ fn c2_every_instruction_kind_is_inverted_or_refused() {
             Err(CircuitError::NotInvertible { position: 0, .. }) => assert!(
                 refused.contains(&gate.kind_index()),
                 "{gate:?} must be inverted"
+            ),
+            Err(CircuitError::DynamicCircuit { .. }) => assert!(
+                dynamic_kinds.contains(&gate.kind_index()),
+                "{gate:?} is not dynamic"
             ),
             Err(e) => panic!("{gate:?}: {e}"),
         }
@@ -297,11 +335,21 @@ fn c2_every_instruction_kind_is_inverted_or_refused() {
 /// each gate's fields by hand, so it is the reference the order is held to.
 /// Every kind is exercised (the call of a declared gate, whose arguments are
 /// not angles, is skipped), so a new instruction fails here until
-/// `full_vocabulary` has it.
+/// `full_vocabulary` has it. The dynamic kinds, which this export does not
+/// write yet, are checked against their angles alone: an `IfBit` has its
+/// inner gate's, a reset none.
 #[test]
 fn c2_angles_follow_the_qasm_argument_order() {
     let declared = declared_gate_call().kind_index();
     let mut seen = [false; GateInstruction::KINDS];
+    for gate in dynamic_kinds() {
+        seen[gate.kind_index()] = true;
+        let expected: Vec<GateParam> = match &gate {
+            GateInstruction::IfBit { gate: inner, .. } => inner.angles().copied().collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(gate.angles().copied().collect::<Vec<_>>(), expected);
+    }
     for gate in full_vocabulary()
         .gates()
         .iter()
@@ -526,6 +574,35 @@ fn c2_export_is_a_fixed_point_on_the_fuzz_corpus() {
         checked += 1;
     }
     assert!(checked >= 9, "corpus not found in {}", dir.display());
+}
+
+/// The dynamic seeds of the OpenQASM 2.0 corpus import (ADR 0011).
+#[test]
+fn dynamic_fuzz_seeds_import() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/from_qasm2");
+    for name in ["reset.qasm", "if_one_bit.qasm"] {
+        let src = std::fs::read_to_string(dir.join(name)).unwrap();
+        let qc = ParameterizedCircuit::from_qasm2(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(qc.is_dynamic(), "{name}");
+    }
+    // One seed per rejected `if` form: each is an error and a dynamic program.
+    let mut rejected = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("if_reject_")
+        {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        let err = ParameterizedCircuit::from_qasm2(&src).unwrap_err();
+        assert!(err.is_dynamic_program(), "{}: {err}", path.display());
+        rejected += 1;
+    }
+    assert_eq!(rejected, 5);
 }
 
 /// An imported program's classical width survives the round trip (issue
@@ -998,6 +1075,18 @@ fn c2_qasm3_export_is_a_fixed_point_on_the_fuzz_corpus() {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let src = std::fs::read_to_string(&path).unwrap();
+        // `reject_*` seeds are dynamic programs the OpenQASM 3 importer must
+        // keep refusing (ADR 0011); the target returns early on them.
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("reject_")
+        {
+            let err = ParameterizedCircuit::from_qasm3(&src).unwrap_err();
+            assert!(err.is_dynamic_program(), "{}: {err}", path.display());
+            continue;
+        }
         let circuit = ParameterizedCircuit::from_qasm3(&src)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let exported = circuit.to_qasm3().unwrap();
@@ -1010,80 +1099,84 @@ fn c2_qasm3_export_is_a_fixed_point_on_the_fuzz_corpus() {
     assert!(checked >= 10, "corpus not found in {}", dir.display());
 }
 
-// ───────────────────────── C-4 · terminal measurement ─────────────────────
+// ─────────────────────────── C-4 · dynamic circuits ───────────────────────
 
 #[test]
-fn c4_builder_rejects_gate_after_measure() {
+fn c4_builder_accepts_gate_after_measure_as_dynamic() {
     let mut qc = ParameterizedCircuit::new(1);
     qc.try_push(GateInstruction::Measure { qubit: 0, cbit: 0 })
         .unwrap();
-    let err = qc.try_push(GateInstruction::X(0)).unwrap_err();
-    assert_eq!(err, CircuitError::QubitAlreadyMeasured { qubit: 0 });
+    assert!(!qc.is_dynamic());
+    qc.try_push(GateInstruction::X(0)).unwrap();
+    assert!(qc.is_dynamic());
 }
 
 #[test]
-fn c4_builder_rejects_two_qubit_gate_touching_measured_qubit() {
+fn c4_two_qubit_gate_touching_measured_qubit_is_dynamic() {
     let mut qc = ParameterizedCircuit::new(2);
     qc.try_push(GateInstruction::Measure { qubit: 1, cbit: 0 })
         .unwrap();
-    // cx control=0 (unmeasured), target=1 (measured) -> reject on qubit 1.
-    let err = qc.try_push(GateInstruction::Cx(0, 1)).unwrap_err();
-    assert_eq!(err, CircuitError::QubitAlreadyMeasured { qubit: 1 });
+    // cx control=0 (unmeasured), target=1 (measured).
+    qc.try_push(GateInstruction::Cx(0, 1)).unwrap();
+    assert!(qc.is_dynamic());
 }
 
-/// Composing a circuit is checked against the same record of measured qubits
-/// as pushing its instructions one by one, and fails with the same error.
+/// Composing a circuit gives the same instructions, and the same
+/// classification, as pushing them one by one.
 #[test]
-fn c4_compose_rejects_like_push() {
+fn c4_compose_classifies_like_push() {
     let target = ParameterizedCircuit::new(3).measure(2, 0);
     let mut pushed = target.clone();
-    let push_error = pushed
-        .try_push(GateInstruction::H(1))
-        .and_then(|()| pushed.try_push(GateInstruction::Cx(1, 2)))
-        .unwrap_err();
+    pushed.try_push(GateInstruction::H(1)).unwrap();
+    pushed.try_push(GateInstruction::Cx(1, 2)).unwrap();
     let mut composed = target.clone();
     let sub = ParameterizedCircuit::new(2).h(0).cx(0, 1);
-    assert_eq!(composed.try_compose(&sub, &[1, 2]), Err(push_error.clone()));
-    assert_eq!(push_error, CircuitError::QubitAlreadyMeasured { qubit: 2 });
+    composed.try_compose(&sub, &[1, 2]).unwrap();
+    assert_eq!(composed, pushed);
+    assert!(composed.is_dynamic() && pushed.is_dynamic());
 }
 
 #[test]
-#[should_panic(expected = "after it was measured")]
-fn c4_fluent_builder_panics_on_gate_after_measure() {
-    let _ = ParameterizedCircuit::new(1).measure(0, 0).h(0);
+fn c4_fluent_builder_accepts_gate_after_measure() {
+    let qc = ParameterizedCircuit::new(1).measure(0, 0).h(0);
+    assert!(qc.is_dynamic());
 }
 
-/// `id` is a unitary (the identity) like any gate: it may not act on a measured
-/// qubit, at push time or at parse time.
+/// The OpenQASM 2.0 importer reads a program with a gate after a measurement
+/// as a dynamic circuit (ADR 0011).
+fn assert_dynamic_imported(src: &str) {
+    assert!(
+        ParameterizedCircuit::from_qasm2(src).unwrap().is_dynamic(),
+        "{src}"
+    );
+}
+
+/// `id` is a unitary (the identity) like any gate: after a measurement of its
+/// qubit the builder makes the circuit dynamic, and the importer reads the
+/// program as dynamic.
 #[test]
-fn c4_id_after_measure_is_rejected_by_builder_and_importer() {
+fn c4_id_after_measure_is_dynamic_in_builder_and_importer() {
     let mut qc = ParameterizedCircuit::new(1);
     qc.try_push(GateInstruction::Measure { qubit: 0, cbit: 0 })
         .unwrap();
-    assert_eq!(
-        qc.try_push(GateInstruction::Id(0)),
-        Err(CircuitError::QubitAlreadyMeasured { qubit: 0 })
-    );
+    qc.try_push(GateInstruction::Id(0)).unwrap();
+    assert!(qc.is_dynamic());
 
     let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nid q[0];\n";
-    match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line: 5, message }) => {
-            assert!(message.contains("after it was measured"), "{message}")
-        }
-        other => panic!("expected a C-4 parse error at line 5, got {other:?}"),
-    }
+    assert_dynamic_imported(src);
 }
 
-/// C-4 holds at every arity: a three-qubit gate is rejected if *any* of its
-/// operands was measured, and the first measured operand (in operand order) is
-/// the one reported — by the builder, the importer and the QIR exporter alike.
+/// The classification holds at every arity: a three-qubit gate makes the
+/// circuit dynamic if *any* of its operands was measured. The builder accepts
+/// it and the importer reads it as dynamic; the QIR exporter (Base Profile)
+/// rejects it.
 #[test]
-fn c4_three_qubit_gates_reject_any_measured_operand() {
-    for (measured, gate, offending) in [
-        (2, GateInstruction::Ccx(0, 1, 2), 2), // the target
-        (0, GateInstruction::Ccx(0, 1, 2), 0), // a control
-        (1, GateInstruction::Cswap(0, 1, 2), 1),
-        (2, GateInstruction::Cswap(2, 0, 1), 2),
+fn c4_three_qubit_gates_on_any_measured_operand_are_dynamic() {
+    for (measured, gate) in [
+        (2, GateInstruction::Ccx(0, 1, 2)), // the target
+        (0, GateInstruction::Ccx(0, 1, 2)), // a control
+        (1, GateInstruction::Cswap(0, 1, 2)),
+        (2, GateInstruction::Cswap(2, 0, 1)),
     ] {
         let mut qc = ParameterizedCircuit::new(3);
         qc.try_push(GateInstruction::Measure {
@@ -1091,46 +1184,25 @@ fn c4_three_qubit_gates_reject_any_measured_operand() {
             cbit: 0,
         })
         .unwrap();
-        assert_eq!(
-            qc.try_push(gate.clone()),
-            Err(CircuitError::QubitAlreadyMeasured { qubit: offending }),
-            "builder, {gate:?}"
-        );
-
-        let hand = ParameterizedCircuit::from_parts_unchecked(
-            3,
-            0,
-            vec![
-                GateInstruction::Measure {
-                    qubit: measured,
-                    cbit: 0,
-                },
-                gate.clone(),
-            ],
-        );
-        assert_eq!(
-            hand.to_qir_with_params(&[]),
-            Err(CircuitError::QubitAlreadyMeasured { qubit: offending }),
+        qc.try_push(gate.clone()).unwrap();
+        assert!(qc.is_dynamic(), "builder, {gate:?}");
+        assert!(
+            matches!(
+                qc.to_qir_with_params(&[]),
+                Err(CircuitError::DynamicCircuit { .. })
+            ),
             "QIR exporter, {gate:?}"
         );
     }
 
     let src =
         "OPENQASM 2.0;\nqreg q[3];\ncreg c[1];\nmeasure q[1] -> c[0];\ncswap q[0],q[2],q[1];\n";
-    match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line: 5, message }) => {
-            assert!(
-                message.contains("qubit 1 after it was measured"),
-                "{message}"
-            )
-        }
-        other => panic!("expected a C-4 parse error at line 5, got {other:?}"),
-    }
+    assert_dynamic_imported(src);
 }
 
 #[test]
-fn c4_barrier_and_remeasure_are_allowed_after_measure() {
-    // Barrier on a measured qubit and re-measuring it are both legal.
+fn c4_barrier_and_remeasure_after_measure_stay_terminal() {
+    // Barrier on a measured qubit and re-measuring it are both terminal.
     let qc = ParameterizedCircuit::new(2)
         .h(0)
         .measure(0, 0)
@@ -1138,27 +1210,26 @@ fn c4_barrier_and_remeasure_are_allowed_after_measure() {
         .measure(0, 0)
         .measure_all();
     assert_eq!(qc.num_qubits(), 2);
+    assert!(!qc.is_dynamic());
 }
 
+/// The export writes dynamic circuits, so the importer reads them (C-2).
 #[test]
-fn c4_importer_rejects_gate_after_measure_with_line() {
+fn c4_importer_reads_gate_after_measure() {
     let src = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\nx q[0];\n";
-    match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line, message }) => {
-            assert_eq!(line, 5, "wrong line for {message:?}");
-            assert!(
-                message.contains("after it was measured"),
-                "unexpected message: {message:?}"
-            );
-        }
-        other => panic!("expected Parse error, got {other:?}"),
-    }
+    assert_dynamic_imported(src);
 }
 
 #[test]
-fn c4_qir_exporter_rejects_gate_after_measure() {
-    // Hand-assembled (bypasses the builder's own check) to reach the exporter.
-    let qc = ParameterizedCircuit::from_parts_unchecked(
+fn c4_qir_exporter_rejects_dynamic_circuit() {
+    let qc = ParameterizedCircuit::new(1).measure(0, 0).x(0);
+    let err = qc.to_qir_with_params(&[]).unwrap_err();
+    assert!(
+        matches!(err, CircuitError::DynamicCircuit { .. }),
+        "{err:?}"
+    );
+    // A hand-assembled circuit reaches the exporter's own check.
+    let hand = ParameterizedCircuit::from_parts_unchecked(
         1,
         0,
         vec![
@@ -1166,8 +1237,7 @@ fn c4_qir_exporter_rejects_gate_after_measure() {
             GateInstruction::X(0),
         ],
     );
-    let err = qc.to_qir_with_params(&[]).unwrap_err();
-    assert_eq!(err, CircuitError::QubitAlreadyMeasured { qubit: 0 });
+    assert_eq!(hand.to_qir_with_params(&[]), Err(err));
 }
 
 /// A terminal circuit must still export to QIR unchanged (the C-4 check is not

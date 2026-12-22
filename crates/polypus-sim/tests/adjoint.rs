@@ -771,6 +771,33 @@ fn every_instruction_kind_is_differentiated_through() {
         Err(SimError::PartialMeasurement { qubit: 1 })
     );
 
+    // The dynamic kinds make a dynamic circuit, which the adjoint refuses
+    // before any allocation.
+    for gate in [
+        G::Reset(1),
+        G::IfBit {
+            cbit: 0,
+            gate: Box::new(G::X(1)),
+        },
+    ] {
+        seen[gate.kind_index()] = true;
+        let dynamic = ConcreteCircuit::try_new(
+            2,
+            vec![
+                G::Ry {
+                    qubit: 0,
+                    theta: Fixed(0.2),
+                },
+                gate,
+            ],
+        )
+        .expect("a valid circuit");
+        assert!(matches!(
+            simulator().adjoint_gradient(&dynamic, &[AngleRef::new(0, 0)], |_| 1.0, None),
+            Err(SimError::DynamicCircuit { .. })
+        ));
+    }
+
     let missing: Vec<usize> = (0..G::KINDS).filter(|&k| !seen[k]).collect();
     assert!(
         missing.is_empty(),
@@ -1026,7 +1053,9 @@ fn the_checks_run_before_anything_is_allocated() {
         (
             vec![G::MeasureAll, ry],
             vec![at(1, 0)],
-            SimError::GateAfterMeasure { qubit: 0 },
+            SimError::DynamicCircuit {
+                operation: "the adjoint gradient",
+            },
         ),
     ];
     for (gates, wrt, expected) in cases {

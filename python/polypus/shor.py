@@ -74,6 +74,7 @@ def factor(
     counting_qubits: Optional[int] = None,
     max_attempts: int = 10,
     seed: Optional[int] = None,
+    semiclassical: bool = False,
     **run_kwargs: Any,
 ) -> ShorResult:
     """Two factors of ``n`` with Shor's algorithm.
@@ -83,7 +84,8 @@ def factor(
     circuit. Otherwise each attempt builds
     ``shor_order_finding(a, n, counting_qubits)``, measures its counting
     register, runs it ``shots`` times (1 to ``2**32 - 1``) with
-    ``polypus.run_quantum_circuit(qc, shots, infrastructure, **run_kwargs)``
+    ``polypus.run_quantum_circuit(qc, shots=shots,
+    infrastructure=infrastructure, **run_kwargs)``
     (``backend``, ``options``...) and reads the order of ``a`` from the
     outcomes, most frequent first. Errors of the run propagate.
 
@@ -122,13 +124,36 @@ def factor(
     run gets a seed, which ``qmio`` (real hardware) refuses.
 
     ``counting_qubits`` is between 1 and ``2 * n.bit_length()``, its default;
-    fewer make each run cheaper and its counts less precise. The circuit has
-    ``counting_qubits + 2 * n.bit_length() + 2`` qubits. The local simulators
-    hold 30 (``n < 128`` with the default register; the native one goes up to
-    40 where the memory budget allows it), but each qubit more
-    doubles the time and memory of a run: on four cores an attempt takes
-    seconds for ``n < 16``, about a minute for ``n < 32``, half an hour for
-    ``n < 64`` (26 qubits, 1 GiB) and, at 30 qubits, 16 GiB and many hours.
+    fewer make each run cheaper and its counts less precise. The textbook
+    circuit has ``counting_qubits + 2 * n.bit_length() + 2`` qubits. The local
+    simulators hold 30 (``n < 128`` with the default register; the native one
+    goes up to 40 where the memory budget allows it), but each qubit more
+    doubles the time and memory of a run: on four cores a textbook attempt
+    takes seconds for ``n < 16``, about a minute for ``n < 32``, half an hour
+    for ``n < 64`` (26 qubits, 1 GiB) and, at 30 qubits, 16 GiB and many
+    hours.
+
+    With ``semiclassical=True`` an attempt builds
+    ``shor_order_finding_semiclassical(a, n, counting_qubits)`` instead: one
+    counting qubit, measured and recycled in each of the ``counting_qubits``
+    rounds, so the circuit has ``2 * n.bit_length() + 3`` qubits whatever
+    ``counting_qubits`` is, and it carries its own measurements.
+    ``counting_qubits`` keeps its meaning (the number of phase bits, so the
+    outcomes have that many bits) and ``peak_share`` is read the same way.
+    The circuit is dynamic: it runs on the native backend (branch splitting)
+    and on Aer (shot by shot, much slower), and ``cunqa`` and ``qmio`` reject
+    it. With one round it has no conditional gate and is terminal, so those
+    two accept it. With the default ``counting_qubits``:
+
+    - ``n = 15``: 18 qubits (textbook), 11 (semiclassical);
+    - ``n = 21``: 22 and 13;
+    - ``n = 55`` (``n.bit_length() = 6``): 26 and 15;
+    - ``n = 255`` (8 bits): 34 and 19.
+
+    The saving is in qubits, which is what bounds the native simulator. The
+    semiclassical circuit simulates branches of the measurement outcomes, so
+    its time is not the textbook's divided by the qubit ratio; no timing is
+    given here for it.
 
     ```python
     from polypus.shor import factor
@@ -143,8 +168,10 @@ def factor(
     a = _optional_integer(a, "a")
     counting_qubits = _optional_integer(counting_qubits, "counting_qubits")
     seed = _optional_integer(seed, "seed")
+    if not isinstance(semiclassical, bool):
+        raise TypeError(f"semiclassical must be a bool, got {semiclassical!r}")
     if seed is not None and not 0 <= seed < 1 << 64:
-        raise OverflowError(f"seed must be between 0 and 2**64 - 1, got {seed}")
+        raise ValueError(f"seed must be between 0 and 2**64 - 1, got {seed}")
     if not 4 <= n < _MAX_MODULUS:
         raise ValueError(f"n must be between 4 and 2**24 - 1, got {n}")
     if _is_prime(n):
@@ -152,7 +179,7 @@ def factor(
     if shots < 1:
         raise ValueError(f"shots must be at least 1, got {shots}")
     if shots >= 1 << 32:
-        raise OverflowError(f"shots must be below 2**32, got {shots}")
+        raise ValueError(f"shots must be below 2**32, got {shots}")
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
     if a is not None and not 2 <= a < n:
@@ -190,14 +217,26 @@ def factor(
         if qc is None or a is None:
             # One circuit alive at a time: free the last attempt's first.
             qc = None
-            qc = polypus.circuits.templates.shor_order_finding(base, n, counting_qubits)
-            for qubit in range(t):
-                qc.measure(qubit, qubit)
+            if semiclassical:
+                # The circuit carries its own measurements.
+                qc = polypus.circuits.templates.shor_order_finding_semiclassical(
+                    base, n, counting_qubits
+                )
+            else:
+                qc = polypus.circuits.templates.shor_order_finding(
+                    base, n, counting_qubits
+                )
+                for qubit in range(t):
+                    qc.measure(qubit, qubit)
         # qmio, real hardware, refuses a seed: an unseeded call seeds no run.
         # Not a security use either: a seed must reproduce its run (C-7).
         run_seed = None if seed is None else rng.getrandbits(63)  # NOSONAR
         run = polypus.run_quantum_circuit(
-            qc, shots, infrastructure, seed=run_seed, **run_kwargs
+            qc,
+            shots=shots,
+            infrastructure=infrastructure,
+            seed=run_seed,
+            **run_kwargs,
         )
         counts = run.merged_counts or {}
         order = _order_from_counts(counts, t, base, n)

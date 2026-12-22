@@ -41,15 +41,29 @@ pub enum CircuitError {
     },
     /// A gate addresses a qubit index `>= num_qubits`.
     QubitOutOfRange { qubit: usize, num_qubits: usize },
-    /// A measurement targets a classical bit index `>= max`, the bound on a
-    /// circuit's classical bits (the importers' `MAX_REGISTER_BITS`).
+    /// A measurement targets, or an `IfBit` reads, a classical bit index
+    /// `>= max`, the bound on a circuit's classical bits (the importers'
+    /// `MAX_REGISTER_BITS`).
     ClbitOutOfRange { cbit: usize, max: usize },
     /// A two-qubit gate was given the same qubit twice.
     IdenticalQubits { qubit: usize },
-    /// A unitary gate acts on a qubit that was already measured, violating the
-    /// terminal-measurement model (contract C-4). See
-    /// `docs/adr/0001-terminal-measurements.md`.
-    QubitAlreadyMeasured { qubit: usize },
+    /// An [`IfBit`](crate::GateInstruction::IfBit) conditions an instruction
+    /// that is not a unitary: a measurement, a reset, a barrier or another
+    /// `IfBit`.
+    InvalidConditionalGate {
+        /// Human-readable description of the problem.
+        reason: String,
+    },
+    /// An operation that needs a terminal circuit (one final state, or a
+    /// format without mid-circuit measurement) was given a dynamic one: a
+    /// reset, an `IfBit`, or a gate after a measurement of one of its qubits
+    /// (see [`is_dynamic`](crate::is_dynamic) and
+    /// `docs/adr/0011-dynamic-circuits.md`).
+    DynamicCircuit {
+        /// The public method that refused the circuit, as users call it:
+        /// `to_qasm2`, `to_qasm3`, `to_qir` (every QIR export) or `inverse`.
+        operation: &'static str,
+    },
     /// The OpenQASM 2.0 source could not be parsed
     /// (see [`ParameterizedCircuit::from_qasm2`](crate::ParameterizedCircuit::from_qasm2)).
     Parse {
@@ -57,6 +71,11 @@ pub enum CircuitError {
         line: usize,
         /// Human-readable description of the problem.
         message: String,
+        /// Whether the importer had read a dynamic construct (a `reset`, an
+        /// `if`, or a gate on a measured qubit) by the failing statement, so
+        /// the program is dynamic whatever else is wrong with it. See
+        /// [`CircuitError::is_dynamic_program`].
+        dynamic: bool,
     },
     /// A call of a declared gate was given a different number of angles or
     /// qubits than the declaration takes
@@ -154,6 +173,31 @@ pub enum CircuitError {
 }
 
 impl CircuitError {
+    /// Whether this is an OpenQASM importer's refusal of a dynamic program: a
+    /// `reset`, an `if`, or a gate on a qubit after its measurement, or one of those
+    /// seen before the error that stops the parse, as
+    /// the OpenQASM 3 importer refuses them, or an `if` form the OpenQASM 2.0
+    /// importer cannot express (ADR 0011). A consumer that forwards OpenQASM
+    /// text unread (QMIO's OpenQASM format) uses this, for text that does not
+    /// parse, to refuse it as dynamic rather than send it on.
+    pub fn is_dynamic_program(&self) -> bool {
+        use crate::qasm_import::{
+            GATE_AFTER_MEASURE, IF_FORM_UNSUPPORTED, IF_UNSUPPORTED, RESET_UNSUPPORTED,
+        };
+        match self {
+            CircuitError::Parse {
+                message, dynamic, ..
+            } => {
+                *dynamic
+                    || message.starts_with(IF_UNSUPPORTED)
+                    || message.starts_with(IF_FORM_UNSUPPORTED)
+                    || message.starts_with(RESET_UNSUPPORTED)
+                    || message.contains(GATE_AFTER_MEASURE)
+            }
+            _ => false,
+        }
+    }
+
     /// [`CircuitError::InvalidTemplateArgument`] for `argument` of `template`.
     pub(crate) fn invalid_template_argument(
         template: &'static str,
@@ -205,11 +249,22 @@ impl fmt::Display for CircuitError {
                 f,
                 "two-qubit gate requires distinct qubits, got ({qubit}, {qubit})"
             ),
-            CircuitError::QubitAlreadyMeasured { qubit } => write!(
-                f,
-                "gate acts on qubit {qubit} after it was measured; Polypus circuits use terminal measurement (contract C-4)"
-            ),
-            CircuitError::Parse { line, message } => {
+            CircuitError::InvalidConditionalGate { reason } => {
+                write!(f, "invalid conditional gate (IfBit): {reason}")
+            }
+            CircuitError::DynamicCircuit { operation } => {
+                write!(
+                    f,
+                    "{operation} does not support dynamic circuits (a mid-circuit measurement, reset or IfBit)"
+                )?;
+                match *operation {
+                    "to_qir" => write!(f, ": the QIR Base Profile has none")?,
+                    "to_qasm3" => write!(f, ": write a dynamic circuit with to_qasm2 (OpenQASM 2.0)")?,
+                    _ => {}
+                }
+                write!(f, "; see docs/adr/0011-dynamic-circuits.md")
+            }
+            CircuitError::Parse { line, message, .. } => {
                 write!(f, "QASM parse error at line {line}: {message}")
             }
             CircuitError::GateSignature {
