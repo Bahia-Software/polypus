@@ -22,11 +22,12 @@ pub struct AlgorithmPSO;
 ///
 /// # Preconditions
 ///
-/// `bounds` must be a non-empty interval (`lb < ub`); positions and velocities
-/// are drawn uniformly from ranges derived from it. `parameter_bounds`, when
-/// given, has one interval per dimension. `initial_point`, when given, holds
-/// `dimensions` finite values within `[lb, ub]`, or within the box when
-/// `parameter_bounds` clips.
+/// `population_size` must be at least 1: an empty swarm has no particle to
+/// evaluate. `bounds` must be a non-empty interval (`lb < ub`); positions and
+/// velocities are drawn uniformly from ranges derived from it.
+/// `parameter_bounds`, when given, has one interval per dimension.
+/// `initial_point`, when given, holds `dimensions` finite values within
+/// `[lb, ub]`, or within the box when `parameter_bounds` clips.
 pub struct AlgorithmPSOArgs {
     /// Oracle that maps parameter vectors → fitness values.
     pub oracle: Box<dyn EvaluationOracle>,
@@ -64,16 +65,28 @@ pub struct AlgorithmPSOArgs {
 impl AlgorithmPSO {
     /// Check the preconditions of [`AlgorithmPSOArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
-    /// call, in the same order, without running anything: `bounds` first, then
-    /// `parameter_bounds` (one interval per dimension), then `initial_point`
-    /// (`dimensions` finite values within `bounds`, or within a clipping
-    /// box). `train` and `qml.train` call it before any backend exists.
+    /// call, in the same order, without running anything: `population_size` (at
+    /// least 1), `bounds`, then `parameter_bounds` (one interval per
+    /// dimension), then `initial_point` (`dimensions` finite values within
+    /// `bounds`, or within a clipping box). `train` and `qml.train` call it
+    /// before any backend exists.
     pub fn check_preconditions(
+        population_size: u32,
         dimensions: u32,
         bounds: (f64, f64),
         initial_point: Option<&[f64]>,
         parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
+        // The first best-particle lookup indexes row 0 of the swarm, which an
+        // empty one does not have: rejected with a typed error instead of that
+        // out-of-bounds panic.
+        if population_size == 0 {
+            return Err(OptimizerError::InvalidConfig {
+                parameter: "population_size",
+                reason: "must be at least 1 (an empty swarm has no particle to evaluate)"
+                    .to_string(),
+            });
+        }
         let (lb, ub) = bounds;
         // Positions are drawn from the half-open interval [lb, ub); reject an
         // empty or unbounded interval. `lb >= ub` covers the empty case; the
@@ -130,6 +143,7 @@ impl AlgorithmPSO {
         let max_gen = generations as usize;
         let dims = dimensions as usize;
         Self::check_preconditions(
+            population_size,
             dimensions,
             bounds,
             initial_point.as_deref(),

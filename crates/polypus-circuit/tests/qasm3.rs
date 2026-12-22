@@ -23,7 +23,7 @@ fn import(src: &str) -> ParameterizedCircuit {
 /// The line and message of the error importing `src`.
 fn rejected(src: &str) -> (usize, String) {
     match ParameterizedCircuit::from_qasm3(src) {
-        Err(CircuitError::Parse { line, message }) => (line, message),
+        Err(CircuitError::Parse { line, message, .. }) => (line, message),
         other => panic!("expected a parse error, got {other:?}\n{src}"),
     }
 }
@@ -1521,7 +1521,7 @@ fn names_openqasm3_cannot_take_are_renamed() {
     let src = format!("OPENQASM 2.0;\ngate {long} x {{ U(0,0,0) x; }}\nqreg q[1];\n{long} q[0];\n");
     assert!(matches!(
         ParameterizedCircuit::from_qasm2(&src),
-        Err(CircuitError::Parse { line: 2, message }) if message.contains("MAX_TOKEN_BYTES")
+        Err(CircuitError::Parse { line: 2, message, .. }) if message.contains("MAX_TOKEN_BYTES")
     ));
 }
 

@@ -27,7 +27,7 @@ a scoped thread and polls the interrupt guard from the calling thread every
 children pin ``RAYON_NUM_THREADS=1`` (forcing the native statevector sim
 single-threaded, see ``polypus-sim`` `parallel` kernels) so that a run's
 duration does not depend on the runner's core count. The "responds" children
-are sized to ~1.3s single-threaded — still in flight when SIGINT arrives
+are sized to ~1.5s single-threaded — still in flight when SIGINT arrives
 ``_DELAY_BEFORE_SIGINT_S`` after READY, and inside ``_INTERRUPT_DEADLINE_S``
 even if the run had to complete; the "stops mid-wave" children compare the
 interrupted run against a completed one measured in the same process.
@@ -350,9 +350,10 @@ def test_native_training_with_a_callback_responds_to_sigint_promptly():
 # watched by the planner, so a SIGINT during a long wave stops it in flight
 # instead of being honored when the wave ends. `_NATIVE_CHILD` above cannot
 # tell the two apart (its waves last tens of ms); this child makes one wave
-# last seconds: DE's smallest population (4), one 18-qubit circuit per
-# candidate of ~0.6s single-threaded (`RAYON_NUM_THREADS=1`; measured 0.41s at
-# 40 layers), so a wave of four is ~2.5s.
+# last over a second: DE's smallest population (4), one 18-qubit circuit per
+# candidate of ~0.37s single-threaded (`RAYON_NUM_THREADS=1`), so a wave of
+# four is ~1.5s (measured with the #427 kernels on a 16-core x86-64 node: 1.47s
+# at 60 layers, 0.98s at 40; interrupted after 0.30s, ratio 0.21).
 #
 # The baseline is a wave of this very run, measured in the same child: a
 # `generations=1` DE run makes two waves, the initial population and the
@@ -945,15 +946,26 @@ def make(n, reps):
 # Child template for the "responds" SIGINT tests, run with `_SINGLE_THREADED_ENV`.
 # A cheap warm-up forces the lazy `polypus_python` import before the timed
 # window; `READY` is printed only once that is done, so the measured elapsed
-# reflects the native run itself. The circuit is sized to complete in ~1.3s
-# single-threaded: still running when SIGINT arrives `_DELAY_BEFORE_SIGINT_S`
-# after READY, and done well inside `_INTERRUPT_DEADLINE_S` even if nothing
-# stopped it mid-run. These two tests only check that the signal surfaces as a
-# `KeyboardInterrupt` at all; that it stops the simulation in flight is the
-# job of the "stops mid-wave" tests below. `__N_QPUS__` selects the variant:
-# 1 -> AlgorithmSingleRun, >1 -> DistributeByShotsRun. The latter's
-# single-evolution fast path evolves the shared circuit once (not once per QPU),
-# so both variants use the same `reps` to keep the total run time comparable.
+# reflects the native run itself. The circuit is sized (`_RESPONDS_REPS`) to
+# complete in ~1.5s single-threaded: still running when SIGINT arrives
+# `_DELAY_BEFORE_SIGINT_S` after READY, and done well inside
+# `_INTERRUPT_DEADLINE_S` even if nothing stopped it mid-run. These two tests
+# only check that the signal surfaces as a `KeyboardInterrupt` at all; that it
+# stops the simulation in flight is the job of the "stops mid-wave" tests
+# below. `__N_QPUS__` selects the variant: 1 -> AlgorithmSingleRun, >1 ->
+# DistributeByShotsRun. The latter's single-evolution fast path evolves the
+# shared circuit once (not once per QPU), so both variants use the same `reps`
+# to keep the total run time comparable.
+#
+# n=18/reps=250 is the mid-wave tests' circuit below: 1.55s (single) and 1.53s
+# (distributed) single-threaded, measured on a 16-core x86-64 node. It used to
+# be reps=100, sized to ~1.3s with the dense kernels before #427; #427's
+# kernels made the same run ~0.6s, close enough to the 0.5s SIGINT delay that
+# a fast CI runner finished it first and the child printed COMPLETED. Since
+# #438 the SIGINT stops the run in flight, so a longer circuit does not make a
+# passing test slower.
+_RESPONDS_REPS = 250
+
 _RUN_CHILD_TEMPLATE = (
     r"""
 import sys, time
@@ -998,9 +1010,9 @@ def _run_child(*, n_qpus, n, reps):
 
 
 def test_run_quantum_circuit_single_responds_to_sigint_promptly():
-    # n_qpus == 1 -> AlgorithmSingleRun. n=18/reps=100 is ~1.3s single-threaded.
+    # n_qpus == 1 -> AlgorithmSingleRun. ~1.5s single-threaded (`_RESPONDS_REPS`).
     _assert_responds_to_sigint_promptly(
-        _run_child(n_qpus=1, n=18, reps=100),
+        _run_child(n_qpus=1, n=18, reps=_RESPONDS_REPS),
         failure_hint=(
             "run_quantum_circuit (AlgorithmSingleRun) — the GIL is likely held "
             "for the whole run or the planner's interrupt guard never fires"
@@ -1012,10 +1024,11 @@ def test_run_quantum_circuit_single_responds_to_sigint_promptly():
 def test_run_quantum_circuit_distributed_responds_to_sigint_promptly():
     # n_qpus > 1 -> DistributeByShotsRun. Its single-evolution fast path evolves
     # the shared circuit once (not once per QPU), so this uses the same
-    # n=18/reps=100 as the single-run variant (~1.3s single-threaded) rather than
-    # a per-QPU-scaled reps — otherwise the run finishes inside the SIGINT window.
+    # `_RESPONDS_REPS` as the single-run variant (~1.5s single-threaded) rather
+    # than a per-QPU-scaled reps — otherwise the run finishes inside the SIGINT
+    # window.
     _assert_responds_to_sigint_promptly(
-        _run_child(n_qpus=4, n=18, reps=100),
+        _run_child(n_qpus=4, n=18, reps=_RESPONDS_REPS),
         failure_hint=(
             "run_quantum_circuit (DistributeByShotsRun) — the GIL is likely "
             "held for the whole run or the planner's interrupt guard never fires"
@@ -1037,9 +1050,10 @@ def test_run_quantum_circuit_distributed_responds_to_sigint_promptly():
 # took under `_MID_WAVE_MAX_FRACTION` of it. Without the mid-wave watching the
 # interrupt lands when the wave ends, so the ratio is ~1.0 less the SIGINT
 # delay; with it, it is the delay plus about two 25 ms intervals over the full
-# run. n=18/reps=250 takes ~2.5s single-threaded (measured: reps=200 2.04s,
-# both variants, on the reference machine), so the threshold sits ~1.25s above
-# the expected ~0.35s and ~1s below the ~2.2s the run would otherwise take.
+# run. n=18/reps=250 takes ~1.5s single-threaded (measured with the #427
+# kernels on a 16-core x86-64 node: 1.52-1.57s, both variants; interrupted
+# after 0.30s, ratio 0.20), so the threshold sits ~0.45s above the measured
+# ~0.3s and ~0.45s below the ~1.2s the run would otherwise take.
 # The shot-distributing variant evolves the circuit once for all four replicas,
 # in one `run_shots_distributed` wave.
 _MID_WAVE_N = 18
@@ -1114,8 +1128,9 @@ def test_run_quantum_circuit_distributed_stops_mid_wave():
 # in blocks through the planner, on the calling thread with the interrupt
 # guard, so a Ctrl+C stops a long wave in flight there too. One row of an
 # 18-qubit model with 170 hardware-efficient layers is one circuit, one wave of
-# ~2.5s single-threaded (measured on the reference machine: 150 layers took
-# 2.18s, 50 took 0.74s). Same comparison as above: the child times a completed
+# ~1.7s single-threaded (measured with the #427 kernels on a 16-core x86-64
+# node: 1.69-1.83s, 150 layers took 1.49s, 50 took 0.54s; interrupted after
+# 0.31s, ratio 0.18). Same comparison as above: the child times a completed
 # call before READY, and the interrupted one must take under
 # `_MID_WAVE_MAX_FRACTION` of it.
 _QML_EXPVAL_MID_WAVE_CHILD = r"""
@@ -1281,10 +1296,10 @@ def test_run_quantum_circuit_releases_gil_for_other_threads():
 # wall-clock with, and circuit *construction* cost grows superlinearly with the
 # gate count while simulation cost grows linearly, so a single
 # sub-`parallel_threshold` circuit long enough to measure takes far longer to
-# build than to simulate (42k gates: ~0.8s to build, ~0.09s to run). The child
+# build than to simulate (42k gates: ~0.8s to build, ~0.07s to run). The child
 # therefore simulates one 11-qubit circuit `_SV_REPEATS` times in sequence — the
 # same "many sequential single-thread runs" trick the run_quantum_circuit child
-# gets from `n_qpus=20` — for ~1.4s of native work in total, with the qubit count
+# gets from `n_qpus=20` — for ~1.0s of native work in total, with the qubit count
 # below polypus-sim's `parallel_threshold` (12) so the run never engages the
 # rayon pool and leaves the other cores free for the counter thread (see the note
 # above).
@@ -1307,7 +1322,7 @@ import polypus
 # Warm up the import/build paths outside the measured window.
 polypus.statevector(make(2, 1))
 
-qc = make(11, 2000)  # sub-parallel-threshold; ~0.09s per simulation
+qc = make(11, 2000)  # sub-parallel-threshold; ~0.07s per simulation
 counter = 0
 stop = threading.Event()
 
@@ -1467,19 +1482,27 @@ def test_statevector_responds_to_sigint_promptly():
 # would only prove the call returned before a hang guard. Without a mid-run
 # checkpoint the ratio is ~1.0 (the interrupt lands when the run ends); with one
 # it is the SIGINT delay plus one ~25ms checkpoint over the full run's duration
-# (measured on the reference machine: 0.31s against 2.75s completed, ratio 0.11,
-# i.e. ~4.5x inside the 0.5 threshold).
+# (measured with the #427 kernels on a 16-core x86-64 node: 0.31s against 3.3s
+# completed, ratio 0.095, i.e. ~5x inside the 0.5 threshold). The interrupted
+# side is the fixed SIGINT delay, so a faster runner only shrinks the completed
+# side: the test fails once a full run drops under ~0.63s, which is why the
+# circuit is sized to seconds rather than to just above that.
 #
 # Sizing, the inverse of the test above: 20 qubits (`2^20` amplitudes = 16 MiB,
-# so `Statevector::new`'s allocation is noise) with 1580 gates, which puts *all*
-# the ~2.8s single-threaded run time in the gate loop — the one place a hook can
-# live. `_SINGLE_THREADED_ENV` keeps that duration core-count independent, as for
-# the run_quantum_circuit children; 20 qubits is above polypus-sim's
-# `parallel_threshold`, so without it the run time would vary with the runner's
-# core count. Building the circuit is free by comparison (<1ms measured), which
-# is what makes the elapsed comparison a statement about simulation alone.
+# so `Statevector::new`'s allocation is noise) with 3140 gates, which puts *all*
+# the seconds of single-threaded run time in the gate loop — the one place a
+# hook can live. `_SINGLE_THREADED_ENV` keeps that duration core-count
+# independent, as for the run_quantum_circuit children; 20 qubits is above
+# polypus-sim's `parallel_threshold`, so without it the run time would vary with
+# the runner's core count. Building the circuit is free by comparison (<1ms
+# measured), which is what makes the elapsed comparison a statement about
+# simulation alone. The run time depends on which of the node's (hybrid) cores
+# it lands on: 3.26s against 1.65s for reps=40 on the same cores, and reps=40
+# took 1.13s on the fastest ones. It was reps=40 until #427 made the dense
+# kernels faster and cut the margin to a ratio of 0.27 there, ~1.8x inside the
+# threshold.
 _SV_MID_RUN_N = 20
-_SV_MID_RUN_REPS = 40
+_SV_MID_RUN_REPS = 80
 _SV_MID_RUN_DELAY_BEFORE_SIGINT_S = 0.3
 _SV_MID_RUN_MAX_FRACTION = 0.5
 

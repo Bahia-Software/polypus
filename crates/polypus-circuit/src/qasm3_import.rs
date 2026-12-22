@@ -58,7 +58,7 @@ use crate::limits::{
 };
 use crate::qasm_import::{
     broadcast, builtin_gate, check_distinct, check_signature, check_terminal, err, normalize,
-    normalize_line_endings, ArgIndices, BuiltinGate,
+    normalize_line_endings, ArgIndices, BuiltinGate, IF_UNSUPPORTED, RESET_UNSUPPORTED,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -869,7 +869,7 @@ struct Parser<'s> {
     num_cbits: usize,
     gate_defs: HashMap<String, Arc<GateDefinition>>,
     gates: Vec<GateInstruction>,
-    /// Qubits already measured, for the terminal-measurement check (C-4).
+    /// Qubits already measured: dynamic programs are not importable (ADR 0011).
     measured: BTreeSet<usize>,
     exprs: ExprArena,
     /// Body statements the calls of declared gates may still visit, at parse
@@ -922,14 +922,14 @@ pub(crate) fn parse_qasm3(src: &str) -> Result<ParameterizedCircuit, CircuitErro
 
 /// Messages for the constructs the profile rejects by keyword.
 fn rejected_keyword(word: &str) -> Option<String> {
-    let control_flow = "the OpenQASM 3 profile is straight-line code, and Polypus circuits use terminal measurement (contract C-4, docs/adr/0001-terminal-measurements.md)";
+    let control_flow = "the OpenQASM 3 profile is straight-line code, and Polypus reads reset and a single-bit `if (creg == 1)` from OpenQASM 2.0 only (docs/adr/0011-dynamic-circuits.md)";
     Some(match word {
         "if" | "else" => format!(
-            "'if' statements are not supported: classical control makes a dynamic circuit; {control_flow}"
+            "{IF_UNSUPPORTED}: classical control makes a dynamic circuit; {control_flow}"
         ),
         "for" | "while" | "in" | "switch" | "case" | "default" | "break" | "continue" | "end"
         | "return" => format!("'{word}' is not supported: {control_flow}"),
-        "reset" => "'reset' is not supported: Polypus circuits use terminal measurement and no other non-unitary operation (contract C-4, docs/adr/0001-terminal-measurements.md)".to_string(),
+        "reset" => format!("{RESET_UNSUPPORTED}: Polypus reads reset from OpenQASM 2.0 only (docs/adr/0011-dynamic-circuits.md)"),
         "let" => "'let' is not supported: the profile has no aliases".to_string(),
         "const" => "'const' is not supported: the profile's only classical values are inputs and bits".to_string(),
         "output" => "'output' is not supported: the profile's only classical values are inputs and bits".to_string(),
@@ -1961,12 +1961,15 @@ impl<'s> Parser<'s> {
             div_lines: Vec::new(),
         };
         parser.expr(0).map_err(|e| match e {
-            CircuitError::Parse { line, message } if message.starts_with("unknown identifier") => {
-                CircuitError::Parse {
-                    line,
-                    message: format!("{message} (in the body of gate '{gate}')"),
-                }
-            }
+            CircuitError::Parse {
+                line,
+                message,
+                dynamic,
+            } if message.starts_with("unknown identifier") => CircuitError::Parse {
+                line,
+                message: format!("{message} (in the body of gate '{gate}')"),
+                dynamic,
+            },
             other => other,
         })?;
         Ok(FormalExpr::from_nodes(parser.nodes))
@@ -2027,7 +2030,7 @@ impl<'s> Parser<'s> {
             num_qubits: self.num_qubits,
             num_params: self.inputs.len(),
             gates: self.gates,
-            measured: Default::default(),
+            dynamic: Default::default(),
             exprs: self.exprs,
             param_names: self.inputs,
             // `num_cbits` is the running sum of every `bit` register, capped by

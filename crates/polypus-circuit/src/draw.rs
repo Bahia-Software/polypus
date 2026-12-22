@@ -399,8 +399,54 @@ fn ops_of(gate: &GateInstruction, source: &Source, num_qubits: usize, ascii: boo
                 .map(|q| Op::new(&[], Target::Measure { qubit: q, cbit: q }, Other))
                 .collect();
         }
+        G::Reset(q) => Op::boxed(&[], "|0>".into(), *q, Other),
+        // The inner gate as it draws, each box labelled with its condition.
+        G::IfBit { cbit, gate } => {
+            let condition = format!("c[{cbit}]==1");
+            return ops_of(gate, source, num_qubits, ascii)
+                .into_iter()
+                .map(|op| conditioned(op, &condition))
+                .collect();
+        }
     };
     vec![op]
+}
+
+/// `op` drawn under `condition`: its target becomes a box whose label ends in
+/// the condition (a `cz` target as a `Z` box, a swap as one box over both).
+fn conditioned(op: Op, condition: &str) -> Op {
+    let target = match op.target {
+        Target::Box {
+            label,
+            qubits,
+            numbered,
+        } => Target::Box {
+            label: format!("{label} {condition}"),
+            qubits,
+            numbered,
+        },
+        Target::Dot(q) => Target::Box {
+            label: format!("Z {condition}"),
+            qubits: vec![q],
+            numbered: false,
+        },
+        Target::Swap(a, b) => Target::Box {
+            label: format!("Swap {condition}"),
+            qubits: vec![a, b],
+            numbered: false,
+        },
+        Target::Measure { qubit, .. } => Target::Box {
+            label: format!("M {condition}"),
+            qubits: vec![qubit],
+            numbered: false,
+        },
+        Target::Barrier(qubits) => Target::Box {
+            label: format!("Barrier {condition}"),
+            qubits,
+            numbered: false,
+        },
+    };
+    Op { target, ..op }
 }
 
 // ──────────────────────────────── Layout ──────────────────────────────────
@@ -419,9 +465,11 @@ fn layout(source: &Source, ascii: bool) -> Layout {
     let highest = source
         .gates
         .iter()
-        .flat_map(|g| match g {
+        .flat_map(|g| match g.unconditioned() {
             GateInstruction::Barrier(qubits) => qubits.clone(),
-            GateInstruction::Measure { qubit, .. } => vec![*qubit],
+            GateInstruction::Measure { qubit, .. } | GateInstruction::Reset(qubit) => {
+                vec![*qubit]
+            }
             other => other.acts_on().qubits().to_vec(),
         })
         .max();

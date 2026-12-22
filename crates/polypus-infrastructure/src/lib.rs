@@ -54,9 +54,13 @@ pub use attach::{
     attach_for_cleanup, attach_or, CleanupError, DisplaySafePyErr, InterpreterUnavailable,
 };
 pub use circuit::{as_qiskit, seam_error, to_py_object, QiskitCircuit};
-pub use cunqa::{validate_walltime, CunqaBackend, InvalidWalltime, DEFAULT_WALLTIME};
+pub use cunqa::{
+    validate_walltime, CunqaBackend, InvalidWalltime, CUNQA_REJECTS_DYNAMIC, DEFAULT_WALLTIME,
+};
 pub use error::{EntropyError, SeedOutOfRange};
-pub use execution_config::{BackendConfig, ExecutionConfig};
+pub use execution_config::{
+    qmio_rejects_as_dynamic, BackendConfig, ExecutionConfig, QMIO_REJECTS_DYNAMIC,
+};
 pub use local::LocalBackend;
 pub use native::{AdjointTask, NativeStatevectorBackend};
 #[cfg(feature = "qmio")]

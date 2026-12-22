@@ -264,9 +264,13 @@ impl Method {
                 initial_point,
                 bounds,
             ),
-            Method::Pso(cfg) => {
-                AlgorithmPSO::check_preconditions(dimensions, cfg.bounds, initial_point, bounds)
-            }
+            Method::Pso(cfg) => AlgorithmPSO::check_preconditions(
+                cfg.population_size,
+                dimensions,
+                cfg.bounds,
+                initial_point,
+                bounds,
+            ),
             Method::Qng(cfg, _) => AlgorithmQNG::check_preconditions(
                 cfg.max_iters,
                 cfg.learning_rate,
@@ -1291,6 +1295,19 @@ mod tests {
         // A name, a way to build the method (it is not `Clone`) and a point.
         type Case = (&'static str, Box<dyn Fn() -> Method>, Option<Vec<f64>>);
         let mut cases: Vec<Case> = vec![
+            // No point: with a bad one, both would agree on its error even if
+            // neither checked the population.
+            (
+                "PSO, population 0",
+                Box::new(move || match pso((-PI, PI)) {
+                    Method::Pso(cfg) => Method::Pso(PsoConfig {
+                        population_size: 0,
+                        ..cfg
+                    }),
+                    other => other,
+                }),
+                None,
+            ),
             (
                 "PSO, empty bounds",
                 Box::new(move || pso((1.0, 1.0))),
