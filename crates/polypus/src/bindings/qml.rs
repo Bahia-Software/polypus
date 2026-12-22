@@ -48,9 +48,11 @@ use super::optimizer::{
 };
 use super::options::OptionsArg;
 use super::prepare::{self, CheckedArguments, Entry, TargetArgs};
-use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
+use super::results::{
+    counts_to_pylist, finish_optimization, log_training_start, program_format_field, RunResult,
+};
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
-use super::targets::Selection;
+use super::targets::{Manifest, Selection};
 use crate::evaluation::{
     candidate_window_size, Label, MinibatchConfig, OracleErrorSlot, QmlOracleFactory, QmlSource,
 };
@@ -1416,22 +1418,19 @@ impl Model {
         // Read Python's log levels before the GIL is released below (`python_log`).
         super::python_log::refresh_levels(py);
         let backend = resolve_backend(backend, infrastructure);
-        let selection = prepare::select(
-            Entry::ModelFit,
-            TargetArgs {
-                target: None,
-                infrastructure: Some(infrastructure.to_owned()),
-                backend,
-                sim_method,
-                noise_model,
-                // Native circuits never ask for fusion here: `None` keeps the
-                // backend's default.
-                fusion: None,
-                nodes: Some(nodes),
-                cores_per_qpu: Some(cores_per_qpu),
-                walltime,
-            },
-        )?;
+        let selection = prepare::select(TargetArgs {
+            target: None,
+            infrastructure: Some(infrastructure.to_owned()),
+            backend,
+            sim_method,
+            noise_model,
+            // Native circuits never ask for fusion here: `None` keeps the
+            // backend's default.
+            fusion: None,
+            nodes: Some(nodes),
+            cores_per_qpu: Some(cores_per_qpu),
+            walltime,
+        })?;
         let checked = prepare::check_arguments(
             Entry::ModelFit,
             &selection,
@@ -1492,9 +1491,11 @@ impl Model {
             }
             None => None,
         };
+        // `manifest` is what the start record reports: `"qmio"` and the program
+        // format on QMIO, as in `run_quantum_circuit`.
         // On the native simulator, its gate-parallel threshold is calibrated
         // here, as in `run_quantum_circuit` and `train` (#615).
-        let backend_config = prepare::backend_config(
+        let (backend_config, manifest) = prepare::backend_config(
             py,
             selection,
             checked.allocation,
@@ -1520,7 +1521,8 @@ impl Model {
         log_training_start(
             &effective_id,
             infrastructure,
-            backend,
+            &manifest.backend,
+            manifest.program_format,
             n_qpus,
             shots,
             effective_seed,
@@ -1730,22 +1732,19 @@ impl<'a> Execution<'a, '_> {
     /// [`into_config`](CheckedExecution::into_config).
     fn check(self, entry: Entry) -> PyResult<CheckedExecution<'a>> {
         let backend = resolve_backend(self.backend, self.infrastructure);
-        let selection = prepare::select(
-            entry,
-            TargetArgs {
-                target: None,
-                infrastructure: Some(self.infrastructure.to_owned()),
-                backend,
-                sim_method: self.sim_method,
-                noise_model: self.noise_model,
-                // Native circuits never ask for fusion here: `None` keeps the
-                // backend's default.
-                fusion: None,
-                nodes: Some(self.nodes),
-                cores_per_qpu: Some(self.cores_per_qpu),
-                walltime: self.walltime,
-            },
-        )?;
+        let selection = prepare::select(TargetArgs {
+            target: None,
+            infrastructure: Some(self.infrastructure.to_owned()),
+            backend,
+            sim_method: self.sim_method,
+            noise_model: self.noise_model,
+            // Native circuits never ask for fusion here: `None` keeps the
+            // backend's default.
+            fusion: None,
+            nodes: Some(self.nodes),
+            cores_per_qpu: Some(self.cores_per_qpu),
+            walltime: self.walltime,
+        })?;
         let arguments =
             prepare::check_arguments(entry, &selection, &self.shots, &self.n_qpus, None)?;
         if self.exact
@@ -1776,8 +1775,9 @@ impl CheckedExecution<'_> {
     /// drawn from OS entropy (C-7). Then [`prepare::backend_config`], which,
     /// when the run goes to the native simulator, exact runs included,
     /// calibrates its gate-parallel threshold, as in `run_quantum_circuit`
-    /// (#615).
-    fn into_config(self, py: Python<'_>) -> PyResult<ExecutionConfig> {
+    /// (#615). With it, the run's [`Manifest`]: on QMIO, `"qmio"` and the
+    /// program format.
+    fn into_config(self, py: Python<'_>) -> PyResult<(ExecutionConfig, Manifest)> {
         let explicit_seed = checked_seed(self.seed.as_ref(), configuration_error)?;
         // As in `run_quantum_circuit` (C-7): `qmio` is hardware, so a seed there
         // would be silently ineffective.
@@ -1791,21 +1791,22 @@ impl CheckedExecution<'_> {
         } else {
             Some(seed_or_entropy(explicit_seed, random_seed)?)
         };
-        let backend_config = prepare::backend_config(
+        let (backend_config, manifest) = prepare::backend_config(
             py,
             self.selection,
             self.arguments.allocation,
             self.options,
             seed,
         )?;
-        Ok(prepare::execution_config(
+        let config = prepare::execution_config(
             unique_id(&self.arguments.id)?,
             self.arguments.shots,
             self.arguments.n_qpus,
             self.infrastructure.to_owned(),
             backend_config,
             seed,
-        ))
+        );
+        Ok((config, manifest))
     }
 }
 
@@ -1817,6 +1818,8 @@ struct RowsRun {
     id: String,
     seed: Option<u64>,
     backend: String,
+    /// On QMIO, the program format the rows went in (C-7).
+    program_format: Option<&'static str>,
     infrastructure: String,
 }
 
@@ -1923,7 +1926,6 @@ impl TrainedModel {
         super::python_log::refresh_levels(py);
         let start = Instant::now();
         let checked = exec.check(entry)?;
-        let backend = checked.backend;
         // The labels play no part in inference.
         let (rows, _) = native_dataset(x, None)?;
         let compiled = self
@@ -1944,12 +1946,16 @@ impl TrainedModel {
             checked.arguments.shots,
             checked.exact,
         );
-        let config = checked.into_config(py)?;
+        let (config, manifest) = checked.into_config(py)?;
+        // The device the run reports: `"qmio"` on QMIO, as in
+        // `run_quantum_circuit`.
+        let backend = manifest.backend;
         let (id, seed) = (config.id.clone(), config.seed);
         log::info!(
             "qml inference {id} starting: rows={}, infrastructure={infrastructure}, \
-             backend={backend}, n_qpus={n_qpus}, shots={shots}, exact={exact}, seed={seed:?}",
+             backend={backend}{}, n_qpus={n_qpus}, shots={shots}, exact={exact}, seed={seed:?}",
             circuits.len(),
+            program_format_field(manifest.program_format),
         );
         let results = if exact {
             let native = NativeStatevectorBackend::new(seed.unwrap_or_default());
@@ -1992,7 +1998,8 @@ impl TrainedModel {
             results,
             id,
             seed,
-            backend: backend.to_string(),
+            backend,
+            program_format: manifest.program_format,
             infrastructure: infrastructure.to_string(),
         })
     }
@@ -2173,6 +2180,7 @@ impl TrainedModel {
                     id: run.id,
                     seed: run.seed,
                     backend: run.backend,
+                    program_format: run.program_format.map(str::to_owned),
                     infrastructure: run.infrastructure,
                 },
             )
@@ -3342,7 +3350,7 @@ fn run_primitive<P: Primitive + Send>(
         checked.arguments.shots,
         checked.exact,
     );
-    let config = checked.into_config(py)?;
+    let (config, _) = checked.into_config(py)?;
     let (id, seed) = (config.id.clone(), config.seed);
     let circuits_per_sample = primitive.circuits_per_sample();
     log::info!(
@@ -4271,6 +4279,42 @@ mod tests {
         assert_eq!(resolve_backend(None, "cunqa"), "aer");
         assert_eq!(resolve_backend(None, "qmio"), "aer");
         assert_eq!(resolve_backend(Some("aer"), "local"), "aer");
+    }
+
+    /// The manifest of a native model's run: on QMIO the device and the
+    /// program format apart, as `run_quantum_circuit` reports them (#434).
+    #[test]
+    fn a_native_model_run_reports_its_device_and_program_format() {
+        Python::initialize();
+        let manifest = |infrastructure: &str, backend: Option<&str>| {
+            let exec = Execution {
+                shots: UnsignedArg::of(8),
+                infrastructure,
+                n_qpus: UnsignedArg::of(1),
+                nodes: UnsignedArg::of(1),
+                cores_per_qpu: UnsignedArg::of(2),
+                walltime: None,
+                options: None,
+                sim_method: "automatic",
+                noise_model: None,
+                backend,
+                seed: None,
+                exact: false,
+            };
+            let checked = exec.check(Entry::TrainedRun).unwrap();
+            Python::attach(|py| checked.into_config(py)).unwrap().1
+        };
+        let device = |backend: &str, program_format| Manifest {
+            backend: backend.to_owned(),
+            program_format,
+        };
+        assert_eq!(manifest("local", None), device("polypus", None));
+        assert_eq!(manifest("local", Some("aer")), device("aer", None));
+        #[cfg(feature = "qmio")]
+        {
+            assert_eq!(manifest("qmio", None), device("qmio", Some("openqasm")));
+            assert_eq!(manifest("qmio", Some("qir")), device("qmio", Some("qir")));
+        }
     }
 
     #[test]
