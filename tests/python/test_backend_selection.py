@@ -133,10 +133,13 @@ class TestRunQuantumCircuitBackends:
         #131/#132) for a strictly gate-by-gate simulation. Fusion only
         changes performance, never the result: with the same seed, a circuit
         shaped to trigger fusion (entangled, so not all outcomes are
-        possible) must produce byte-identical counts either way."""
+        possible) must produce byte-identical counts either way. It has 8
+        qubits, the narrowest register the backend fuses (#425), and the
+        `ry` makes the `h`/`cx` pair's group heavy enough for its cost rule
+        to compose it."""
         import polypus
 
-        qc = polypus.Circuit(2).h(0).cx(0, 1).measure_all()
+        qc = polypus.Circuit(8).h(0).cx(0, 1).ry(1, 0.4).measure_all()
         fused = polypus.run_quantum_circuit(
             qc, shots=2000, infrastructure="local", backend="polypus", seed=99
         )

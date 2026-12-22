@@ -156,8 +156,11 @@ pub(crate) enum DenseQubits {
 /// The qubits `gate` touches if it is one of the nine dense-fusable instructions
 /// (`H, X, Y, Rx, Ry, U` and `Cx, Swap, Rxx`), or `None` otherwise.
 ///
-/// These nine are the dense gates fusion covers, all dispatched by
-/// [`Statevector::apply`] through [`kernels::apply_1q`] / [`kernels::apply_2q`].
+/// These nine are the dense gates fusion covers. Applied alone,
+/// [`Statevector::apply`] sends `X`, `Cx` and `Swap` to the multi-controlled
+/// walk, which only exchanges amplitudes ([`kernels::apply_mcx`],
+/// [`kernels::apply_mc_swap`]), and the others to [`kernels::apply_1q`] /
+/// [`kernels::apply_2q`]; composed, every one is a factor of one matrix.
 /// They are disjoint from the nine [`diagonal_op`] classifies and from the
 /// boundaries (every other instruction: the `Id`/`Barrier`/`Measure`/
 /// `MeasureAll` no-ops, the other dense and controlled gates, calls of declared
@@ -495,18 +498,22 @@ impl Statevector {
             | G::Cu1 { .. }
             | G::Cu3 { .. }
             | G::Cu { .. } => self.apply_controlled(gate),
-            // No dedicated kernel for the composite qelib1.inc gates: each is
-            // lowered here — the simulator's lowering boundary — to its exact
-            // qelib1.inc definition (`GateInstruction::lowering`, exact
+            G::Ccx(..) | G::Cswap(..) | G::C3x(..) | G::C3sqrtx(..) | G::C4x(..) => {
+                self.apply_multi_controlled(gate)
+            }
+            // `rccx` and `rc3x` carry relative phases (they are not
+            // multi-controlled X), so they have no kernel of their own: each
+            // is lowered here — the simulator's lowering boundary — to its
+            // exact qelib1.inc definition (`GateInstruction::lowering`, exact
             // including the global phase), every part applied in turn. The
-            // circuit itself, and its OpenQASM export, keep the gate.
-            G::Ccx(..)
-            | G::Cswap(..)
-            | G::Rccx(..)
-            | G::Rc3x(..)
-            | G::C3x(..)
-            | G::C3sqrtx(..)
-            | G::C4x(..) => {
+            // circuit itself, and its OpenQASM export, keep the gate. A run of
+            // the simulator lowers each once (see
+            // `StatevectorSimulator::run_cancellable` and the dynamic engine);
+            // this arm serves a single `apply`, and a gate a dynamic run kept
+            // past its expansion cap.
+            G::Rccx(..) | G::Rc3x(..) => {
+                #[cfg(test)]
+                crate::simulator::counters::count_expansion();
                 for part in gate.lowering().into_iter().flatten() {
                     self.apply(&part)?;
                 }
@@ -516,11 +523,17 @@ impl Statevector {
             // the simulator's lowering boundary — into built-in instructions,
             // each applied like any other. The call's own angles are resolved
             // first, so an unbound or non-finite one fails exactly as it would
-            // on a built-in gate.
+            // on a built-in gate. A run of the simulator expands each call
+            // once (see `StatevectorSimulator::run_cancellable` and the
+            // dynamic engine); this arm serves a single `apply`, a call the
+            // run could not expand, and one a dynamic run kept past its
+            // expansion cap.
             G::Custom(call) => {
                 for p in call.params() {
                     angle(p)?;
                 }
+                #[cfg(test)]
+                crate::simulator::counters::count_expansion();
                 let expanded = call.expand(&[]).map_err(|_| SimError::NonFiniteAmplitude)?;
                 for g in &expanded {
                     self.apply(g)?;
@@ -552,7 +565,8 @@ impl Statevector {
         let n = self.n;
         match gate {
             G::H(q) => kernels::apply_1q(&mut self.data, n, *q, &gates::h(), par),
-            G::X(q) => kernels::apply_1q(&mut self.data, n, *q, &gates::x(), par),
+            // A permutation: exchanged, not multiplied by its matrix.
+            G::X(q) => kernels::apply_mcx(&mut self.data, n, &[], *q, par),
             G::Y(q) => kernels::apply_1q(&mut self.data, n, *q, &gates::y(), par),
             G::Sx(q) => kernels::apply_1q(&mut self.data, n, *q, &gates::sx(), par),
             G::Sxdg(q) => kernels::apply_1q(&mut self.data, n, *q, &gates::sxdg(), par),
@@ -631,8 +645,8 @@ impl Statevector {
         Ok(())
     }
 
-    /// [`apply`](Self::apply) for `cx`, `swap`, `rxx` (dense) and `cz`,
-    /// `rzz`, `cp` (diagonal).
+    /// [`apply`](Self::apply) for `cx`, `swap` (permutations, exchanged by the
+    /// multi-controlled walk), `rxx` (dense) and `cz`, `rzz`, `cp` (diagonal).
     /// Only ever called by [`apply`](Self::apply) on a gate of this family;
     /// any other, a dispatch bug in `apply`, is still the typed
     /// [`SimError::UnsupportedInstruction`] rather than a panic, since
@@ -642,15 +656,11 @@ impl Statevector {
         let par = self.use_parallel();
         let n = self.n;
         match gate {
-            G::Cx(c, t) => {
-                kernels::apply_controlled_1q(&mut self.data, n, *c, *t, &gates::x(), par);
-            }
+            G::Cx(c, t) => kernels::apply_mcx(&mut self.data, n, &[*c], *t, par),
             G::Cz(c, t) => {
                 kernels::apply_diagonal_2q(&mut self.data, *c, *t, gates::cz_diag(), par);
             }
-            G::Swap(q0, q1) => {
-                kernels::apply_2q(&mut self.data, n, *q0, *q1, &gates::swap(), par);
-            }
+            G::Swap(q0, q1) => kernels::apply_mc_swap(&mut self.data, n, &[], *q0, *q1, par),
             G::Rzz { q0, q1, theta } => {
                 let diag = gates::rzz_diag(angle(theta)?);
                 kernels::apply_diagonal_2q(&mut self.data, *q0, *q1, diag, par);
@@ -732,6 +742,37 @@ impl Statevector {
             other => return Err(unsupported(other)),
         };
         kernels::apply_controlled_1q(&mut self.data, n, *control, *target, &m, par);
+        Ok(())
+    }
+
+    /// [`apply`](Self::apply) for the composite gates with a kernel of their
+    /// own (#425), all on the multi-controlled walk: `ccx`, `c3x` and `c4x`
+    /// exchange the target pairs with every control set, `cswap` exchanges
+    /// its two targets under its control, and `c3sqrtx` applies `√X` to the
+    /// target pairs with its three controls set. Each is its `qelib1.inc`
+    /// definition (`GateInstruction::lowering`) up to rounding, global phase
+    /// included: those definitions are exactly these operators, which the
+    /// walk applies without going through their `h`/`t`/`u` parts.
+    /// Only ever called by [`apply`](Self::apply) on a gate of this family;
+    /// any other, a dispatch bug in `apply`, is still the typed
+    /// [`SimError::UnsupportedInstruction`] rather than a panic, since
+    /// `polypus.statevector` reaches this path (`docs/ENGINEERING.md` §9).
+    fn apply_multi_controlled(&mut self, gate: &GateInstruction) -> Result<(), SimError> {
+        use GateInstruction as G;
+        let par = self.use_parallel();
+        let n = self.n;
+        let data = &mut self.data;
+        match *gate {
+            G::Ccx(a, b, t) => kernels::apply_mcx(data, n, &[a, b], t, par),
+            G::C3x(a, b, c, t) => kernels::apply_mcx(data, n, &[a, b, c], t, par),
+            G::C4x(a, b, c, d, t) => kernels::apply_mcx(data, n, &[a, b, c, d], t, par),
+            // `cswap a,b,c` swaps `b` and `c` when `a` is set.
+            G::Cswap(a, b, c) => kernels::apply_mc_swap(data, n, &[a], b, c, par),
+            G::C3sqrtx(a, b, c, t) => {
+                kernels::apply_mc_1q(data, n, &[a, b, c], t, &gates::sx(), par)
+            }
+            _ => return Err(unsupported(gate)),
+        }
         Ok(())
     }
 

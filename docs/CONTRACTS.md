@@ -433,10 +433,11 @@ builtin `U` (C-10). An instruction `stdgates.inc` lacks is written in OpenQASM
 instruction's name, and reads back as that declared gate (a declared gate is
 never recognised as a built-in). Decomposition is allowed at exactly four
 *lowering* boundaries, all confined to their module and invisible to the
-OpenQASM exporters: the native simulator, for gates without a dedicated
-kernel (`ccx`, `cswap`, `rccx`, `rc3x`, `c3x`, `c3sqrtx`, `c4x` — through their
-exact `qelib1.inc` definitions, `GateInstruction::lowering` — and calls of
-declared gates); the QIR exporter, for gates without a base-profile
+OpenQASM exporters: the native simulator, for `rccx` and `rc3x` (through
+their exact `qelib1.inc` definitions, `GateInstruction::lowering`) and calls
+of declared gates (through their expansion) — `ccx`, `cswap`, `c3x`,
+`c3sqrtx` and `c4x` have kernels of their own, equal to their `lowering` up to
+rounding; the QIR exporter, for gates without a base-profile
 intrinsic; and the Aer path (`python/polypus_python/local.py`), for what is outside
 Aer's basis (`ch`, `rccx`, `rc3x`, `c3sqrtx`, `u0` and calls of declared gates;
 `c3x` and `c4x` parse as Qiskit's `mcx`, which Aer runs); and the CUNQA path

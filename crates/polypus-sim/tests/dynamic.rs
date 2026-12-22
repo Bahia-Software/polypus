@@ -499,3 +499,84 @@ fn run_and_sample_within_counts_do_not_depend_on_max_live() {
         counts(&bell, SHOTS, 4)
     );
 }
+
+// ── declared gates in a dynamic circuit (#425) ────────────────────────────
+
+/// T9: calls are expanded after planning, so an operand a call names but its
+/// body never uses still counts for the plan: `g q[0],q[1]` with `gate g a,b
+/// { h a; }` acts on q[1] after its measurement, which therefore splits the
+/// branch. Expanding before planning would defer that measurement (3
+/// statevectors instead of 4) and change the seeded counts. Literal values
+/// captured on main (2f57c1c8), before #425.
+#[test]
+fn expanding_calls_keeps_the_plan_and_the_seeded_counts() {
+    let src = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\ngate g a,b { h a; }\n\
+               qreg q[3];\ncreg c[3];\nh q[1];\nh q[2];\nmeasure q[1] -> c[1];\n\
+               measure q[2] -> c[2];\nx q[2];\ng q[0],q[1];\nmeasure q[0] -> c[0];\n";
+    let c = polypus_circuit::ParameterizedCircuit::from_qasm2(src)
+        .and_then(|c| c.assign_parameters(&[]))
+        .unwrap();
+    assert_eq!(polypus_sim::statevectors_per_circuit(&c, 1024), 4);
+    let mut got: Vec<(usize, u64)> = counts(&c, 1000, 7).into_iter().collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        vec![
+            (0, 126),
+            (1, 137),
+            (2, 115),
+            (3, 133),
+            (4, 110),
+            (5, 141),
+            (6, 126),
+            (7, 112)
+        ]
+    );
+}
+
+/// A call whose angle is an unbound parameter cannot be expanded: it is kept
+/// as a call and fails, when applied, with the same error at the same point
+/// as before #425 — before the non-finite `rx` after it, which a run that
+/// skipped or reordered the call would report instead. Under an `IfBit` that
+/// is never taken it never fails. Only a hand-assembled circuit holds such a
+/// call (`try_new` refuses a free parameter), so these circuits are built
+/// unchecked; the simulator validates the rest itself.
+#[test]
+fn an_unexpandable_call_fails_where_it_did_and_not_in_an_untaken_branch() {
+    let src = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\ninput float theta;\n\
+               gate g(a) x, y { ry(a) x; cx x, y; }\nqubit[2] q;\ng(theta) q[0], q[1];\n";
+    let call = polypus_circuit::ParameterizedCircuit::from_qasm3(src)
+        .unwrap()
+        .gates()[0]
+        .clone();
+    assert!(matches!(call, G::Custom(_)), "{call:?}");
+
+    // 8 qubits, so that the fused path (which only composes from 8) runs too.
+    let terminal = ConcreteCircuit::new_unchecked(
+        8,
+        vec![
+            G::H(0),
+            call.clone(),
+            G::Rx {
+                qubit: 1,
+                theta: Fixed(f64::INFINITY),
+            },
+        ],
+    );
+    for fusion in [false, true] {
+        let sim = StatevectorSimulator {
+            fusion,
+            ..StatevectorSimulator::new()
+        };
+        assert_eq!(
+            sim.run(&terminal).unwrap_err(),
+            SimError::UnboundParameter { index: 0 },
+            "fusion {fusion}"
+        );
+    }
+
+    // q[0] is |0⟩, so c[0] is always 0 and the call is never applied.
+    let untaken = ConcreteCircuit::new_unchecked(2, vec![m(0, 0), if_bit(0, call), m(1, 1)]);
+    let got = counts(&untaken, 100, 3);
+    assert_eq!(got.into_iter().collect::<Vec<_>>(), vec![(0, 100)]);
+}

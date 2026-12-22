@@ -1,5 +1,5 @@
 """
-Benchmark: the dense gate kernels (issue #427) by target position.
+Benchmark: the dense gate kernels (issues #427 and #425) by target position.
 
 Why it exists: `crates/polypus-sim/src/kernels.rs` has three dense kernels —
 `apply_1q` (a full 2×2), `apply_controlled_1q` (a 2×2 on the control-set pairs)
@@ -11,7 +11,11 @@ cases. A change to how they walk the buffer (or to how they are compiled) is a
 *performance-only* change — the state is bit-for-bit the same, which the
 kernels' unit tests check — and docs/ENGINEERING.md §9 asks that the claim be
 backed by a benchmark in this directory. This script measures it, per kernel
-and per operand position.
+and per operand position. #425 added a fourth family, the multi-controlled
+walk — `apply_mcx` (an exchange), `apply_mc_swap` and `apply_mc_1q` (a 2×2 on
+the pairs with every control set) — which took over `x`, `cx` and `swap` and
+the multi-controlled gates that were lowered to their `qelib1.inc` definitions
+before.
 
 Method — a before/after comparison of builds. A kernel or profile change
 *replaces* the code, so there is no flag that runs both versions from one
@@ -27,26 +31,36 @@ Every circuit is simulated with ``polypus.statevector(qc, fusion=False)``: with
 fusion on, neighbouring gates are composed into one matrix and would not reach
 the kernel under test. Fusion off sends every gate to its own kernel.
 
-Families (the gate, and the kernel it reaches):
+Families (the gate, and the kernel it reaches since #425; before it, the
+one in brackets):
 
   * ``h``, ``u`` — `apply_1q` (a real and a complex 2×2);
-  * ``cx``, ``cu`` — `apply_controlled_1q` (X, and a complex 2×2 with a phase);
-  * ``rxx``, ``swap`` — `apply_2q` (a rotation, and a permutation).
+  * ``x`` — `apply_mcx` with no control (`apply_1q`);
+  * ``cx`` — `apply_mcx` (`apply_controlled_1q`);
+  * ``cu`` — `apply_controlled_1q` (a complex 2×2 with a phase);
+  * ``rxx`` — `apply_2q` (a rotation);
+  * ``swap`` — `apply_mc_swap` with no control (`apply_2q`);
+  * ``ccx``, ``c3x``, ``c4x`` — `apply_mcx` (the `qelib1.inc` lowering);
+  * ``cswap`` — `apply_mc_swap` (the lowering);
+  * ``c3sqrtx`` — `apply_mc_1q` (the lowering).
 
 The diagonal kernels are not timed here: #427 leaves them as they were (the
 fused diagonal run's tile index keeps its checked ``+``, see
 `block_diagonal_1q`). ``bench_fusion.py``'s ``qft`` and ``trotter`` families
 exercise them.
 
-Positions (the operands every gate of the circuit uses):
+Positions (the operands every gate of the circuit uses; ``k`` of them):
 
-  * ``low`` — target ``0``; for two qubits ``(0, 1)``;
-  * ``mid`` — target ``n // 2``; for two qubits ``(n // 2, n // 2 + 1)``;
-  * ``high`` — target ``n - 1``; for two qubits ``(n - 2, n - 1)``;
-  * ``span`` (two qubits only) — ``(0, n - 1)``: one operand at each end.
+  * ``low`` — target ``0``; for ``k`` qubits ``(0, …, k - 1)``;
+  * ``mid`` — target ``n // 2``; for ``k`` qubits ``(m, …, m + k - 1)`` with
+    ``m = min(n // 2, n - k)``;
+  * ``high`` — target ``n - 1``; for ``k`` qubits ``(n - k, …, n - 1)``;
+  * ``span`` (two or more qubits) — one operand at each end, the others
+    evenly spaced between them: ``(0, n - 1)`` for two.
 
-A two-qubit circuit alternates the operand order gate by gate (``cx(a, b)``
-then ``cx(b, a)``), so both orientations are in every point.
+A multi-qubit circuit alternates the operand order gate by gate (``cx(a, b)``
+then ``cx(b, a)``; ``ccx(a, b, c)`` then ``ccx(c, b, a)``), so the target sits
+at both ends of the operands in every point.
 
 A circuit is ``--depth`` gates on one position, from ``|0…0⟩``: the dense
 kernels do the same arithmetic whatever the amplitudes hold, and a preparation
@@ -97,33 +111,54 @@ import sys
 import time
 from pathlib import Path
 
-# Family -> the kernel its gate reaches with fusion off.
+# Family -> the kernel its gate reaches with fusion off (since #425).
 FAMILIES = {
     "h": "apply_1q",
     "u": "apply_1q",
-    "cx": "apply_controlled_1q",
+    "x": "apply_mcx",
+    "cx": "apply_mcx",
     "cu": "apply_controlled_1q",
     "rxx": "apply_2q",
-    "swap": "apply_2q",
+    "swap": "apply_mc_swap",
+    "ccx": "apply_mcx",
+    "c3x": "apply_mcx",
+    "c4x": "apply_mcx",
+    "cswap": "apply_mc_swap",
+    "c3sqrtx": "apply_mc_1q",
 }
-ONE_QUBIT = ("h", "u")
+# Family -> how many qubits its gate acts on.
+ARITY = {
+    "h": 1,
+    "u": 1,
+    "x": 1,
+    "cx": 2,
+    "cu": 2,
+    "rxx": 2,
+    "swap": 2,
+    "ccx": 3,
+    "cswap": 3,
+    "c3x": 4,
+    "c3sqrtx": 4,
+    "c4x": 5,
+}
 POSITIONS = ("low", "mid", "high", "span")
 
 
 def operands(family: str, position: str, n: int) -> tuple[int, ...]:
     """The operands every gate of a point uses (the first orientation)."""
-    if family in ONE_QUBIT:
-        targets = {"low": 0, "mid": n // 2, "high": n - 1}
-        if position not in targets:
-            raise ValueError(f"position {position!r} needs two operands")
-        return (targets[position],)
-    pairs = {
-        "low": (0, 1),
-        "mid": (n // 2, n // 2 + 1),
-        "high": (n - 2, n - 1),
-        "span": (0, n - 1),
-    }
-    return pairs[position]
+    k = ARITY[family]
+    if k == 1 and position == "span":
+        raise ValueError(f"position {position!r} needs two operands")
+    if position == "low":
+        return tuple(range(k))
+    if position == "mid":
+        # Shifted down when the operands would run past the top qubit.
+        start = min(n // 2, n - k)
+        return tuple(range(start, start + k))
+    if position == "high":
+        return tuple(range(n - k, n))
+    # span: one at each end, the rest evenly spaced between them.
+    return tuple(round(i * (n - 1) / (k - 1)) for i in range(k))
 
 
 def build_circuit(family: str, position: str, n: int, depth: int):
@@ -136,23 +171,35 @@ def build_circuit(family: str, position: str, n: int, depth: int):
     ops = operands(family, position, n)
     qc = polypus.Circuit(n)
     for k in range(depth):
-        if family in ONE_QUBIT:
+        if len(ops) == 1:
             (t,) = ops
             if family == "h":
                 qc = qc.h(t)
+            elif family == "x":
+                qc = qc.x(t)
             else:
                 qc = qc.u(t, 0.3 + 0.01 * k, -0.7, 1.1)
             continue
-        # Alternate the operand order, so both orientations are timed.
-        a, b = ops if k % 2 == 0 else ops[::-1]
+        # Alternate the operand order, so the target sits at both ends.
+        q = ops if k % 2 == 0 else ops[::-1]
         if family == "cx":
-            qc = qc.cx(a, b)
+            qc = qc.cx(*q)
         elif family == "cu":
-            qc = qc.cu(a, b, 0.3 + 0.01 * k, -0.7, 1.1, 0.2)
+            qc = qc.cu(*q, 0.3 + 0.01 * k, -0.7, 1.1, 0.2)
         elif family == "rxx":
-            qc = qc.rxx(a, b, 0.3 + 0.01 * k)
+            qc = qc.rxx(*q, 0.3 + 0.01 * k)
+        elif family == "swap":
+            qc = qc.swap(*q)
+        elif family == "ccx":
+            qc = qc.ccx(*q)
+        elif family == "cswap":
+            qc = qc.cswap(*q)
+        elif family == "c3x":
+            qc = qc.c3x(*q)
+        elif family == "c3sqrtx":
+            qc = qc.c3sqrtx(*q)
         else:
-            qc = qc.swap(a, b)
+            qc = qc.c4x(*q)
     return qc
 
 
@@ -313,7 +360,7 @@ def main() -> int:
             f"parallel threshold={probe['threshold']} ({probe['threshold_source']})"
         )
     print(
-        f"# {'arm':10} {'family':6} {'position':8} {'ops':>7} {'n':>3} "
+        f"# {'arm':10} {'family':7} {'position':8} {'ops':>11} {'n':>3} "
         f"{'t_median_s':>11} {'ns/gate/amp':>12}"
     )
 
@@ -322,7 +369,7 @@ def main() -> int:
     point = 0
     for family in args.families:
         for position in args.positions:
-            if family in ONE_QUBIT and position == "span":
+            if ARITY[family] == 1 and position == "span":
                 continue
             for n in args.qubits:
                 # Rotate the arm order point by point, so no arm always runs
@@ -358,7 +405,7 @@ def main() -> int:
                     row["arm"] = name
                     rows.append(row)
                     print(
-                        f"  {name:10} {family:6} {position:8} {row['operands']:>7} "
+                        f"  {name:10} {family:7} {position:8} {row['operands']:>11} "
                         f"{n:>3} {row['t_median_s']:>11.5f} "
                         f"{row['ns_per_gate_amp']:>12.3f}"
                     )

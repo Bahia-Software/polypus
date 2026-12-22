@@ -6,8 +6,10 @@
 //!
 //! The kernel unit tests compare the two paths gate by gate on fixed states;
 //! this compares whole circuits, so the order of gates, fusion's grouping and
-//! the lowering of the gates without a dedicated kernel take part too. The
-//! cases and the seed are fixed, so every run checks the same circuits.
+//! the expansion of `rccx`, `rc3x` and declared gates take part too. Fusion
+//! composes only from 8 qubits (#425), so a second property runs dense-rich
+//! circuits on 8 and 9 qubits, where it does. The cases and the seeds are
+//! fixed, so every run checks the same circuits.
 #![cfg(feature = "parallel")]
 
 use polypus_circuit::{ConcreteCircuit, ParameterizedCircuit};
@@ -67,19 +69,61 @@ const GATES: [(&str, usize, usize); 43] = [
 /// hundreds of cases in well under a second each.
 const MAX_QUBITS: usize = 7;
 
-/// One gate statement: `GATES[kind]` on the first operands of `qubits`.
-fn statement(num_qubits: usize) -> impl Strategy<Value = (usize, Vec<usize>, [f64; 4])> {
+/// The registers of the dense-rich property: from the width where fusion
+/// starts composing (8 qubits, #425) to one past it.
+const FUSING_QUBITS: std::ops::RangeInclusive<usize> = 8..=9;
+
+/// The kinds of the dense-rich property, by name: mostly dense gates
+/// (one- and two-qubit, so fusion has groups heavy enough to compose), the
+/// multi-controlled ones, the declared `g`, and a few diagonal ones for runs.
+const DENSE_RICH: [&str; 24] = [
+    "h", "x", "rx", "ry", "u3", "sx", "u", "cx", "swap", "rxx", "cy", "ch", "csx", "cry", "cu3",
+    "cu", "ccx", "cswap", "c3x", "c3sqrtx", "c4x", "g", "rz", "cp",
+];
+
+/// One gate statement: `GATES[kind]` for a kind drawn from `kinds`, on the
+/// first operands of `qubits`.
+fn statement(
+    num_qubits: usize,
+    kinds: Vec<usize>,
+) -> impl Strategy<Value = (usize, Vec<usize>, [f64; 4])> {
     let angle = || -7.0..7.0f64;
     (
-        0..GATES.len(),
+        prop::sample::select(kinds),
         Just((0..num_qubits).collect::<Vec<_>>()).prop_shuffle(),
         [angle(), angle(), angle(), angle()],
     )
 }
 
 fn program() -> impl Strategy<Value = String> {
-    (1..=MAX_QUBITS)
-        .prop_flat_map(|n| (Just(n), prop::collection::vec(statement(n), 1..40)))
+    program_over(1..=MAX_QUBITS, (0..GATES.len()).collect(), 1..40)
+}
+
+fn dense_rich_program() -> impl Strategy<Value = String> {
+    let kinds = DENSE_RICH
+        .iter()
+        .map(|name| {
+            GATES
+                .iter()
+                .position(|g| g.0 == *name)
+                .expect("a listed kind")
+        })
+        .collect();
+    program_over(FUSING_QUBITS, kinds, 20..60)
+}
+
+fn program_over(
+    qubits: std::ops::RangeInclusive<usize>,
+    kinds: Vec<usize>,
+    statements: std::ops::Range<usize>,
+) -> impl Strategy<Value = String> {
+    qubits
+        .prop_flat_map(move |n| {
+            (
+                Just(n),
+                prop::collection::vec(statement(n, kinds.clone()), statements.clone()),
+            )
+        })
         .prop_map(|(n, statements)| {
             let mut src = String::from(
                 "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n\
@@ -118,6 +162,15 @@ fn config() -> Config {
     }
 }
 
+/// The dense-rich property: fewer cases (each is wider), another seed.
+fn fusing_config() -> Config {
+    Config {
+        cases: 64,
+        rng_seed: RngSeed::Fixed(0x0425_F05E),
+        ..config()
+    }
+}
+
 /// The amplitudes' bits: `==` on `f64` would take `-0.0` for `0.0`.
 fn bits(sim: &StatevectorSimulator, circuit: &ConcreteCircuit) -> Vec<(u64, u64)> {
     sim.run(circuit)
@@ -128,29 +181,46 @@ fn bits(sim: &StatevectorSimulator, circuit: &ConcreteCircuit) -> Vec<(u64, u64)
         .collect()
 }
 
+/// Parallel == sequential, bit for bit, with fusion off and on.
+fn assert_paths_agree(src: &str) -> Result<(), TestCaseError> {
+    let circuit = ParameterizedCircuit::from_qasm2(src)
+        .and_then(|c| c.assign_parameters(&[]))
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    for fusion in [false, true] {
+        let sequential = StatevectorSimulator {
+            parallel_threshold: usize::MAX,
+            fusion,
+            ..StatevectorSimulator::new()
+        };
+        let parallel = StatevectorSimulator {
+            parallel_threshold: 0,
+            ..sequential.clone()
+        };
+        prop_assert_eq!(
+            bits(&parallel, &circuit),
+            bits(&sequential, &circuit),
+            "fusion {}:\n{}",
+            fusion,
+            src
+        );
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(config())]
 
     #[test]
     fn parallel_kernels_match_the_sequential_ones_bit_for_bit(src in program()) {
-        let circuit = ParameterizedCircuit::from_qasm2(&src)
-            .and_then(|c| c.assign_parameters(&[]))
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
-        for fusion in [false, true] {
-            let sequential = StatevectorSimulator {
-                parallel_threshold: usize::MAX,
-                fusion,
-                ..StatevectorSimulator::new()
-            };
-            let parallel = StatevectorSimulator {
-                parallel_threshold: 0,
-                ..sequential.clone()
-            };
-            prop_assert_eq!(
-                bits(&parallel, &circuit),
-                bits(&sequential, &circuit),
-                "fusion {}:\n{}", fusion, src
-            );
-        }
+        assert_paths_agree(&src)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(fusing_config())]
+
+    #[test]
+    fn parallel_matches_sequential_where_fusion_composes(src in dense_rich_program()) {
+        assert_paths_agree(&src)?;
     }
 }

@@ -236,10 +236,11 @@ def test_long_diagonal_run_matches_qiskit():
 
     The run mixes every diagonal instruction (``z, s, t, sdg, tdg, rz`` and
     ``cz, rzz, cp``) on varied qubits, over a non-trivial (superposed) input so
-    the phases actually matter."""
+    the phases actually matter. The register has 8 qubits because the backend
+    fuses nothing on fewer (#425)."""
     import polypus
 
-    n = 4
+    n = 8
     p = polypus.Circuit(n)
     qc = QuantumCircuit(n)
     for q in range(n):
@@ -296,10 +297,12 @@ def test_dense_fusion_mixed_matches_qiskit():
     composed 2-qubit matrix), then a run of diagonal gates (``rz``/``cz``/``rzz``)
     that forces the open dense components to flush before it. The fused native
     output must stay bit-for-bit what applying every gate one at a time gives —
-    which Qiskit computes gate by gate — to 1e-10."""
+    which Qiskit computes gate by gate — to 1e-10. The register has 8 qubits
+    because the backend fuses nothing on fewer (#425), and the rotations make
+    every group heavy enough for its cost rule to compose it."""
     import polypus
 
-    n = 5
+    n = 8
     p = polypus.Circuit(n)
     qc = QuantumCircuit(n)
     for layer in range(4):
@@ -332,10 +335,11 @@ def test_fusion_false_matches_fusion_true_and_qiskit():
     to trigger both mechanisms (dense connected components *and* a diagonal
     run — the same shape as ``test_dense_fusion_mixed_matches_qiskit``) the
     unfused output must still match Qiskit, and therefore the fused output
-    too."""
+    too. The register has 8 qubits because the backend fuses nothing on fewer
+    (#425)."""
     import polypus
 
-    n = 4
+    n = 8
     p = polypus.Circuit(n)
     qc = QuantumCircuit(n)
     for q in range(n):

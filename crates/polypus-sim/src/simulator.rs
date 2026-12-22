@@ -133,6 +133,260 @@ const CLOCK_READ_WORK_UNITS: usize = 1 << 16;
 /// bandwidth-bound.
 pub(crate) const MAX_FUSED_DIAGONAL_RUN: usize = 64;
 
+/// Instructions a terminal run expands before applying them: calls of declared
+/// gates, `rccx` and `rc3x` are expanded (each once) into a buffer of about
+/// this many instructions, the buffer is evolved, and the run goes on with the
+/// next one. A call whose expansion alone is longer goes by itself, as before
+/// (a declared gate expands to at most a million instructions, a bound of the
+/// importers). Expanding the whole circuit up front would hold every
+/// expansion at once: a 9 KB source took 1665 MiB at its peak that way,
+/// against 79 MiB call by call (measured for #425). Fusion does not reach
+/// across the edge of a buffer.
+const EXPANSION_CHUNK: usize = 1 << 16;
+
+/// Where gate fusion pays, as a cost rule with fixed constants (#425).
+///
+/// Fusing trades passes over the buffer for arithmetic: a composed 4×4 costs
+/// about what 2.5 dense one-qubit gates or ten `cx` cost with the state in
+/// cache, and `x`, `cx` and `swap` are permutations that move amplitudes
+/// without multiplying them. So:
+///
+/// - below [`min_qubits`](Self::min_qubits) qubits, the state fits in cache
+///   and nothing is fused — neither diagonal runs nor dense components: with 7
+///   qubits or fewer, not fusing was as fast or faster on every circuit
+///   measured;
+/// - from there up, a dense component of two or more gates is composed only
+///   when the sum of its gates' weights exceeds the threshold for its size
+///   (one or two qubits); otherwise its gates are applied one by one. Diagonal
+///   runs fuse as they did before #425.
+///
+/// Every value was measured on one machine (Intel i9-13900, 36 MiB L3), one
+/// and four threads, from 4 to 24 qubits, with the circuits of
+/// `benchmarks/bench_fusion.py` and the planner's notes for #425; another
+/// machine may draw the lines elsewhere. They live here, together and private
+/// on purpose: not a field of [`StatevectorSimulator`] (whose fields are all
+/// public, so a new one would break the struct literals downstream crates
+/// write), so that calibrating them per machine stays a change in this one
+/// place.
+struct FusionCost {
+    /// The fewest qubits at which anything is fused.
+    min_qubits: usize,
+    /// Weight of `X`, `Cx` and `Swap`.
+    permutation: u32,
+    /// Weight of `Rxx`.
+    rxx: u32,
+    /// Weight of every other dense gate (`H`, `Y`, `Rx`, `Ry`, `U`).
+    dense: u32,
+    /// A one-qubit component is composed when its weight exceeds this.
+    max_unfused_1q: u32,
+    /// A two-qubit component is composed when its weight exceeds this.
+    max_unfused_2q: u32,
+}
+
+/// The cost rule fusion follows; see [`FusionCost`].
+const FUSION_COST: FusionCost = FusionCost {
+    min_qubits: 8,
+    permutation: 1,
+    rxx: 10,
+    dense: 4,
+    max_unfused_1q: 4,
+    max_unfused_2q: 7,
+};
+
+impl FusionCost {
+    /// Whether anything is fused on an `n`-qubit state.
+    fn fuses_at(&self, n: usize) -> bool {
+        #[cfg(test)]
+        if counters::always_fuse() {
+            return true;
+        }
+        n >= self.min_qubits
+    }
+
+    /// The weight of one dense-fusable gate.
+    fn weight(&self, gate: &GateInstruction) -> u32 {
+        match gate {
+            GateInstruction::X(_) | GateInstruction::Cx(..) | GateInstruction::Swap(..) => {
+                self.permutation
+            }
+            GateInstruction::Rxx { .. } => self.rxx,
+            _ => self.dense,
+        }
+    }
+
+    /// Whether the dense component of `gates` on `num_qubits` qubits (one or
+    /// two) is worth composing into one matrix.
+    fn composes<'g>(
+        &self,
+        num_qubits: usize,
+        gates: impl Iterator<Item = &'g GateInstruction>,
+    ) -> bool {
+        #[cfg(test)]
+        if counters::always_fuse() {
+            return true;
+        }
+        let weight: u32 = gates.map(|g| self.weight(g)).sum();
+        let limit = if num_qubits == 1 {
+            self.max_unfused_1q
+        } else {
+            self.max_unfused_2q
+        };
+        weight > limit
+    }
+}
+
+/// Whether [`expand_call`] expands `gate`: a call of a declared gate, `rccx`,
+/// `rc3x`, or an `IfBit` on one of them.
+pub(crate) fn expands(gate: &GateInstruction) -> bool {
+    match gate {
+        GateInstruction::Custom(_) | GateInstruction::Rccx(..) | GateInstruction::Rc3x(..) => true,
+        GateInstruction::IfBit { gate, .. } => expands(gate),
+        _ => false,
+    }
+}
+
+/// The built-in instructions a run applies for `gate` in its place, or `None`
+/// to leave `gate` as it is (it is not one [`expands`] names, or it cannot be
+/// expanded).
+///
+/// A call of a declared gate becomes its expansion, and the `rccx`/`rc3x` in it
+/// their `qelib1.inc` definitions; `rccx` and `rc3x` become theirs; an `IfBit`
+/// on one of them becomes one `IfBit` per part, on the same bit (as
+/// `GateInstruction::lowering` does for composites: no part can write the
+/// bit). `ccx`, `cswap`, `c3x`, `c3sqrtx` and `c4x` are kept, kernels of their
+/// own. A call with an angle that cannot be resolved, or whose expansion fails,
+/// is left as it is: [`Statevector::apply`] then fails on it with the same
+/// error, at the same point, as before #425, and an `IfBit` branch that is
+/// never taken does not fail at all.
+pub(crate) fn expand_call(gate: &GateInstruction) -> Option<Vec<GateInstruction>> {
+    use GateInstruction as G;
+    match gate {
+        G::Custom(call) => {
+            if call
+                .params()
+                .iter()
+                .any(|p| crate::statevector::angle(p).is_err())
+            {
+                return None;
+            }
+            #[cfg(test)]
+            counters::count_expansion();
+            let body = call.expand(&[]).ok()?;
+            if !body.iter().any(|g| matches!(g, G::Rccx(..) | G::Rc3x(..))) {
+                return Some(body);
+            }
+            let mut out = Vec::with_capacity(body.len());
+            for g in body {
+                if matches!(g, G::Rccx(..) | G::Rc3x(..)) {
+                    out.extend(g.lowering().into_iter().flatten());
+                } else {
+                    out.push(g);
+                }
+            }
+            Some(out)
+        }
+        G::Rccx(..) | G::Rc3x(..) => {
+            #[cfg(test)]
+            counters::count_expansion();
+            gate.lowering()
+        }
+        G::IfBit { cbit, gate } => expand_call(gate).map(|parts| {
+            parts
+                .into_iter()
+                .map(|part| G::IfBit {
+                    cbit: *cbit,
+                    gate: Box::new(part),
+                })
+                .collect()
+        }),
+        _ => None,
+    }
+}
+
+/// Counters the unit tests read to see what a run did, and the switch that
+/// restores "fuse everything" for the tests written before the cost rule.
+/// Thread-local, so tests running at once do not see each other's counts; a
+/// run counts on the thread that calls it (the parallel kernels never expand,
+/// compose or poll).
+#[cfg(test)]
+pub(crate) mod counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static EXPANSIONS: Cell<usize> = const { Cell::new(0) };
+        static COMPOSED: Cell<usize> = const { Cell::new(0) };
+        static POLLS: Cell<usize> = const { Cell::new(0) };
+        static LARGEST_BUFFER: Cell<usize> = const { Cell::new(0) };
+        static ALWAYS_FUSE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// What has been counted since the last [`reset`].
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        /// Calls of declared gates, `rccx` and `rc3x` expanded.
+        pub(crate) expansions: usize,
+        /// Fused passes: dense components composed into one matrix, and
+        /// diagonal runs applied in one pass.
+        pub(crate) composed: usize,
+        /// Cancellation polls (`poll_cancel` calls), hook or not.
+        pub(crate) polls: usize,
+        /// Most expanded instructions held in one buffer at once.
+        pub(crate) largest_buffer: usize,
+    }
+
+    pub(crate) fn reset() {
+        EXPANSIONS.set(0);
+        COMPOSED.set(0);
+        POLLS.set(0);
+        LARGEST_BUFFER.set(0);
+    }
+
+    pub(crate) fn read() -> Counts {
+        Counts {
+            expansions: EXPANSIONS.get(),
+            composed: COMPOSED.get(),
+            polls: POLLS.get(),
+            largest_buffer: LARGEST_BUFFER.get(),
+        }
+    }
+
+    pub(crate) fn count_expansion() {
+        EXPANSIONS.set(EXPANSIONS.get() + 1);
+    }
+
+    pub(crate) fn count_composed() {
+        COMPOSED.set(COMPOSED.get() + 1);
+    }
+
+    pub(crate) fn count_poll() {
+        POLLS.set(POLLS.get() + 1);
+    }
+
+    pub(crate) fn note_buffer(len: usize) {
+        LARGEST_BUFFER.set(LARGEST_BUFFER.get().max(len));
+    }
+
+    pub(crate) fn always_fuse() -> bool {
+        ALWAYS_FUSE.get()
+    }
+
+    /// While the guard lives, fusion ignores the cost rule on this thread and
+    /// fuses whatever it can, at any width, as before #425.
+    pub(crate) fn fuse_always() -> AlwaysFuse {
+        ALWAYS_FUSE.set(true);
+        AlwaysFuse
+    }
+
+    /// See [`fuse_always`].
+    pub(crate) struct AlwaysFuse;
+
+    impl Drop for AlwaysFuse {
+        fn drop(&mut self) {
+            ALWAYS_FUSE.set(false);
+        }
+    }
+}
+
 /// Throttled front-end for a `run_cancellable` cancellation hook.
 ///
 /// The state a throttle needs only exists when there *is* a hook, so it lives
@@ -246,10 +500,16 @@ pub struct StatevectorSimulator {
     /// — never the result, up to floating-point rounding (composing several
     /// gates into one matrix accumulates rounding error in a different order
     /// than applying them one at a time, though both converge to the same
-    /// value). Defaults to `true`. Set to `false` for a strictly gate-by-gate
-    /// simulation that applies the circuit exactly as written — e.g. to
-    /// reason about or benchmark a circuit's own per-gate cost, unaffected by
-    /// the fusion heuristics.
+    /// value). It is applied only where it pays: on 8 qubits or more, and
+    /// there a dense group is composed only when it is heavy enough to cost
+    /// more applied gate by gate than as one matrix (a fixed cost rule,
+    /// measured on one machine; see the changelog of #425). Below 8 qubits a
+    /// run applies every gate by itself either way. Defaults to `true`. Set to
+    /// `false` for a strictly gate-by-gate simulation that applies the circuit
+    /// exactly as written — e.g. to reason about or benchmark a circuit's own
+    /// per-gate cost, unaffected by the fusion heuristics. Either way, a run
+    /// expands each call of a declared gate, `rccx` and `rc3x` once, into
+    /// built-in instructions, before applying them.
     ///
     /// The speedup fusion buys — and why the extra machinery earns its keep — is
     /// measured by `benchmarks/bench_fusion.py`, which times this flag both ways
@@ -526,7 +786,7 @@ impl Simulator for StatevectorSimulator {
         // hook covers is the gate sequence — whose cost (gates x `2^n`) is
         // unbounded, where the allocation's is capped by `max_qubits`.
         let mut cancellation = CancellationCheck::new(should_cancel, circuit.num_qubits());
-        self.evolve(&mut sv, circuit.gates(), &mut cancellation)?;
+        self.evolve_expanding(&mut sv, circuit.gates(), &mut cancellation)?;
         Ok(sv)
     }
 }
@@ -584,8 +844,65 @@ impl StatevectorSimulator {
         Ok(sv)
     }
 
+    /// [`evolve`](Self::evolve) with every call of a declared gate, `rccx` and
+    /// `rc3x` expanded once (see [`expand_call`]), the terminal run's path.
+    ///
+    /// Each call is expanded exactly once per run: never inside `evolve`. The
+    /// expansions go into a buffer of about [`EXPANSION_CHUNK`] instructions,
+    /// the other instructions are copied in between, and each full buffer is
+    /// evolved before the next is built, so at most one buffer, or one call
+    /// expansion longer than a buffer (which is evolved by itself), is alive.
+    /// Cancellation is polled once per call expanded, besides inside `evolve`.
+    /// A circuit with nothing to expand is evolved as it is, with no copy.
+    pub(crate) fn evolve_expanding(
+        &self,
+        sv: &mut Statevector,
+        gates: &[GateInstruction],
+        cancellation: &mut CancellationCheck,
+    ) -> Result<(), SimError> {
+        if !gates.iter().any(expands) {
+            return self.evolve(sv, gates, cancellation);
+        }
+        let total = gates.len();
+        let mut chunk: Vec<GateInstruction> = Vec::new();
+        for (i, gate) in gates.iter().enumerate() {
+            let body = if expands(gate) {
+                poll_cancel(cancellation, i, total)?;
+                expand_call(gate)
+            } else {
+                None
+            };
+            match body {
+                Some(mut body) => {
+                    #[cfg(test)]
+                    counters::note_buffer(body.len());
+                    if !chunk.is_empty() && chunk.len() + body.len() > EXPANSION_CHUNK {
+                        self.evolve(sv, &chunk, cancellation)?;
+                        chunk.clear();
+                    }
+                    if body.len() > EXPANSION_CHUNK {
+                        self.evolve(sv, &body, cancellation)?;
+                    } else {
+                        chunk.append(&mut body);
+                    }
+                }
+                None => {
+                    if chunk.len() >= EXPANSION_CHUNK {
+                        self.evolve(sv, &chunk, cancellation)?;
+                        chunk.clear();
+                    }
+                    chunk.push(gate.clone());
+                }
+            }
+            #[cfg(test)]
+            counters::note_buffer(chunk.len());
+        }
+        self.evolve(sv, &chunk, cancellation)
+    }
+
     /// Apply `gates` to `sv` with the fused loop (or gate by gate without
-    /// fusion), polling `cancellation` once per scanned instruction.
+    /// fusion, or below the width at which fusion pays), polling
+    /// `cancellation` once per scanned instruction.
     pub(crate) fn evolve(
         &self,
         sv: &mut Statevector,
@@ -594,7 +911,7 @@ impl StatevectorSimulator {
     ) -> Result<(), SimError> {
         let total = gates.len();
 
-        if !self.fusion {
+        if !self.fusion || !FUSION_COST.fuses_at(sv.num_qubits()) {
             // Pure, unfused simulation: apply every gate exactly as it appears
             // in the circuit, one buffer pass each, through the same
             // `Statevector::apply` the fused path itself falls back to for a
@@ -603,7 +920,9 @@ impl StatevectorSimulator {
             // sequence takes, never — up to rounding — the result), but a
             // caller that wants to reason about or benchmark the circuit
             // exactly as written needs a way to opt out of the rewrite
-            // entirely, not just trust that it's transparent.
+            // entirely, not just trust that it's transparent. Below the width
+            // at which fusion pays (`FusionCost`), the fused path takes this
+            // loop too.
             for (i, gate) in gates.iter().enumerate() {
                 poll_cancel(cancellation, i, total)?;
                 sv.apply(gate)?;
@@ -618,7 +937,8 @@ impl StatevectorSimulator {
         //    folded into one buffer pass (see `Statevector::apply_diagonal_ops`);
         //  * dense connected-qubit components (#132) — the nine dense gates
         //    (`H, X, Y, Rx, Ry, U`, `Cx, Swap, Rxx`) grouped, while they touch at
-        //    most two qubits between them, into one composed matrix per component.
+        //    most two qubits between them, into one composed matrix per component
+        //    when the component is heavy enough for that to pay (`FusionCost`).
         //
         // The two never overlap: a gate is dense-fusable, diagonal, or a boundary
         // (every other instruction: `Barrier`/`Measure`/`MeasureAll`, the `Id`
@@ -685,6 +1005,8 @@ impl StatevectorSimulator {
                 ops.push(descriptor?);
                 j += 1;
             }
+            #[cfg(test)]
+            counters::count_composed();
             sv.apply_diagonal_ops(&ops);
             i = j;
         }
@@ -702,6 +1024,8 @@ pub(crate) fn poll_cancel(
     at: usize,
     total: usize,
 ) -> Result<(), SimError> {
+    #[cfg(test)]
+    counters::count_poll();
     if cancellation.cancelled() {
         log::debug!("simulation cancelled by the caller after {at} of {total} gate(s)");
         Err(SimError::Cancelled)
@@ -746,7 +1070,9 @@ impl DenseComponent {
     /// Apply this component to `sv`. A lone gate takes the unmodified
     /// [`Statevector::apply`] fast path (a component that never merged pays no
     /// composition cost); two or more gates are composed into one matrix, in
-    /// circuit order.
+    /// circuit order, when the cost rule says composing pays
+    /// ([`FusionCost::composes`]), and applied one by one, in circuit order,
+    /// otherwise.
     ///
     /// Takes `self` by value — its only caller already owns it (drained from
     /// `open`) — so restoring circuit order sorts `indices` in place instead
@@ -761,6 +1087,19 @@ impl DenseComponent {
         // Restore circuit order once, here — merging two components (rather
         // than growing one in place) leaves indices out of order.
         self.indices.sort_unstable();
+        let members = self.indices.iter().map(|&i| &gates[i]);
+        if !FUSION_COST.composes(self.qubits.len(), members) {
+            // Too light to pay for a composed matrix: the component's gates
+            // commute with every other open component, so applying them here,
+            // in their own order, is what applying the circuit gate by gate
+            // does.
+            for &i in &self.indices {
+                sv.apply(&gates[i])?;
+            }
+            return Ok(());
+        }
+        #[cfg(test)]
+        counters::count_composed();
         match self.qubits.as_slice() {
             [q] => sv.apply_composed_1q(*q, &self.indices, gates),
             [qa, qb] => sv.apply_composed_2q(*qa, *qb, &self.indices, gates),
@@ -951,6 +1290,18 @@ mod tests {
         }
     }
 
+    /// `circuit` run by [`sequential_sim`] with the cost rule switched off, so
+    /// fusion composes whatever it can at any width, as before #425: the
+    /// fusion tests written for small registers keep exercising the fused
+    /// machinery. Returns what the run counted, so each test can show that it
+    /// did fuse.
+    fn run_fusing_always(circuit: &ConcreteCircuit) -> (Statevector, counters::Counts) {
+        let _always = counters::fuse_always();
+        counters::reset();
+        let sv = sequential_sim().run(circuit).expect("all angles finite");
+        (sv, counters::read())
+    }
+
     /// The per-index phase one diagonal gate contributes to basis state `b`,
     /// computed straight from the gate's definition — an independent reference
     /// for the fused kernel, sharing none of its code.
@@ -1050,9 +1401,8 @@ mod tests {
         gates.extend(run.iter().cloned());
         let circuit = ConcreteCircuit::new(n, gates);
 
-        let sv = sequential_sim()
-            .run(&circuit)
-            .expect("all angles are finite");
+        let (sv, counts) = run_fusing_always(&circuit);
+        assert!(counts.composed > 0, "{counts:?}");
 
         let inv_sqrt_d = 1.0 / (dim as f64).sqrt();
         for b in 0..dim {
@@ -1102,7 +1452,8 @@ mod tests {
         }
         let circuit = ConcreteCircuit::new(n, gates.clone());
 
-        let fused = sequential_sim().run(&circuit).expect("all angles finite");
+        let (fused, counts) = run_fusing_always(&circuit);
+        assert!(counts.composed > 0, "{counts:?}");
 
         // Reference: the same circuit run with fusion disabled, which applies
         // every gate one at a time through `Statevector::apply`.
@@ -1189,11 +1540,12 @@ mod tests {
             .expect("all angles finite")
     }
 
-    /// The fused run (dense connected-component fusion) must land bit-for-bit
-    /// close to applying every gate one at a time through `Statevector::apply`.
-    fn assert_fused_matches_reference(n: usize, gates: &[G]) {
+    /// The fused run (dense connected-component fusion, the cost rule
+    /// switched off) must land bit-for-bit close to applying every gate one at
+    /// a time through `Statevector::apply`. Returns what the fused run counted.
+    fn assert_fused_matches_reference(n: usize, gates: &[G]) -> counters::Counts {
         let circuit = ConcreteCircuit::new(n, gates.to_vec());
-        let fused = sequential_sim().run(&circuit).expect("all angles finite");
+        let (fused, counts) = run_fusing_always(&circuit);
         let reference = reference_state(n, gates);
         for (b, (a, c)) in fused
             .amplitudes()
@@ -1206,6 +1558,7 @@ mod tests {
                 "amplitude {b}: fused {a} vs gate-by-gate {c}"
             );
         }
+        counts
     }
 
     /// A chain of dense one-qubit gates on the *same* qubit fuses into one
@@ -1227,7 +1580,8 @@ mod tests {
                 theta: Fixed(0.7),
             },
         ];
-        assert_fused_matches_reference(1, &gates);
+        let counts = assert_fused_matches_reference(1, &gates);
+        assert_eq!(counts.composed, 1, "{counts:?}");
     }
 
     /// A chain of dense two-qubit gates on the *same* pair fuses into one composed
@@ -1245,7 +1599,8 @@ mod tests {
             G::Swap(0, 1),
             G::Cx(1, 0),
         ];
-        assert_fused_matches_reference(2, &gates);
+        let counts = assert_fused_matches_reference(2, &gates);
+        assert_eq!(counts.composed, 1, "{counts:?}");
     }
 
     /// The shape the fusion actually pays off on: a `Cx` sharing a qubit with the
@@ -1273,7 +1628,8 @@ mod tests {
                 theta: Fixed(0.2),
             },
         ];
-        assert_fused_matches_reference(2, &gates);
+        let counts = assert_fused_matches_reference(2, &gates);
+        assert_eq!(counts.composed, 1, "{counts:?}");
     }
 
     /// Independent dense one-qubit gates on *different* qubits never share a
@@ -1300,7 +1656,8 @@ mod tests {
                 lam: Fixed(-0.4),
             },
         ];
-        assert_fused_matches_reference(5, &gates);
+        let counts = assert_fused_matches_reference(5, &gates);
+        assert_eq!(counts.composed, 0, "{counts:?}");
     }
 
     /// Dense components, diagonal runs and a hard boundary (`Barrier`) interleaved:
@@ -1345,7 +1702,8 @@ mod tests {
             },
             G::Cx(3, 0),
         ];
-        assert_fused_matches_reference(4, &gates);
+        let counts = assert_fused_matches_reference(4, &gates);
+        assert!(counts.composed > 0, "{counts:?}");
     }
 
     /// Qubit width for the dense-flush cancellation regression: wide enough that a
@@ -1444,7 +1802,8 @@ mod tests {
             },
         ];
         let circuit = ConcreteCircuit::new(3, gates.to_vec());
-        let fused = sequential_sim().run(&circuit).expect("all angles finite");
+        let (fused, counts) = run_fusing_always(&circuit);
+        assert!(counts.composed > 0, "{counts:?}");
         let unfused = sequential_sim_unfused()
             .run(&circuit)
             .expect("all angles finite");
@@ -1497,5 +1856,215 @@ mod tests {
         };
         assert_eq!(err, SimError::Cancelled);
         assert_eq!(calls, 3);
+    }
+
+    // ── #425: expansion once per run, the cost rule ────────────────────────
+
+    /// The instructions of an OpenQASM 2.0 program, with its calls of
+    /// declared gates kept as calls.
+    fn qasm_gates(src: &str) -> Vec<G> {
+        polypus_circuit::ParameterizedCircuit::from_qasm2(src)
+            .and_then(|c| c.assign_parameters(&[]))
+            .unwrap_or_else(|e| panic!("{e}\n{src}"))
+            .gates()
+            .to_vec()
+    }
+
+    /// `src` and the instructions after its header, as a circuit on `n` qubits.
+    fn qasm_circuit(n: usize, declarations: &str, statements: &str) -> ConcreteCircuit {
+        let src = format!(
+            "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n{declarations}\nqreg q[{n}];\n{statements}"
+        );
+        ConcreteCircuit::new(n, qasm_gates(&src))
+    }
+
+    /// Every amplitude of `a` within 1e-12 of `b`'s.
+    fn assert_states_close(a: &Statevector, b: &Statevector, what: &str) {
+        for (i, (x, y)) in a.amplitudes().iter().zip(b.amplitudes()).enumerate() {
+            assert!((x - y).norm() < 1e-12, "{what}: amplitude {i}: {x} vs {y}");
+        }
+    }
+
+    /// `circuit` run by `sim` from fresh counters, with what it counted.
+    fn counted(
+        sim: &StatevectorSimulator,
+        circuit: &ConcreteCircuit,
+    ) -> (Statevector, counters::Counts) {
+        counters::reset();
+        let sv = sim.run(circuit).expect("all angles finite");
+        (sv, counters::read())
+    }
+
+    /// Width at which the cost rule lets fusion compose.
+    const FUSING_N: usize = 8;
+
+    /// T4: a run expands each call once, before `evolve`, so the dense body of
+    /// a declared gate fuses like any other gates: `ry cx h` on one pair
+    /// (weight 9) becomes one composed group. `m` calls are `m` expansions,
+    /// and the result is the unfused one to 1e-12. `rccx` and `rc3x` are
+    /// expanded once each too.
+    #[test]
+    fn a_run_expands_each_call_once_and_fuses_its_body() {
+        let decl = "gate g(t) a,b { ry(t) a; cx a,b; h b; }";
+
+        // (a) One call: one expansion, one composed group.
+        let one = qasm_circuit(FUSING_N, decl, "g(0.3) q[2],q[5];\n");
+        let (fused, counts) = counted(&sequential_sim(), &one);
+        assert_eq!(counts.expansions, 1, "{counts:?}");
+        assert_eq!(counts.composed, 1, "{counts:?}");
+        let (unfused, _) = counted(&sequential_sim_unfused(), &one);
+        assert_states_close(&fused, &unfused, "one call");
+
+        // (b) m calls: m expansions, whatever fusion does with them.
+        let calls = "h q[0];\nh q[3];\ng(0.3) q[0],q[1];\ng(-0.7) q[2],q[3];\n\
+                     g(1.1) q[1],q[2];\ng(0.2) q[7],q[0];\ng(0.9) q[4],q[6];\n";
+        let many = qasm_circuit(FUSING_N, decl, calls);
+        let (fused, counts) = counted(&sequential_sim(), &many);
+        assert_eq!(counts.expansions, 5, "{counts:?}");
+        assert!(counts.composed > 0, "{counts:?}");
+        let (unfused, counts) = counted(&sequential_sim_unfused(), &many);
+        assert_eq!(counts.expansions, 5, "fusion=false: {counts:?}");
+        assert_states_close(&fused, &unfused, "five calls");
+
+        // (d) rccx and rc3x, bare and inside a declared gate.
+        let relative = qasm_circuit(
+            FUSING_N,
+            "gate r a,b,c,d { rccx a,b,c; rc3x a,b,c,d; }",
+            "h q[0];\nh q[1];\nh q[2];\nrccx q[0],q[1],q[4];\nrc3x q[2],q[1],q[0],q[3];\n\
+             r q[3],q[4],q[0],q[6];\n",
+        );
+        let (fused, counts) = counted(&sequential_sim(), &relative);
+        // Two bare gates and one call (whose rccx and rc3x come with it).
+        assert_eq!(counts.expansions, 3, "{counts:?}");
+        let (unfused, _) = counted(&sequential_sim_unfused(), &relative);
+        assert_states_close(&fused, &unfused, "rccx and rc3x");
+    }
+
+    /// T6: cancellation is polled once per call expanded, besides once per
+    /// instruction `evolve` scans. Counted (deterministic, unlike the hook's
+    /// calls, which follow the clock): `m` calls of a `k`-gate body, unfused,
+    /// poll `m + m·k` times. Then, with a hook, a long run of calls stops at
+    /// the hook's first "yes", before its poisoned last gate.
+    #[test]
+    fn cancellation_is_polled_once_per_call_expanded() {
+        let (m, k) = (10, 3);
+        let statements: String = (0..m)
+            .map(|i| format!("g q[{}],q[{}];\n", i % 4, (i + 1) % 4))
+            .collect();
+        let circuit = qasm_circuit(4, "gate g a,b { h a; cx a,b; t b; }", &statements);
+        let (_, counts) = counted(&sequential_sim_unfused(), &circuit);
+        assert_eq!(counts.expansions, m, "{counts:?}");
+        assert_eq!(counts.polls, m + m * k, "{counts:?}");
+
+        // The hook: as `cancellation_fires_inside_a_run_longer_than_the_cap`,
+        // the error variant says whether the run stopped before the poison.
+        let statements: String = (0..20_000)
+            .map(|i| format!("g q[{}],q[{}];\n", i % CANCEL_N, (i + 1) % CANCEL_N))
+            .collect();
+        let mut gates = qasm_circuit(CANCEL_N, "gate g a,b { h a; cx a,b; t b; }", &statements)
+            .gates()
+            .to_vec();
+        gates.push(G::Rz {
+            qubit: 0,
+            theta: Fixed(f64::NAN),
+        });
+        let circuit = ConcreteCircuit::new_unchecked(CANCEL_N, gates);
+        let mut calls = 0usize;
+        let err = {
+            let mut cancel = || {
+                calls += 1;
+                calls >= 3
+            };
+            sequential_sim()
+                .run_cancellable(&circuit, Some(&mut cancel))
+                .unwrap_err()
+        };
+        assert_eq!(err, SimError::Cancelled);
+        assert_eq!(calls, 3);
+    }
+
+    /// T11: a terminal run holds at most one buffer of expanded instructions,
+    /// or one expansion longer than a buffer. Two calls that each expand past
+    /// a buffer never hold more than one expansion at once; many small calls
+    /// never more than one buffer, which does fill up.
+    #[test]
+    fn a_terminal_run_expands_in_bounded_buffers() {
+        let body = "x a; ".repeat(1000);
+        let nested = "g0 a; ".repeat(100);
+        let big = qasm_circuit(
+            2,
+            &format!("gate g0 a {{ {body} }}\ngate g1 a {{ {nested} }}"),
+            "g1 q[0];\ng1 q[1];\n",
+        );
+        const _: () = assert!(100_000 > EXPANSION_CHUNK);
+        let (_, counts) = counted(&sequential_sim(), &big);
+        assert_eq!(counts.expansions, 2, "{counts:?}");
+        assert_eq!(counts.largest_buffer, 100_000, "{counts:?}");
+
+        let statements: String = (0..40_000)
+            .map(|i| format!("g q[{}],q[{}];\n", i % 2, (i + 1) % 2))
+            .collect();
+        let small = qasm_circuit(2, "gate g a,b { h a; cx a,b; }", &statements);
+        let (sv, counts) = counted(&sequential_sim(), &small);
+        assert_eq!(counts.expansions, 40_000, "{counts:?}");
+        assert!(
+            counts.largest_buffer <= EXPANSION_CHUNK && counts.largest_buffer > EXPANSION_CHUNK / 2,
+            "{counts:?}"
+        );
+        let (unfused, _) = counted(&sequential_sim_unfused(), &small);
+        assert_states_close(&sv, &unfused, "many small calls");
+    }
+
+    /// T12: below 8 qubits nothing is composed, neither a heavy dense group
+    /// nor a diagonal run; from 8 up, a two-qubit group is composed only when
+    /// its weight exceeds 7: `ry cx` (4 + 1) is not, `ry cx h` (4 + 1 + 4) is.
+    /// Every result is the unfused one to 1e-12.
+    #[test]
+    fn fusion_follows_the_cost_rule() {
+        let ry = |qubit| G::Ry {
+            qubit,
+            theta: Fixed(0.4),
+        };
+        let heavy = |n: usize| {
+            let mut gates = vec![
+                ry(0),
+                G::Cx(0, 1),
+                G::H(1),
+                G::Rxx {
+                    q0: 2,
+                    q1: 3,
+                    theta: Fixed(0.3),
+                },
+                ry(2),
+            ];
+            gates.extend([
+                G::Rz {
+                    qubit: 4,
+                    theta: Fixed(0.7),
+                },
+                G::Cp {
+                    q0: 4,
+                    q1: 5,
+                    theta: Fixed(-0.2),
+                },
+                G::T(6),
+            ]);
+            ConcreteCircuit::new(n, gates)
+        };
+        let check = |circuit: &ConcreteCircuit, composed: usize| {
+            let (fused, counts) = counted(&sequential_sim(), circuit);
+            assert_eq!(counts.composed, composed, "{circuit:?}: {counts:?}");
+            let (unfused, _) = counted(&sequential_sim_unfused(), circuit);
+            assert_states_close(&fused, &unfused, "cost rule");
+        };
+        // Two dense groups and a diagonal run, none of them fused on 7 qubits;
+        // on 8, all three are.
+        check(&heavy(FUSING_N - 1), 0);
+        check(&heavy(FUSING_N), 3);
+        check(&ConcreteCircuit::new(FUSING_N, vec![ry(0), G::Cx(0, 1)]), 0);
+        check(
+            &ConcreteCircuit::new(FUSING_N, vec![ry(0), G::Cx(0, 1), G::H(1)]),
+            1,
+        );
     }
 }
