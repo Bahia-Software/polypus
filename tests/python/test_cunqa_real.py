@@ -1,4 +1,5 @@
-"""Opt-in integration test against a real CUNQA family (issues #357, #253, #304).
+"""Opt-in integration test against a real CUNQA family (issues #357, #253, #304,
+#437).
 
 Skipped unless ``POLYPUS_CUNQA_REAL=1`` and ``cunqa`` imports, so CI never runs
 it. It reserves real vQPUs through SLURM: every ``run_quantum_circuit`` call
@@ -23,13 +24,16 @@ What it checks, with the native backend as the reference for the keys:
 * #304: an imported circuit whose classical registers are wider than what it
   measures keeps the declared width, as text and as an imported
   ``polypus.Circuit`` (OpenQASM 2 and 3);
+* #437: a ``train`` whose waves put two jobs on each QPU gives the same result as
+  one with a job per QPU at a time;
 * #254: ``polypus.backend_compatibility``'s ``"cunqa"`` entry, decided by CUNQA's
   own converter, agrees with a run.
 
 Record the CUNQA version and the output in the PR when you run it. Passed on
-CUNQA 3.0.0 with Qiskit 2.5.2 (#253, #304, #635).
+CUNQA 3.0.0 with Qiskit 2.5.2 (#253, #304, #437, #635).
 """
 
+import json
 import os
 
 import pytest
@@ -109,6 +113,56 @@ def test_declared_classical_width_is_kept(name, qasm2, qasm3, key, form, n_qpus)
     result = _cunqa(qc, n_qpus, seed=5)
     _assert_c3(result, n_qpus)
     assert result.merged_counts == {key: _SHOTS}
+
+
+def test_two_jobs_per_qpu_give_the_result_of_one(tmp_path):
+    # #437: with `circuits_per_qpu=2` each vQPU gets a second job while it runs
+    # the first. The population of 8 on 2 QPUs then runs in waves of 4, not 2,
+    # and every candidate keeps its QPU and seed, so the training is the same.
+    # 15 qubits, the most CUNQA's default vQPU takes, so that a job outlasts the
+    # sending of the next one.
+    qc = polypus.Circuit(15)
+    for layer in range(4):
+        for q in range(15):
+            qc.ry(q, polypus.Param(layer % 2))
+        for q in range(14):
+            qc.cx(q, q + 1)
+    qc.measure_all()
+
+    def train(circuits_per_qpu):
+        trace = tmp_path / f"{circuits_per_qpu}.jsonl"
+        result = polypus.train(
+            qc,
+            polypus.DE(generations=3, population_size=8, tolerance=0.0),
+            shots=_SHOTS,
+            n_qpus=2,
+            dimensions=2,
+            expectation_function=lambda bits: bits.count("1") / len(bits),
+            id=f"polypus_real_437_{circuits_per_qpu}",
+            seed=13,
+            trace=trace,
+            target=polypus.Cunqa(
+                nodes=_SETTINGS["nodes"],
+                cores_per_qpu=_SETTINGS["cores_per_qpu"],
+                walltime=_SETTINGS["walltime"],
+                circuits_per_qpu=circuits_per_qpu,
+            ),
+        )
+        lines = [json.loads(line) for line in trace.read_text().splitlines()]
+        waves = [line for line in lines if line["ev"] == "wave"]
+        seconds = sum(wave["dt"] for wave in waves) / 1e9
+        print(
+            f"circuits_per_qpu={circuits_per_qpu}: {len(waves)} waves, {seconds:.2f} s"
+        )
+        return result, [wave["n"] for wave in waves]
+
+    one, waves_of_one = train(1)
+    two, waves_of_two = train(2)
+    assert set(waves_of_one) == {2} and set(waves_of_two) == {4}
+    assert sum(waves_of_one) == sum(waves_of_two)
+    assert two.best_params == one.best_params
+    assert two.best_fitness == one.best_fitness
+    assert two.fitness_history == one.fitness_history
 
 
 _DYNAMIC = "qreg q[2];\ncreg c[2];\nx q[0];\nmeasure q[0] -> c[0];\n"

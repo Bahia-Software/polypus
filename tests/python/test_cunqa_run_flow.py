@@ -459,6 +459,44 @@ def test_a_family_without_qpus_is_a_clear_error(monkeypatch):
         Cunqa().run_qcs(qcs=[_ONE_QUBIT], shots=8, family_id="empty", seeds=[1])
 
 
+def test_a_family_that_was_empty_once_is_looked_up_again(monkeypatch):
+    # An empty lookup is not cached: the family's QPUs can appear later.
+    fake = FakeCunqa().install(monkeypatch)
+    from polypus_python.cunqa import Cunqa
+
+    def wave():
+        return Cunqa().run_qcs(qcs=[_ONE_QUBIT], shots=8, family_id="late", seeds=[1])
+
+    fake.qraise(1, "00:10:00", family="late")
+    qpus, fake.families["late"] = fake.families["late"], []
+    with pytest.raises(RuntimeError, match="has no QPUs"):
+        wave()
+    fake.families["late"] = qpus
+    assert wave() == [{"1": 8}]
+
+
+def test_a_qdrop_without_a_signature_gets_one_job_per_qpu(monkeypatch):
+    # `inspect.signature` raises for some C-level callables. Whether that CUNQA
+    # queues jobs is then unknown, so each QPU has one job in flight.
+    fake = FakeCunqa("3.0.0").install(monkeypatch)
+    import polypus_python.cunqa as seal
+
+    class NoSignature:
+        __signature__ = "not a signature"
+
+        def __call__(self, *families):
+            return fake.qdrop(*families)
+
+    monkeypatch.setattr(seal, "qdrop", NoSignature())
+    fake.qraise(2, "00:10:00", family="fam")
+    counts = seal.Cunqa().run_qcs(
+        qcs=[_ONE_QUBIT] * 4, shots=8, family_id="fam", seeds=[1, 2, 3, 4]
+    )
+    assert counts == [{"1": 8}] * 4
+    names = fake.names()
+    assert names[: names.index("gather")].count("run") == 2
+
+
 def test_get_qpus_runs_once_per_family(monkeypatch):
     # #437: the QPU handles are looked up once per family, not once per wave.
     fake = FakeCunqa().install(monkeypatch)

@@ -47,14 +47,19 @@ from .local import (  # noqa: E402
 )
 
 
+@lru_cache(maxsize=1)
 def _queues_jobs():
     """Whether a vQPU takes a job while it runs another. CUNQA 3.0's vQPU
     server has one I/O thread that owns its ZeroMQ socket and queues jobs;
     2.4's shares the socket between its listening and computing threads
     without a lock, which is safe only with one job in flight. 3.0 also
     changed `qdrop(families=[])` to `qdrop(*families)`, which tells the two
-    apart."""
-    families = inspect.signature(qdrop).parameters.get("families")
+    apart. Every 3.x is taken to queue jobs as 3.0.0 does; a `qdrop` whose
+    signature cannot be read is taken for 2.4's, the safe case."""
+    try:
+        families = inspect.signature(qdrop).parameters.get("families")
+    except (TypeError, ValueError):
+        return False
     return families is not None and families.kind is inspect.Parameter.VAR_POSITIONAL
 
 
@@ -300,15 +305,17 @@ class Cunqa(Infraestructure):
                 "nothing more runs on it"
             )
         qpus = _qpus_for(family_id)
-        if not qpus:
-            raise RuntimeError(f"CUNQA family {family_id!r} has no QPUs")
-        # Where the vQPUs cannot queue jobs, one job per QPU is in flight:
-        # the circuits are gathered len(qpus) at a time. Each keeps its QPU
-        # and seed, so the counts are the same.
-        step = len(qcs) if _queues_jobs() else len(qpus)
 
         # Asynchronously run the quantum circuits on the QPUs
         try:
+            # Inside the `try`, so that an empty lookup is not kept.
+            if not qpus:
+                raise RuntimeError(f"CUNQA family {family_id!r} has no QPUs")
+            # Where the vQPUs cannot queue jobs, one job per QPU is in flight:
+            # the circuits are gathered len(qpus) at a time. Each keeps its QPU
+            # and seed, so the counts are the same.
+            step = len(qcs) if _queues_jobs() else len(qpus)
+
             # Shared per-job run configuration. `method` lands in CUNQA's
             # `run_config` verbatim (QJob merges **run_parameters over its
             # defaults), so the string must be one Aer understands, e.g.

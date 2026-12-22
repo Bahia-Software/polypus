@@ -330,9 +330,8 @@ impl QuantumBackend for CunqaBackend {
     /// `n_qpus` (`wave_seeds`).
     fn capabilities_for(
         &self,
-        tasks: &[CircuitTask<'_>],
+        _tasks: &[CircuitTask<'_>],
     ) -> Result<super::BackendCapabilities, InfrastructureError> {
-        let _ = tasks;
         Ok(super::BackendCapabilities {
             max_concurrency: (self.n_qpus as usize).saturating_mul(self.circuits_per_qpu as usize),
             ..self.capabilities()
