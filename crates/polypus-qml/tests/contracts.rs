@@ -25,9 +25,7 @@
 //!   rounding included — can reach a `QmlProblem` whose mean fitness would be
 //!   `NaN`.
 
-use polypus_circuit::{
-    terminal_measurement_violation, GateInstruction, GateParam, ParameterizedCircuit,
-};
+use polypus_circuit::{is_dynamic, GateInstruction, GateParam, ParameterizedCircuit};
 use std::collections::HashMap;
 
 use polypus_qml::{
@@ -222,9 +220,8 @@ fn every_template_is_terminal_c4() {
     for (model, samples) in catalogue() {
         for x in &samples {
             let template = model.template_for(x).unwrap();
-            assert_eq!(
-                terminal_measurement_violation(template.gates()),
-                None,
+            assert!(
+                !is_dynamic(template.gates()),
                 "template must satisfy C-4 (terminal measurement)"
             );
         }
@@ -319,9 +316,8 @@ fn bind_batch_circuits_are_c4_clean_and_c2_valid_c11() {
         let circuits = problem.bind_batch(&theta(problem.num_params())).unwrap();
         for concrete in &circuits {
             // C-4: terminal measurement.
-            assert_eq!(
-                terminal_measurement_violation(concrete.gates()),
-                None,
+            assert!(
+                !is_dynamic(concrete.gates()),
                 "bind_batch circuit must satisfy C-4"
             );
             // C-2: QASM export is a fixed point.

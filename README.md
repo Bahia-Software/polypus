@@ -190,13 +190,9 @@ result = polypus.train(
     qaoa,
     polypus.DE(generations=100, population_size=50, seed=42),
     shots=1024,
-    n_qpus=1,
-    dimensions=2,
     expectation_function=cut,
     infrastructure="local",
     backend="polypus",
-    nodes=1,
-    cores_per_qpu=1,
     id="maxcut",
 )
 result.best_params, result.best_fitness
@@ -226,7 +222,7 @@ The [tutorials](https://github.com/Bahia-Software/polypus-tutorials), in English
 | `infrastructure` | `backend` | Runs on | Seeded | Notes |
 |---|---|---|---|---|
 | `"local"` | `"aer"` (default) | Qiskit Aer | Yes | Full Qiskit circuit support |
-| `"local"` | `"polypus"` | Native Rust statevector | Yes | Terminal measurements only ([ADR 0001](https://github.com/Bahia-Software/polypus/blob/main/docs/adr/0001-terminal-measurements.md)) |
+| `"local"` | `"polypus"` | Native Rust statevector | Yes | No dynamic circuits yet ([ADR 0011](https://github.com/Bahia-Software/polypus/blob/main/docs/adr/0011-dynamic-circuits.md)) |
 | `"cunqa"` | | CUNQA QPUs over SLURM | Yes | `nodes`, `cores_per_qpu` and `walltime` (`HH:MM:SS`) size the allocation |
 | `"qmio"` | | QMIO quantum processor | No | Pure-Rust ZeroMQ client; build with the `qmio` feature. The endpoint comes from `ZMQ_SERVER` or `options={"endpoint": ...}` |
 

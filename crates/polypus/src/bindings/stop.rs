@@ -6,7 +6,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
 use super::callback::shown;
-use super::extract::UnsignedArg;
+use super::extract::{real_arg, UnsignedArg};
 use crate::exceptions::configuration_error;
 
 /// When a training run stops, besides its optimizer's own rule. Pass it as
@@ -53,9 +53,9 @@ impl StopCriteria {
     #[new]
     #[pyo3(signature = (*, fitness_tolerance = None, patience = None, parameter_tolerance = None, max_evaluations = None))]
     fn new(
-        fitness_tolerance: Option<f64>,
+        #[pyo3(from_py_with = real_arg::fitness_tolerance)] fitness_tolerance: Option<f64>,
         patience: Option<UnsignedArg<u32>>,
-        parameter_tolerance: Option<f64>,
+        #[pyo3(from_py_with = real_arg::parameter_tolerance)] parameter_tolerance: Option<f64>,
         max_evaluations: Option<UnsignedArg<u64>>,
     ) -> PyResult<Self> {
         // Read as every integer of the binding is (contract C-11).

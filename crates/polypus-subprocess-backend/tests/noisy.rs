@@ -57,10 +57,17 @@ fn a_reply_above_the_frame_cap_is_refused_with_a_clear_error_and_kills_the_worke
         "should name the limit and the option: {message}"
     );
 
-    // The stream is unusable afterwards: a later call fails fast instead of hanging.
+    // The worker was killed: a later call gets a replacement, whose reply is refused
+    // the same way, at once instead of hanging.
     let started = Instant::now();
-    assert!(backend.run_circuits(&[common::native(8)], &params).is_err());
+    let err = backend
+        .run_circuits(&[common::native(8)], &params)
+        .expect_err("the replacement's reply is over the cap too");
     assert_fast(started);
+    assert!(
+        matches!(err, BackendError::External(_)) && err.to_string().contains("256-byte limit"),
+        "{err:?}"
+    );
 }
 
 #[test]

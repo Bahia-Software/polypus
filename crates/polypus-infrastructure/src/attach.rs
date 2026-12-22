@@ -57,7 +57,23 @@ pub fn attach_or<R>(
     unavailable: impl FnOnce() -> R,
     f: impl for<'py> FnOnce(Python<'py>) -> R,
 ) -> R {
+    #[cfg(test)]
+    ATTACH_CALLS.with(|calls| calls.set(calls.get() + 1));
     Python::try_attach(f).unwrap_or_else(unavailable)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`attach_or`] was called on this thread, for tests that
+    /// prove a path never reached the interpreter (per thread, so parallel
+    /// tests do not count each other's calls).
+    static ATTACH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`attach_or`] calls made on this thread so far.
+#[cfg(test)]
+pub(crate) fn attach_calls() -> usize {
+    ATTACH_CALLS.with(std::cell::Cell::get)
 }
 
 /// The interpreter could not be attached to (finalizing, in a GC traversal, or

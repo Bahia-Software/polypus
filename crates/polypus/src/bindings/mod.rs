@@ -46,7 +46,9 @@ mod training;
 use adam::Adam;
 use calibration::calibrate_parallel_threshold;
 use callback::TrainProgress;
-use circuit::{qft, shor_order_finding, statevector, Circuit, Param};
+use circuit::{
+    qft, shor_order_finding, shor_order_finding_semiclassical, statevector, Circuit, Param,
+};
 use cmaes::CMAES;
 use compatibility::backend_compatibility;
 use de::DE;
@@ -138,12 +140,16 @@ pub fn polypus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let sys = PyModule::import(py, "sys")?;
     sys.getattr("modules")?.set_item("polypus.qml", &qml)?;
 
-    // circuits.templates subpackage — exposes polypus.circuits.templates.qft()
-    // and shor_order_finding()
+    // circuits.templates subpackage — exposes polypus.circuits.templates.qft(),
+    // shor_order_finding() and shor_order_finding_semiclassical()
     let circuits = PyModule::new(py, "polypus.circuits")?;
     let templates = PyModule::new(py, "polypus.circuits.templates")?;
     templates.add_function(wrap_pyfunction!(qft, &templates)?)?;
     templates.add_function(wrap_pyfunction!(shor_order_finding, &templates)?)?;
+    templates.add_function(wrap_pyfunction!(
+        shor_order_finding_semiclassical,
+        &templates
+    )?)?;
     // Attach under short keys (see the qml note above) and mirror both levels
     // into sys.modules so `import polypus.circuits.templates` also resolves.
     circuits.add("templates", &templates)?;

@@ -7,18 +7,15 @@ result = polypus.train(
     qc,  # parameterized polypus.Circuit or Qiskit QuantumCircuit
     polypus.DE(generations=100, population_size=50),
     shots=1024,
-    n_qpus=1,
-    dimensions=2,  # number of variational parameters
     expectation_function=cost,
-    infrastructure="local",
-    nodes=1,
-    cores_per_qpu=1,
     id="qaoa",
     seed=42,
 )
 ```
 
 Optimizers **maximise** the fitness. For a minimisation problem, pass `minimize=True` (see [Minimizing](#minimizing)) or return the negated cost.
+
+Every argument after `method` is keyword-only. `shots`, `expectation_function` and `id` are required; the rest have defaults, so the run above is local, on one QPU, with Aer.
 
 ## Parameters
 
@@ -27,23 +24,23 @@ Optimizers **maximise** the fitness. For a minimisation problem, pass `minimize=
 | `qc` | Parameterized circuit: a `polypus.Circuit` with `polypus.Param(i)` angles, or a Qiskit `QuantumCircuit` |
 | `method` | `polypus.DE`, `polypus.PSO`, `polypus.QNG`, `polypus.CMAES`, `polypus.Adam`, `polypus.SPSA`, `polypus.Rotosolve`, or `polypus.External` for an optimizer from another library or of your own |
 | `shots` | Shots per circuit execution |
-| `n_qpus` | Number of QPUs the population is spread over |
-| `dimensions` | Number of variational parameters |
+| `n_qpus` | Number of QPUs the population is spread over (default 1) |
+| `dimensions` | Optional number of variational parameters. Without it, the circuit's free parameters are counted; a value that differs raises `polypus.ConfigurationError` before anything runs |
 | `expectation_function` | The fitness: a `bitstring -> float` callable, a `polypus.CachedCost`, or a native `polypus.Qubo` / `polypus.Ising` |
-| `infrastructure` | `"local"`, `"cunqa"` or `"qmio"` |
-| `nodes`, `cores_per_qpu` | SLURM allocation, used by `"cunqa"` only (must be `>= 1` there) |
+| `infrastructure` | `"local"` (default), `"cunqa"` or `"qmio"` |
+| `nodes`, `cores_per_qpu` | SLURM allocation, used by `"cunqa"` only (defaults 1 and 2; must be `>= 1` there) |
 | `walltime` | Optional SLURM walltime of the QPUs as `HH:MM:SS` (default `"10:00:00"`), used by `"cunqa"` only |
 | `id` | Run name prefix: `[A-Za-z0-9._-]`, at most 64 characters. A UUID is appended for uniqueness. |
-| `backend` | `"aer"` (default) or `"polypus"` for `infrastructure="local"` |
+| `backend` | `"aer"` (default), `"polypus"` for `infrastructure="local"`, or `"auto"`: the native simulator for a `polypus.Circuit` on `"local"`, Aer otherwise (see [Choosing a local backend](running.md#choosing-a-local-backend)) |
 | `seed` | Optional RNG seed. Without one, a seed is drawn from OS entropy and reported in the result. |
 | `initial_point` | Optional point to start the search from, such as an earlier run's `best_params`: `dimensions` finite numbers. See [Starting point](#starting-point). |
 | `final_shots` | Optional shots per circuit for one last batch that re-evaluates the best candidates after the optimizer stops: an integer `>= 1`. See [Final re-evaluation](#final-re-evaluation). |
-| `callback` | Keyword-only. Optional callable, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run. See [Watching and stopping a run](#watching-and-stopping-a-run). |
-| `trace` | Keyword-only. Optional path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12). See [Tracing the calls of a run](#tracing-the-calls-of-a-run). |
-| `bounds` | Keyword-only. Optional box the search stays in: one `(lower, upper)` pair per dimension. See [Bounds](#bounds). |
-| `bounds_mode` | Keyword-only. `"wrap"` (default) or `"clip"`: what happens at an edge of `bounds`. See [Bounds](#bounds). |
-| `stop` | Keyword-only. Optional `polypus.StopCriteria`: tolerances and an evaluation budget checked after every iteration. See [Stop criteria](#stop-criteria). |
-| `minimize` | Keyword-only. `True` minimises `expectation_function` instead of maximising it; default `False`. See [Minimizing](#minimizing). |
+| `callback` | Optional callable, called once per iteration with a `polypus.TrainProgress`; returning `True` stops the run. See [Watching and stopping a run](#watching-and-stopping-a-run). |
+| `trace` | Optional path (`str` or `os.PathLike`) of a new file for the run's call trace (contract C-12). See [Tracing the calls of a run](#tracing-the-calls-of-a-run). |
+| `bounds` | Optional box the search stays in: one `(lower, upper)` pair per dimension. See [Bounds](#bounds). |
+| `bounds_mode` | `"wrap"` (default) or `"clip"`: what happens at an edge of `bounds`. See [Bounds](#bounds). |
+| `stop` | Optional `polypus.StopCriteria`: tolerances and an evaluation budget checked after every iteration. See [Stop criteria](#stop-criteria). |
+| `minimize` | `True` minimises `expectation_function` instead of maximising it; default `False`. See [Minimizing](#minimizing). |
 
 Ctrl+C stops the optimization promptly and raises `KeyboardInterrupt`, with or without a `callback`. An exception raised by `expectation_function`, by the `ask()` or `tell()` of an [external optimizer](#external-optimizers), or by a `callback`, propagates as itself.
 
@@ -88,9 +85,11 @@ cost = polypus.Ising(4, fields=[(0, 0.5)], couplings=[(0, 1, -1.0), (1, 2, -1.0)
 
 Both take `scale=-1.0` to turn a minimisation into a maximisation. Bit order matches Qiskit's read-out: the right-most bit is variable 0.
 
-Among other checks, construction raises `ValueError` when a coefficient, `constant` or `scale` is not finite, or when the coefficients' `Σ|c|·|scale|` exceeds `sys.float_info.max / 2**65` (about 4.9e288), the bound that keeps every value and mean finite. For `Ising` it is the sum of the QUBO it expands into, where each field `h` counts up to `3·|h|` and each coupling `J` up to `9·|J|`. `help(polypus.Qubo)` and `help(polypus.Ising)` list every error.
+Among other checks, construction raises `ValueError` when a coefficient, `constant` or `scale` is not finite, or when the coefficients' `Σ|c|·|scale|` exceeds `sys.float_info.max / 2**65` (about 4.9e288), the bound that keeps every value and mean finite. For `Ising` it is the sum of the QUBO it expands into, where each field `h` counts up to `3·|h|` and each coupling `J` up to `9·|J|`. A complex coefficient, `constant` or `scale`, even a NumPy one with no imaginary part, raises `TypeError` naming its position (`linear[1][1]`, `matrix[0][2]`). `help(polypus.Qubo)` and `help(polypus.Ising)` list every error.
 
 ## Optimizers
+
+Every real setting of an optimizer (`learning_rate`, `bounds`, `tolerance`, …) is a real number, passed to the constructor or assigned later (`opt.bounds = (0, 1)`): a complex one, even a NumPy one with no imaginary part, raises `TypeError` naming the setting and, in `bounds`, the position (`bounds[1]`), and an assigned one leaves the setting as it was.
 
 ### Differential Evolution
 
@@ -141,6 +140,8 @@ polypus.PSO(
     seed=None,
 )
 ```
+
+The run stops early when the swarm has gathered: the standard deviation of the particles' positions is below `tolerance` in every dimension. `population_size` is at least 1: `train` raises `polypus.ConfigurationError` (a `ValueError`) for 0 before anything runs. A single particle has no spread, so with any positive `tolerance` its run stops after the first generation; use more particles, or `tolerance=0` to run every generation.
 
 ### Quantum Natural Gradient
 
@@ -492,7 +493,7 @@ result = polypus.train(
 
 ## Starting point
 
-By default every optimizer starts from random parameters. `initial_point` makes it start from a point you choose, typically the `best_params` of an earlier run. It takes `dimensions` finite numbers as a list, tuple or NumPy array; another length, a `NaN` or an infinity raises `ValueError` before anything runs. `qml.train` and `qml.Model.fit` take it too, as a keyword argument; for `fit`, `dimensions` is the model's `num_params` (see [Quantum machine learning](qml.md#training)).
+By default every optimizer starts from random parameters. `initial_point` makes it start from a point you choose, typically the `best_params` of an earlier run. It takes `dimensions` finite numbers as a list, tuple or NumPy array; another length, a `NaN` or an infinity raises `ValueError` before anything runs, and a complex number, even a NumPy one with no imaginary part, raises `TypeError` naming its position (`initial_point[2]`). `qml.train` and `qml.Model.fit` take it too, as a keyword argument; for `fit`, `dimensions` is the model's `num_params` (see [Quantum machine learning](qml.md#training)).
 
 | Optimizer | What it does with `initial_point` |
 |---|---|
@@ -608,7 +609,9 @@ import math
 # QAOA with p = 3: betas in [0, π), gammas in [0, 2π), each its own period.
 p = 3
 bounds = [(0.0, math.pi)] * p + [(0.0, 2 * math.pi)] * p
-result = polypus.train(qc, polypus.DE(), ..., bounds=bounds)
+result = polypus.train(
+    qc, polypus.DE(), shots=1024, expectation_function=cost, id="bounded", bounds=bounds
+)
 ```
 
 Some optimizers need more of the box:
@@ -727,7 +730,14 @@ A tolerance can stop the run at iteration `patience + 1` at the earliest. `SPSA`
 
 ```python
 stop = polypus.StopCriteria(fitness_tolerance=1e-4, patience=10, max_evaluations=20_000)
-result = polypus.train(qc, polypus.DE(generations=500), ..., stop=stop)
+result = polypus.train(
+    qc,
+    polypus.DE(generations=500),
+    shots=1024,
+    expectation_function=cost,
+    id="run",
+    stop=stop,
+)
 result.stop_reason  # "fitness_tolerance", "evaluation_budget" or "iteration_budget"
 ```
 
@@ -739,7 +749,7 @@ Every optimizer maximises. `minimize=True`, a keyword argument of `train` and `q
 
 ```python
 result = polypus.train(
-    qc, polypus.Adam(), ..., expectation_function=energy, minimize=True
+    qc, polypus.Adam(), shots=1024, id="run", expectation_function=energy, minimize=True
 )
 result.best_fitness  # the lowest energy found
 ```

@@ -78,7 +78,9 @@ def _on_cunqa(function, trace):
             method("rand1bin"), infrastructure="cunqa", backend="aer", trace=trace
         )
     qc = polypus.Circuit(1).h(0).measure_all()
-    return polypus.run_quantum_circuit(qc, 8, "cunqa", backend="aer", trace=trace)
+    return polypus.run_quantum_circuit(
+        qc, shots=8, infrastructure="cunqa", backend="aer", trace=trace
+    )
 
 
 @TRACED_FUNCTIONS

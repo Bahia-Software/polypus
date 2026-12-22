@@ -19,6 +19,7 @@ that never fire leave a seeded result unchanged.
 """
 
 import re
+import sys
 
 import pytest
 from test_callback import (
@@ -35,6 +36,12 @@ from test_callback import (
     _Watcher,
 )
 from test_callback import _method as _callback_method
+
+# PyO3 names the argument in a note, which `match` reads only on Python 3.11 and
+# later; before, the message has only the type it wanted.
+MINIMIZE_TYPE_ERROR = (
+    "minimize" if sys.version_info >= (3, 11) else "instance of 'bool'"
+)
 
 
 def _method(name):
@@ -296,6 +303,16 @@ def test_a_count_that_is_not_an_integer_raises_type_error(kwargs):
         polypus.StopCriteria(**kwargs)
 
 
+@pytest.mark.parametrize("name", ["fitness_tolerance", "parameter_tolerance"])
+def test_a_complex_tolerance_is_a_type_error_naming_it(name):
+    """As for every other real argument (C-5), not cut to its real part."""
+    import numpy as np
+    import polypus
+
+    with pytest.raises(TypeError, match=name):
+        polypus.StopCriteria(**{name: np.complex128(0.1)})
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Validation, before anything runs
 # ─────────────────────────────────────────────────────────────────────────────
@@ -332,7 +349,7 @@ class TestValidation:
         import polypus
 
         run, _, _ = ENTRY_POINTS[entry]
-        with pytest.raises(TypeError, match="minimize") as raised:
+        with pytest.raises(TypeError, match=MINIMIZE_TYPE_ERROR) as raised:
             run(polypus.DE(), infrastructure="cunqa", minimize=value)
         assert "unexpected keyword" not in str(raised.value)
         assert seam_calls == []

@@ -119,6 +119,17 @@ class TestValidation:
             run(polypus.DE(), infrastructure="cunqa", bounds=bounds)
         assert seam_calls == []
 
+    def test_a_complex_end_is_a_type_error_naming_its_position(self, seam_calls, entry):
+        """As for every other real argument (C-5), not cut to its real part."""
+        import numpy as np
+        import polypus
+
+        run, _ = ENTRY_POINTS[entry]
+        bounds = [(0.0, 1.0), (0.0, np.complex128(1.0))]
+        with pytest.raises(TypeError, match=re.escape("bounds[1][1]")):
+            run(polypus.DE(), infrastructure="cunqa", bounds=bounds)
+        assert seam_calls == []
+
     def test_an_unknown_mode_raises_before_anything_runs(self, seam_calls, entry):
         import polypus
 

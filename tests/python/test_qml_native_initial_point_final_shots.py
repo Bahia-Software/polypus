@@ -203,6 +203,7 @@ class TestInitialPointValidation:
         [
             ("de", "population_size must be at least 4"),
             ("pso", "bounds must be a non-empty interval"),
+            ("pso-population", "invalid population_size: must be at least 1"),
             ("qng", "invalid max_iters"),
             ("cmaes", "invalid sigma0"),
             ("adam", "invalid finite_difference_step"),
@@ -219,6 +220,7 @@ class TestInitialPointValidation:
         method = {
             "de": lambda: polypus.DE(population_size=2),
             "pso": lambda: polypus.PSO(bounds=(1.0, 0.0)),
+            "pso-population": lambda: polypus.PSO(population_size=0),
             "qng": lambda: polypus.QNG(lambda theta, a: 1.0, max_iters=0),
             "cmaes": lambda: polypus.CMAES(sigma0=0.0),
             "adam": lambda: polypus.Adam(finite_difference_step=0.0),

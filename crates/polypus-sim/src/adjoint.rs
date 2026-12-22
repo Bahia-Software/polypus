@@ -329,7 +329,7 @@ impl StatevectorSimulator {
     ///
     /// Before any allocation: [`SimError::TooManyQubits`] above `max_qubits`;
     /// [`SimError::QubitIndexOutOfRange`], [`SimError::RepeatedQubit`] and
-    /// [`SimError::GateAfterMeasure`] as for
+    /// [`SimError::DynamicCircuit`] as for
     /// [`run`](crate::Simulator::run); [`SimError::PartialMeasurement`] for a
     /// `Measure` of individual qubits; [`SimError::GateIndexOutOfRange`] for a
     /// position past the circuit; [`SimError::NotDifferentiable`] for a gate
@@ -370,8 +370,10 @@ impl StatevectorSimulator {
         if let Some(qubit) = polypus_circuit::repeated_qubit_violation(gates) {
             return Err(SimError::RepeatedQubit { qubit });
         }
-        if let Some(qubit) = polypus_circuit::terminal_measurement_violation(gates) {
-            return Err(SimError::GateAfterMeasure { qubit });
+        if polypus_circuit::is_dynamic(gates) {
+            return Err(SimError::DynamicCircuit {
+                operation: "the adjoint gradient",
+            });
         }
         if let Some(qubit) = gates.iter().find_map(|gate| match gate {
             GateInstruction::Measure { qubit, .. } => Some(*qubit),

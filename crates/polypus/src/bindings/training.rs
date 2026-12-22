@@ -5,22 +5,24 @@ use std::time::Instant;
 
 use pyo3::prelude::*;
 
-use super::backend_config::{checked_dimensions, checked_seed};
+use super::backend_config::{checked_seed, resolved_dimensions};
 use super::bounds::{check_scalar_bounds, parse_bounds};
 use super::callback::validate_callback;
-use super::extract::{extract_circuit_source, extract_cost_observable, UnsignedArg};
+use super::extract::{
+    circuit_parameter_count, extract_circuit_source, extract_cost_observable, real_arg, UnsignedArg,
+};
 use super::interrupt::interruptible_token;
 use super::optimizer::{
     check_rotosolve_circuit, is_rotosolve, method_from_pyclass, training_observer,
     validate_final_shots, validate_method,
 };
 use super::options::OptionsArg;
-use super::prepare::{self, Entry, TargetArgs};
+use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{finish_optimization, log_training_start};
 use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
 use super::stop::validate_stop;
 use super::{call_trace, python_log, python_version};
-use crate::evaluation::{CircuitSource, OracleErrorSlot, VqcOracleFactory};
+use crate::evaluation::{OracleErrorSlot, VqcOracleFactory};
 use crate::exceptions::configuration_error;
 use crate::infrastructure::execution_config::random_seed;
 use crate::infrastructure::InfrastructureError;
@@ -28,6 +30,13 @@ use crate::orchestration::trace::{TraceFlow, TraceHeader};
 use crate::orchestration::TrainFlow;
 
 /// Unified entry point: train a variational quantum circuit with a chosen optimizer.
+///
+/// Every argument after `method` is keyword-only; `shots`,
+/// `expectation_function` and `id` are required. `dimensions` (default `None`)
+/// is the number of the circuit's free parameters, which the optimizer
+/// searches: given, it must be that number, or `polypus.ConfigurationError` is
+/// raised before anything runs. `backend` is read as in
+/// [`run_quantum_circuit`], `"auto"` included.
 ///
 /// `method` must be an instance of `DE`, `PSO`, `QNG`, `CMAES`, `Adam`, `SPSA`,
 /// `Rotosolve`, or `External`. Rotosolve trains only a circuit whose every
@@ -61,7 +70,10 @@ use crate::orchestration::TrainFlow;
 ///
 /// `initial_point` (default `None`) starts the search from a given point, such
 /// as the `best_params` of an earlier run: a list, tuple or NumPy array of
-/// `dimensions` finite numbers, otherwise `ValueError` before anything runs.
+/// `dimensions` finite numbers, otherwise `ValueError` before anything runs; a
+/// complex one, Python's or NumPy's, whatever its imaginary part, is a
+/// `TypeError` naming its position (`initial_point[i]`), raised as the
+/// arguments are read.
 /// DE (every `strategy`) evaluates it, wrapped into `[0, 2π)`, as the first
 /// member of its initial population; PSO as its first particle, which must lie
 /// within the PSO `bounds`; QNG and Adam start from it as θ₀; CMA-ES centres
@@ -163,9 +175,7 @@ use crate::orchestration::TrainFlow;
 /// ```ignore
 ///     result = polypus.train(
 ///         qc, polypus.DE(generations=200, population_size=50),
-///         shots=1024, n_qpus=1, dimensions=4,
-///         expectation_function=my_cost,
-///         infrastructure="local", nodes=1, cores_per_qpu=2, id="run1"
+///         shots=1024, expectation_function=my_cost, id="run1",
 ///     )
 /// ```
 ///
@@ -174,14 +184,14 @@ use crate::orchestration::TrainFlow;
 /// `backend` and the provider arguments. Next to it, `infrastructure`,
 /// `noise_model`, `fusion`, `nodes`, `cores_per_qpu` or `walltime` given at
 /// all, or `backend` or `sim_method` with a non-default value, raises
-/// `ConfigurationError`. Without `target`, `infrastructure` (with `nodes` and
-/// `cores_per_qpu`) is required.
+/// `ConfigurationError`. Without `target`, `infrastructure` defaults to
+/// `"local"`.
 ///
-/// `bounds` (keyword-only, default `None`) confines every optimizer to a box:
+/// `bounds` (default `None`) confines every optimizer to a box:
 /// one `(lower, upper)` pair per dimension, in the parameters' own units
 /// (radians for rotation angles), as a sequence or a `(dimensions, 2)` NumPy
 /// array. Every candidate the optimizer sends lies in it, finite-difference
-/// and SPSA probes included; θ₀ is drawn from it. `bounds_mode` (keyword-only)
+/// and SPSA probes included; θ₀ is drawn from it. `bounds_mode`
 /// says what happens at an edge: `"wrap"` (the default) treats each interval
 /// as one period, as for angles, and `"clip"` clamps to the nearer end, where
 /// differences become one-sided. Under `"clip"` an `initial_point` must lie in
@@ -192,28 +202,29 @@ use crate::orchestration::TrainFlow;
 /// `polypus.ConfigurationError` before anything runs. Without `bounds`, runs
 /// are unchanged.
 ///
-/// `stop` (keyword-only, default `None`) is a `polypus.StopCriteria`: a
+/// `stop` (default `None`) is a `polypus.StopCriteria`: a
 /// fitness or parameter tolerance over `patience` iterations, or an
 /// evaluation budget, checked after every iteration on top of the
 /// optimizer's own rule. The first criterion met stops the run and is its
-/// `stop_reason`. `minimize=True` (keyword-only) minimises the fitness: every
+/// `stop_reason`. `minimize=True` minimises the fitness: every
 /// optimizer maximises, so it is handed the negated fitness, and the result,
 /// the callback and the trace show every value in the caller's sign. A
 /// `stop` that is not a `StopCriteria` or `None` raises `TypeError`, and a
 /// tolerance with `SPSA` and a `patience` below its `eval_interval`
 /// `ConfigurationError`, before anything runs. Without them, runs are unchanged.
-#[pyfunction(signature = (qc, method, shots, n_qpus, dimensions, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id=None, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, *, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap", stop=None, minimize=false))]
+// `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
+#[pyfunction(signature = (qc, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap", stop=None, minimize=false), text_signature = "(qc, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode=\"wrap\", stop=None, minimize=False)")]
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
     shots: UnsignedArg<u32>,
     n_qpus: UnsignedArg<u32>,
-    dimensions: UnsignedArg<u32>,
+    dimensions: Option<UnsignedArg<u32>>,
     expectation_function: Bound<'py, PyAny>,
     infrastructure: Option<String>,
     nodes: Option<UnsignedArg<u32>>,
     cores_per_qpu: Option<UnsignedArg<u32>>,
-    id: Option<String>,
+    id: String,
     sim_method: &str,
     noise_model: Option<Bound<'py, PyAny>>,
     backend: &str,
@@ -221,12 +232,12 @@ pub fn train<'py>(
     fusion: Option<bool>,
     options: Option<OptionsArg>,
     walltime: Option<String>,
-    initial_point: Option<Vec<f64>>,
+    #[pyo3(from_py_with = real_arg::initial_point)] initial_point: Option<Vec<f64>>,
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     trace: Option<PathBuf>,
     target: Option<Bound<'py, PyAny>>,
-    bounds: Option<Vec<Vec<f64>>>,
+    #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<Vec<Vec<f64>>>,
     bounds_mode: &str,
     stop: Option<Bound<'py, PyAny>>,
     minimize: bool,
@@ -234,22 +245,19 @@ pub fn train<'py>(
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
     let start = Instant::now();
-    let selection = prepare::select(
-        Entry::Train,
-        TargetArgs {
-            target: target.as_ref(),
-            infrastructure,
-            backend,
-            sim_method,
-            noise_model,
-            fusion,
-            nodes,
-            cores_per_qpu,
-            walltime,
-        },
-    )?;
-    let (infrastructure, backend) = (selection.infrastructure.clone(), selection.backend.clone());
-    let checked = prepare::check_arguments(Entry::Train, &selection, &shots, &n_qpus, id)?;
+    let mut selection = prepare::select(TargetArgs {
+        target: target.as_ref(),
+        infrastructure,
+        backend,
+        sim_method,
+        noise_model,
+        fusion,
+        nodes,
+        cores_per_qpu,
+        walltime,
+    })?;
+    let infrastructure = selection.infrastructure.clone();
+    let checked = prepare::check_arguments(Entry::Train, &selection, &shots, &n_qpus, Some(id))?;
     let (id, shots, n_qpus) = (checked.id, checked.shots, checked.n_qpus);
     // An explicit seed within a `u64` (C-11), before it is resolved.
     let seed = checked_seed(seed.as_ref(), configuration_error)?;
@@ -260,18 +268,13 @@ pub fn train<'py>(
     // `ExecutionConfig::seed` so the native backend's shot sampling becomes
     // deterministic too, making a native-backend training run fully reproducible.
     let effective_seed = resolve_optimizer_seed(seed, method_seed(&method), random_seed)?;
-    // `dimensions` within a `u32` (C-11), right before its first use.
-    let dimensions = checked_dimensions(&dimensions)?;
-    // Native circuits know their parameter count — catch a mismatch with the
-    // requested optimisation dimensions before any QPU work starts.
-    let circuit_source = extract_circuit_source(&qc);
-    if let Some(num_params) = circuit_source.num_params() {
-        if num_params != dimensions as usize {
-            return Err(configuration_error(format!(
-                "dimensions ({dimensions}) does not match the circuit's free parameters ({num_params})"
-            )));
-        }
-    }
+    // The optimizer binds a candidate to the circuit's free parameters:
+    // `dimensions` defaults to their number and, given, must match it (within
+    // a `u32`, C-11), for a Qiskit circuit too, before any QPU work starts.
+    let circuit_source = extract_circuit_source(&qc)?;
+    let dimensions = resolved_dimensions(dimensions.as_ref(), "circuit", || {
+        circuit_parameter_count(&qc, &circuit_source)
+    })?;
     let bounds = parse_bounds(bounds, bounds_mode)?;
     check_scalar_bounds(&method, bounds.as_ref())?;
     validate_method(
@@ -283,14 +286,17 @@ pub fn train<'py>(
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
     let stop = validate_stop(stop.as_ref())?;
-    // The native statevector backend runs pure-Rust circuits only, and QMIO
-    // serialises GIL-free: neither can read a Qiskit template, which only the
-    // interpreter can.
-    prepare::reject_foreign_circuit(
+    // `backend="auto"` is chosen by the template; then the native statevector
+    // backend, which runs pure-Rust circuits only, and QMIO, which serialises
+    // GIL-free, refuse a Qiskit template, which only the interpreter can read.
+    prepare::place_circuit(
         Entry::Train,
-        &selection,
-        matches!(circuit_source, CircuitSource::Qiskit(_)),
+        &mut selection,
+        CircuitKind::of_source(&circuit_source),
     )?;
+    prepare::reject_dynamic_on_cunqa(&selection, || {
+        super::compatibility::template_is_dynamic(qc.py(), &circuit_source)
+    })?;
     // Rotosolve's step is exact only on single-frequency circuits: checked
     // before any backend, and so any CUNQA allocation, exists.
     if is_rotosolve(&method) {
@@ -299,13 +305,15 @@ pub fn train<'py>(
     // As in `run_quantum_circuit`: the native backend's simulator resolves the
     // gate-parallel threshold, so it is calibrated lazily before it is built
     // (#351).
-    let backend_config = prepare::backend_config(
+    let (backend_config, manifest) = prepare::backend_config(
         qc.py(),
         selection,
         checked.allocation,
         options,
         Some(effective_seed),
     )?;
+    // The device the run reports (C-7), as in `run_quantum_circuit`.
+    let backend = manifest.backend;
     // Suffix the caller-supplied `id` with a UUID v4 so two concurrent training
     // runs sharing the same `id` never collide on the SLURM family/allocation,
     // temp files or log streams named by ExecutionConfig::id (#75, mirroring
@@ -343,6 +351,7 @@ pub fn train<'py>(
         &effective_id,
         &infrastructure,
         &backend,
+        manifest.program_format,
         n_qpus,
         shots,
         effective_seed,
