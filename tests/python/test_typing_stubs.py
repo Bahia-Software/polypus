@@ -331,9 +331,10 @@ class TestTraceType:
         "f: Any = None\n"
     )
     TRAIN = (
-        "polypus.train(qc, polypus.SPSA(), 64, 1, 2, f, 'local', 1, 1, 'x', trace={})\n"
+        "polypus.train(qc, polypus.SPSA(), shots=64, dimensions=2, "
+        "expectation_function=f, id='x', trace={})\n"
     )
-    RUN = "polypus.run_quantum_circuit(qc, 64, 'local', trace={})\n"
+    RUN = "polypus.run_quantum_circuit(qc, shots=64, trace={})\n"
 
     def test_paths_type_check(self, tmp_path):
         source = self.PRELUDE

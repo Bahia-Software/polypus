@@ -72,6 +72,13 @@ fn qiskit_circuit(py: Python<'_>) -> Bound<'_, PyAny> {
         .expect("the stand-in builds")
 }
 
+/// A stand-in for a Qiskit `QuantumCircuit` with one free parameter, the
+/// template `train` binds a one-dimensional candidate to.
+fn qiskit_template(py: Python<'_>) -> Bound<'_, PyAny> {
+    py.eval(c"type('QC', (), {'parameters': ['theta']})()", None, None)
+        .expect("the stand-in builds")
+}
+
 /// A `polypus.Circuit` wrapping `circuit`.
 fn native_circuit(
     py: Python<'_>,
@@ -176,12 +183,12 @@ fn train_case<'py>(
         method,
         UnsignedArg::of(shots),
         UnsignedArg::of(1),
-        UnsignedArg::of(1),
+        Some(UnsignedArg::of(1)),
         cost,
         Some(infrastructure.to_string()),
         Some(UnsignedArg::of(1)),
         Some(UnsignedArg::of(1)),
-        Some("edge".to_string()),
+        "edge".to_string(),
         "automatic",
         None,
         backend,
@@ -217,12 +224,12 @@ fn qml_train_case<'py>(
         method,
         UnsignedArg::of(shots),
         UnsignedArg::of(1),
-        UnsignedArg::of(dimensions),
+        Some(UnsignedArg::of(dimensions)),
         cost,
         Some(infrastructure.to_string()),
         Some(UnsignedArg::of(1)),
         Some(UnsignedArg::of(1)),
-        Some("edge".to_string()),
+        "edge".to_string(),
         "automatic",
         None,
         backend,
@@ -394,7 +401,7 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
                 py,
                 train_case(
                     py,
-                    qiskit_circuit(py),
+                    qiskit_template(py),
                     de(py, 4),
                     16,
                     infrastructure,
@@ -430,7 +437,7 @@ fn train_refuses_a_qiskit_circuit_on_native_and_qmio() {
                 "{infrastructure}: refused, then built a backend"
             );
         }
-        for qc in [qiskit_circuit(py), rotosolve_refused_circuit(py)] {
+        for qc in [qiskit_template(py), rotosolve_refused_circuit(py)] {
             assert_reached_backend(
                 py,
                 train_case(py, qc, de(py, 4), 16, "sentinel-rule-train", "aer", None),
@@ -453,7 +460,7 @@ fn train_checks_in_a_fixed_order() {
             py,
             train_case(
                 py,
-                qiskit_circuit(py),
+                qiskit_template(py),
                 de(py, 3),
                 0,
                 "local",
@@ -466,7 +473,7 @@ fn train_checks_in_a_fixed_order() {
             py,
             train_case(
                 py,
-                qiskit_circuit(py),
+                qiskit_template(py),
                 de(py, 3),
                 16,
                 "local",
@@ -480,7 +487,7 @@ fn train_checks_in_a_fixed_order() {
             py,
             train_case(
                 py,
-                qiskit_circuit(py),
+                qiskit_template(py),
                 de(py, 4),
                 16,
                 "local",
@@ -497,7 +504,7 @@ fn train_checks_in_a_fixed_order() {
             py,
             train_case(
                 py,
-                qiskit_circuit(py),
+                qiskit_template(py),
                 de(py, 4),
                 16,
                 "qmio",
@@ -770,12 +777,12 @@ fn qml_rejects_qmio_before_reading_the_model() {
             de(py, 4),
             UnsignedArg::of(16),
             UnsignedArg::of(1),
-            UnsignedArg::of(1),
+            Some(UnsignedArg::of(1)),
             cost,
             Some("qmio".to_string()),
             Some(UnsignedArg::of(1)),
             Some(UnsignedArg::of(1)),
-            Some("edge".to_string()),
+            "edge".to_string(),
             "automatic",
             None,
             "aer",
