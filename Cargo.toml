@@ -154,10 +154,10 @@ undocumented_unsafe_blocks = "deny"
 # release, keeping those hot kernels at full speed. `overflow-checks`
 # is turned ON: shot-count and index arithmetic must trap on overflow rather than
 # silently wrap, in release as well as debug. The dense kernels walk the buffer
-# through slices, with no index math per amplitude; the one checked `+` left in an
-# inner loop, the fused diagonal run's tile index, stays checked on purpose because
-# the unchecked form measured slower (`block_diagonal_1q` in
-# `polypus-sim/src/kernels.rs`, #427).
+# through slices, with no index math per amplitude, and so, since #696, does the
+# fused diagonal run: it picks each op's factor once per run of amplitudes rather
+# than rebuilding every amplitude's index with a checked `+` (`block_diagonal_1q`
+# in `polypus-sim/src/kernels.rs`).
 [profile.release]
 overflow-checks = true
 debug-assertions = false
