@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use super::backend_config::{checked_seed, resolved_dimensions};
 use super::callback::validate_callback;
 use super::extract::{
-    circuit_parameter_count, extract_circuit_source, extract_cost_observable, UnsignedArg,
+    circuit_parameter_count, extract_circuit_source, extract_cost_observable, real_arg, UnsignedArg,
 };
 use super::interrupt::interruptible_token;
 use super::optimizer::{
@@ -68,7 +68,10 @@ use crate::orchestration::TrainFlow;
 ///
 /// `initial_point` (default `None`) starts the search from a given point, such
 /// as the `best_params` of an earlier run: a list, tuple or NumPy array of
-/// `dimensions` finite numbers, otherwise `ValueError` before anything runs.
+/// `dimensions` finite numbers, otherwise `ValueError` before anything runs; a
+/// complex one, Python's or NumPy's, whatever its imaginary part, is a
+/// `TypeError` naming its position (`initial_point[i]`), raised as the
+/// arguments are read.
 /// DE (every `strategy`) evaluates it, wrapped into `[0, 2π)`, as the first
 /// member of its initial population; PSO as its first particle, which must lie
 /// within the PSO `bounds`; QNG and Adam start from it as θ₀; CMA-ES centres
@@ -201,7 +204,7 @@ pub fn train<'py>(
     fusion: Option<bool>,
     options: Option<OptionsArg>,
     walltime: Option<String>,
-    initial_point: Option<Vec<f64>>,
+    #[pyo3(from_py_with = real_arg::initial_point)] initial_point: Option<Vec<f64>>,
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     trace: Option<PathBuf>,
@@ -236,7 +239,7 @@ pub fn train<'py>(
     // The optimizer binds a candidate to the circuit's free parameters:
     // `dimensions` defaults to their number and, given, must match it (within
     // a `u32`, C-11), for a Qiskit circuit too, before any QPU work starts.
-    let circuit_source = extract_circuit_source(&qc);
+    let circuit_source = extract_circuit_source(&qc)?;
     let dimensions = resolved_dimensions(dimensions.as_ref(), "circuit", || {
         circuit_parameter_count(&qc, &circuit_source)
     })?;
@@ -251,6 +254,9 @@ pub fn train<'py>(
         &mut selection,
         CircuitKind::of_source(&circuit_source),
     )?;
+    prepare::reject_dynamic_on_cunqa(&selection, || {
+        super::compatibility::template_is_dynamic(qc.py(), &circuit_source)
+    })?;
     // Rotosolve's step is exact only on single-frequency circuits: checked
     // before any backend, and so any CUNQA allocation, exists.
     if is_rotosolve(&method) {

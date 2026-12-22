@@ -194,6 +194,47 @@ def _control_flow_outside(qc, supported):
     return None
 
 
+def _has_control_flow(qc):
+    return not CONTROL_FLOW_OP_NAMES.isdisjoint(qc.count_ops())
+
+
+def _failed_to_load(result):
+    return not result.success and "Failed to load circuits" in str(result.status)
+
+
+def _placeholder():
+    """A one-qubit stand-in that keeps the other experiments at their index."""
+    qc = QuantumCircuit(1, 1)
+    qc.measure(0, 0)
+    return qc
+
+
+def _counts_by_index(run, qcs):
+    """The raw counts of each circuit, run as one Aer batch.
+
+    Aer 0.17 truncates the qubits no measured qubit depends on but keeps an
+    ``if_else`` acting on one, and then fails to load the whole batch
+    (``_Map_base::at``). Such a batch is run again in two passes: its terminal
+    circuits truncated and its control-flow circuits untruncated, each pass
+    with a stand-in at the other circuits' places. Aer seeds an experiment from
+    the run seed and its index only, so every circuit keeps the seed it had,
+    and every batch Aer could load gives the counts it always did."""
+    result = run(qcs)
+    flow = [_has_control_flow(qc) for qc in qcs]
+    if not (_failed_to_load(result) and any(flow)):
+        return [result.get_counts(i) for i in range(len(qcs))]
+    counts = [None] * len(qcs)
+    for is_flow, options in ((False, {}), (True, {"enable_truncation": False})):
+        if is_flow not in flow:
+            continue
+        batch = [qc if f == is_flow else _placeholder() for qc, f in zip(qcs, flow)]
+        result = run(batch, **options)
+        for i, f in enumerate(flow):
+            if f == is_flow:
+                counts[i] = result.get_counts(i)
+    return counts
+
+
 class _LoweredQasmCache:
     """The lowered circuits of the last OpenQASM programs that needed lowering,
     keyed by their text. Least recently used first out, bounded both in entries
@@ -277,6 +318,65 @@ def _for_aer(qc):
     return lowered
 
 
+class _SimulatorCache:
+    """The ``AerSimulator`` each ``Local.run_qcs`` runs on, kept between calls
+    (#430) for the last ``max_entries`` keys, least recently used dropped.
+
+    Its key is what a simulator fixes when it is built: the class, read from
+    this module at the call (a test that replaces ``AerSimulator`` gets its
+    own), the method, the noise model and that model's ``basis_gates``. Aer
+    keeps a reference to the noise model and reads its errors on every run,
+    but computes its basis gates from the model's at construction, so a model
+    whose basis gates changed since gets a new simulator. The model is compared
+    by identity and kept alive by its entry, so its ``id`` cannot be reused by
+    another while the entry lives. The per-call options
+    (``max_parallel_experiments``, ``max_memory_mb``, the seed) are passed to
+    ``run``, which applies them to that run only, so a cached simulator never
+    carries one call's options into the next. Aer's ``run`` keeps no state of
+    its own on the simulator, so two threads may run on one.
+
+    A noise model whose basis gates cannot be read, or hold something that
+    cannot be hashed, fails building the key with the error Aer raises when
+    built with it, which reads them the same way. Thread-safe: a lock
+    guards every access, never the construction, so two threads missing the
+    same key at once both build a simulator and the second store wins."""
+
+    def __init__(self, max_entries=4):
+        self._max_entries = max_entries
+        self._entries = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._entries)
+
+    def get(self, simulator_class, method, noise_model):
+        """A simulator of ``simulator_class`` for ``method`` and
+        ``noise_model``, built only when none is kept for them."""
+        basis = () if noise_model is None else tuple(noise_model.basis_gates)
+        key = (simulator_class, method, id(noise_model), basis)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                return entry[1]
+        simulator = simulator_class(method=method, noise_model=noise_model)
+        with self._lock:
+            # The model rides along so its `id` stays its own.
+            self._entries[key] = (noise_model, simulator)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+        return simulator
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+
+_SIMULATORS = _SimulatorCache()
+
+
 def _with_full_readout(qc):
     """Return the circuit Aer should run for ``qc`` and the classical bits to
     read its counts from (``None``: every bit, as Qiskit reports them).
@@ -325,11 +425,13 @@ class Local(Infraestructure):
     Note on parallelism: a single Python-level Aer call holds the GIL for its
     whole duration, so dispatching circuits one-by-one (or via Python threads)
     runs them sequentially.  Instead, all circuits are submitted in a *single*
-    ``AerSimulator.run`` call with ``max_parallel_experiments=0`` (use all
-    available threads): Aer's C++ engine then executes the experiments in
-    parallel across CPU cores while releasing the GIL.  This is the only real
-    parallelism available for local simulation; true QPU parallelism across
-    processes is provided by the CUNQA distributed infrastructure.
+    ``AerSimulator.run`` call, with the ``max_parallel_experiments`` the caller
+    sends (0, all available threads, when it sends none): Aer's C++ engine then
+    executes the experiments in parallel across CPU cores while releasing the
+    GIL.  This is the only real parallelism available for local simulation;
+    true QPU parallelism across processes is provided by the CUNQA distributed
+    infrastructure. The simulator is reused across calls with the same method
+    and noise model (``_SimulatorCache``).
     """
 
     def get_qpus(self, **kwargs) -> object:
@@ -357,34 +459,37 @@ class Local(Infraestructure):
         # Passed through only when present: a direct caller without it keeps Aer's
         # default (the host's memory), and 0 would mean "no limit" to Aer.
         max_memory_mb = args.get("max_memory_mb", None)
-        sim_options = {}
+        # Both limits are options of this run, not of the simulator, which
+        # `_SIMULATORS` reuses across calls.
+        run_options = {"max_parallel_experiments": max_parallel_experiments}
         if max_memory_mb is not None:
-            sim_options["max_memory_mb"] = max_memory_mb
+            run_options["max_memory_mb"] = max_memory_mb
 
         # Submit every circuit in one Aer call so the C++ engine can run the
         # experiments in parallel across cores (GIL released) instead of looping
-        # one circuit at a time under the GIL.
-        sim = AerSimulator(
-            method=sim_method,
-            noise_model=noise_model,
-            max_parallel_experiments=max_parallel_experiments,
-            **sim_options,
-        )
-        if seed is not None:
-            # Aer's `seed_simulator` takes a signed 64-bit int (it rejects
-            # values >= 2**63 with a confusing low-level TypeError). The run's
-            # base seed is already below 2**63: Rust draws it there and
-            # rejects a larger explicit one on Aer (contract C-7, #393). The
-            # mask is for the seeds Rust derives for later calls of a run
-            # (`stream_seed`), which span the full u64 range.
-            result = sim.run(
-                qcs, shots=shots, seed_simulator=seed & 0x7FFFFFFFFFFFFFFF
-            ).result()
-        else:
-            result = sim.run(qcs, shots=shots).result()
-        _raise_if_out_of_memory(result, max_memory_mb)
+        # one circuit at a time under the GIL. The class is read from this
+        # module at each call, so a test that replaces it is honoured.
+        sim = _SIMULATORS.get(AerSimulator, sim_method, noise_model)
 
-        return [
-            _c3_counts(result.get_counts(i), readout)
-            for i, (_, readout) in enumerate(prepared)
-        ]
+        def run(batch, **options):
+            options = {**run_options, **options}
+            if seed is None:
+                result = sim.run(batch, shots=shots, **options).result()
+            else:
+                # Aer's `seed_simulator` takes a signed 64-bit int (it rejects
+                # values >= 2**63 with a confusing low-level TypeError). The
+                # run's base seed is already below 2**63: Rust draws it there
+                # and rejects a larger explicit one on Aer (contract C-7, #393).
+                # The mask is for the seeds Rust derives for later calls of a
+                # run (`stream_seed`), which span the full u64 range.
+                result = sim.run(
+                    batch,
+                    shots=shots,
+                    seed_simulator=seed & 0x7FFFFFFFFFFFFFFF,
+                    **options,
+                ).result()
+            _raise_if_out_of_memory(result, max_memory_mb)
+            return result
+
+        counts = _counts_by_index(run, qcs)
+        return [_c3_counts(raw, readout) for raw, (_, readout) in zip(counts, prepared)]

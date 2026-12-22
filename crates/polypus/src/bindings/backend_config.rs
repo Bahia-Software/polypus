@@ -46,36 +46,6 @@ pub(super) fn build_backend_config(target: Target) -> PyResult<BackendConfig> {
     })
 }
 
-/// The [`BackendConfig`] the `infrastructure`/`backend` strings select:
-/// [`target_from_strings`](super::targets::target_from_strings), then
-/// [`build_backend_config`]. The entry points keep the [`Target`] to report
-/// its manifest, so only the tests take this shortcut.
-#[cfg(test)]
-pub(super) fn config_from_strings(
-    infrastructure: &str,
-    backend: &str,
-    sim_method: &str,
-    noise_model: Option<Py<PyAny>>,
-    nodes: u32,
-    cores_per_qpu: u32,
-    walltime: Option<&str>,
-    fusion: Option<bool>,
-    options: Option<HashMap<String, OptionValue>>,
-) -> PyResult<BackendConfig> {
-    let target = super::targets::target_from_strings(
-        infrastructure,
-        backend,
-        sim_method,
-        noise_model,
-        nodes,
-        cores_per_qpu,
-        walltime,
-        fusion,
-        options,
-    )?;
-    build_backend_config(target)
-}
-
 /// Reject the Aer-only arguments on an infrastructure that cannot honour them:
 /// QMIO (real hardware) and every registry-dispatched backend, whose
 /// `BackendConfig::Registered` has no field for either, so they would be
@@ -380,6 +350,35 @@ pub(super) fn validate_id(id: &str) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bindings::targets::target_from_strings;
+
+    /// The [`BackendConfig`] the `infrastructure`/`backend` strings select:
+    /// [`target_from_strings`], then [`build_backend_config`], as the entry
+    /// points' `prepare::backend_config` resolves a string selection.
+    fn config_from_strings(
+        infrastructure: &str,
+        backend: &str,
+        sim_method: &str,
+        noise_model: Option<Py<PyAny>>,
+        nodes: u32,
+        cores_per_qpu: u32,
+        walltime: Option<&str>,
+        fusion: Option<bool>,
+        options: Option<HashMap<String, OptionValue>>,
+    ) -> PyResult<BackendConfig> {
+        let target = target_from_strings(
+            infrastructure,
+            backend,
+            sim_method,
+            noise_model,
+            nodes,
+            cores_per_qpu,
+            walltime,
+            fusion,
+            options,
+        )?;
+        build_backend_config(target)
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Direct unit coverage of the private entry-point helpers.
@@ -813,6 +812,7 @@ mod tests {
 
     #[test]
     fn validate_cunqa_allocation_checks_the_walltime_only_for_cunqa() {
+        pyo3::Python::initialize();
         let msg = |r: PyResult<()>| r.expect_err("must be rejected").to_string();
         assert!(
             msg(validate_cunqa_allocation("cunqa", 1, 2, Some("1-00:00:00"))).contains("HH:MM:SS")

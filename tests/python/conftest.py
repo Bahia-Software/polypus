@@ -1,6 +1,7 @@
 """Shared pytest fixtures for polypus tests."""
 
 import os
+import sys
 
 # Auto-calibration (issue #176) runs once per process, on the first native
 # statevector run (#351). In the test-runner process that would measure and write
@@ -22,6 +23,19 @@ from skip_guard import (  # noqa: E402, F401
     pytest_sessionstart,
     pytest_terminal_summary,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_aer_simulator_kept_between_tests():
+    """Empty the local backend's simulator cache (``_SIMULATORS``, #430) after
+    every test, so a test that replaces ``AerSimulator`` leaves no simulator
+    of its class behind. Only if the module is loaded: importing it here
+    would import Aer for every test."""
+    yield
+    local = sys.modules.get("polypus_python.local")
+    if local is not None:
+        local._SIMULATORS.clear()
+
 
 # POLYPUS_TEST_LOG_TO_PYTHON=1 runs the whole suite with the Python log bridge
 # installed (issue #458): `polypus.log_to_python()` with the `polypus` logger at
@@ -62,6 +76,22 @@ def pytest_configure(config):
     )
     if LOG_TO_PYTHON:
         _install_log_to_python()
+
+
+@pytest.fixture(autouse=True)
+def _private_cunqa_family_registry(monkeypatch, tmp_path_factory):
+    """Every test gets its own registry of live CUNQA families (#437), so none
+    reads or reaps the user's real one, and the families a test raised through
+    the seal and left behind (a stub ``qraise`` with no drop, a family the
+    handler released) are forgotten, with the SIGTERM handler, before the next
+    test."""
+    runtime = tmp_path_factory.mktemp("xdg-runtime")
+    runtime.chmod(0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    yield
+    families = sys.modules.get("polypus_python.cunqa_families")
+    if families is not None:
+        families.forget_all()
 
 
 @pytest.fixture

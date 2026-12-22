@@ -46,7 +46,7 @@ default:
     @just --list
 
 # Everything CI checks that this machine can reproduce (see the header).
-ci: fmt ruff lockfile deny machete clippy doc docs-site test-rust hygiene wheel compile-examples pytest stubtest conformance-aer tutorials
+ci: fmt ruff lockfile deny machete clippy doc docs-site test-rust hygiene wheel compile-examples pytest stubtest conformance-aer dynamic-aer tutorials
 
 # `ci`, plus the jobs on other toolchains and the packaging checks.
 ci-all: ci msrv minimal-versions package semver fuzz miri
@@ -199,6 +199,12 @@ stubtest:
 conformance-aer:
     OMP_NUM_THREADS=1 cargo test --locked -p polypus-infrastructure --test conformance -- --ignored --exact local_aer_backend_conformance --nocapture
 
+# One OpenMP thread, as above. The extended random set adds about 20 s.
+# Dynamic circuits on Aer against the native backend: exact counts, then the chi-squared harness.
+dynamic-aer:
+    OMP_NUM_THREADS=1 cargo test --locked -p polypus-infrastructure --test dynamic_aer_parity -- --ignored --nocapture
+    POLYPUS_NO_AUTOCALIBRATE=1 POLYPUS_DYNAMIC_HARNESS_EXTENDED=1 pytest tests/python/test_dynamic_aer_vs_native.py -rs --strict-markers
+
 # Needs the installed wheel, nbconvert, ipykernel and matplotlib. The executed
 # copy is discarded, so the notebooks in the checkout stay without outputs.
 # Execute every tutorial notebook.
@@ -277,7 +283,7 @@ fuzz seconds="60":
 # MIRIFLAGS: Tree Borrows (crossbeam-epoch trips Stacked Borrows), isolation
 # off (the simulator reads the calibration cache and CPU info) and leaks
 # ignored (rayon's pool outlives the test thread).
-# Miri over polypus-sim's unsafe kernels.
+# Miri over polypus-sim's parallel kernels.
 miri:
     rustup toolchain install {{ nightly }} --profile minimal --component miri,rust-src --no-self-update
     cargo +{{ nightly }} miri setup

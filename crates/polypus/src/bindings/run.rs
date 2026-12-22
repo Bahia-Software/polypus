@@ -174,6 +174,9 @@ pub fn run_quantum_circuit<'py>(
     // QMIO path, which read circuits in Rust (GIL-free), refuse a Qiskit
     // QuantumCircuit, whose gates are only accessible via Python.
     prepare::place_circuit(Entry::Run, &mut selection, CircuitKind::of_bound(&bound_qc))?;
+    prepare::reject_dynamic_on_cunqa(&selection, || {
+        super::compatibility::sends_a_dynamic_circuit(&qc, &bound_qc)
+    })?;
     // An explicit seed within a `u64` (C-11), checked before `qmio` refuses one.
     let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Resolve the shot-sampling seed. Every simulated backend (native, Aer,

@@ -204,7 +204,7 @@ fn dense_matrix_1q(gate: &GateInstruction) -> Result<[[C64; 2]; 2], SimError> {
 
 /// The 4×4 matrix of a dense two-qubit gate over the component's qubits
 /// `(qa, qb)` (`qa < qb`), in the `(bit_qb << 1) | bit_qa` basis that
-/// [`kernels::apply_2q`] / [`kernels::two_qubit_indices`] use.
+/// [`kernels::apply_2q`] uses.
 ///
 /// `Swap` and `Rxx` are symmetric in their operands, so their gate matrices are
 /// already correct regardless of which operand is `qa`; only `Cx` needs its
@@ -325,7 +325,7 @@ fn zeroed_amplitudes(num_qubits: usize, dim: usize) -> Result<Vec<C64>, SimError
 }
 
 /// The [`SimError::AllocationFailed`] for `dim` amplitudes.
-fn allocation_failed(num_qubits: usize, dim: usize) -> SimError {
+pub(crate) fn allocation_failed(num_qubits: usize, dim: usize) -> SimError {
     SimError::AllocationFailed {
         num_qubits,
         bytes: (dim as u64).saturating_mul(std::mem::size_of::<C64>() as u64),
@@ -531,6 +531,9 @@ impl Statevector {
             // still range-checked above, like every operand).
             G::Id(_) => Ok(()),
             G::Barrier(_) | G::Measure { .. } | G::MeasureAll => Ok(()),
+            // A single statevector cannot carry a reset or a classical
+            // condition: never a no-op.
+            G::Reset(_) | G::IfBit { .. } => Err(unsupported(gate)),
             // `GateInstruction` is `#[non_exhaustive]`; `every_instruction_is_
             // supported` in `tests/gate_matrices.rs` flags a gate missing here.
             other => Err(unsupported(other)),
@@ -1034,6 +1037,28 @@ mod tests {
     #[test]
     fn apply_inverse_undoes_every_instruction_kind() {
         let mut seen = [false; GateInstruction::KINDS];
+        // The dynamic kinds have no single-statevector meaning: both directions
+        // are the typed error and leave the state alone, never a no-op.
+        for gate in [
+            GateInstruction::Reset(0),
+            GateInstruction::IfBit {
+                cbit: 0,
+                gate: Box::new(GateInstruction::X(0)),
+            },
+        ] {
+            seen[gate.kind_index()] = true;
+            let start = generic_state();
+            let mut sv = start.clone();
+            assert!(matches!(
+                sv.apply(&gate),
+                Err(SimError::UnsupportedInstruction { .. })
+            ));
+            assert!(matches!(
+                sv.apply_inverse(&gate),
+                Err(SimError::UnsupportedInstruction { .. })
+            ));
+            assert_eq!(sv, start, "{gate:?} left the state alone");
+        }
         for gate in one_of_every_kind() {
             seen[gate.kind_index()] = true;
             let start = generic_state();

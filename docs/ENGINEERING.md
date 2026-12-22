@@ -202,7 +202,9 @@ boundary stays out-of-process and explicit; see
   `backend.capabilities_for(tasks).max_concurrency`, a **batch-aware** companion
   to the frozen, argument-free `QuantumBackend::capabilities()`. The native and
   local backends cap their real concurrency by a statevector memory budget scaled
-  by the batch's *widest* circuit (`mem_budget::max_statevector_concurrency`);
+  by the batch's *widest* circuit (`mem_budget::max_statevector_concurrency`),
+  counting a dynamic circuit as the statevectors its branch tree holds
+  (`polypus_sim::statevectors_per_circuit`, ADR 0011);
   they override `capabilities_for` to expose that cap **only when the whole batch
   cannot be held in the budget at once** — the high-qubit regime — so a high-qubit
   batch is split into several waves and the between-wave interrupt check (the
@@ -435,12 +437,16 @@ boundary stays out-of-process and explicit; see
 ## 5. `unsafe` policy
 
 - `unsafe` is allowed **only** in the `polypus-sim` kernels
-  (`crates/polypus-sim/src/kernels.rs`), where raw-pointer access to the
-  statevector is performance-critical, and in the one **signed-off exception**
-  below.
+  (`crates/polypus-sim/src/kernels.rs`), the one place where raw-pointer access
+  to the statevector could be worth it for performance, and in the one
+  **signed-off exception** below. The kernels hold no `unsafe` today: since
+  #427 they walk the buffer through disjoint slices. Bringing it back there
+  takes what any new site takes: a benchmark that justifies it
+  (`benchmarks/bench_kernels.py` times the dense kernels), the `// SAFETY:`
+  comment and explicit maintainer sign-off.
 - **Every** `unsafe` block keeps its `// SAFETY: ...` comment justifying the
-  invariants (indices `< 2^n = data.len()`; the amplitude pair does not
-  alias). Do not weaken those invariants.
+  invariants (for a kernel: indices `< 2^n = data.len()`, and no two tasks
+  touching the same amplitude). Do not weaken those invariants.
 - Adding `unsafe` anywhere else requires a benchmark that justifies it, the
   same `// SAFETY:` documentation, and explicit maintainer sign-off in the PR.
 - **Signed-off exception — `polypus-subprocess-backend`'s `pre_exec`.** The
@@ -471,13 +477,12 @@ boundary stays out-of-process and explicit; see
   sign-off.
 - **Enforcement.** The root `Cargo.toml` denies `unsafe_code` and
   `clippy::undocumented_unsafe_blocks` for every crate (`[workspace.lints]`).
-  Each authorised site carries its own block-scoped `#[allow(unsafe_code)]`:
-  the two blocks in `kernels.rs` (`apply_pairs`, shared by the dense and the
-  controlled 1-qubit kernels, and `apply_2q`) and the `pre_exec` above. So the
-  repository has exactly three of them, and any other `unsafe`, even a third
-  one in `kernels.rs`, fails to compile. A new site still needs the benchmark,
-  the `// SAFETY:` comment and the sign-off above. Its `allow` goes on that one
-  block, never on a module or a crate.
+  Each authorised site carries its own block-scoped `#[allow(unsafe_code)]`;
+  today there is one, the `pre_exec` above (the two blocks `kernels.rs` had
+  went with #427). So any other `unsafe`, in `kernels.rs` too, fails to
+  compile. A new site still needs the benchmark, the `// SAFETY:` comment and
+  the sign-off above. Its `allow` goes on that one block, never on a module or
+  a crate.
   The order is fixed: `#[allow(unsafe_code)]`, then the `// SAFETY:` comment,
   then the block. With the attribute between the comment and the block,
   `undocumented_unsafe_blocks` no longer sees the comment and reports the block
@@ -624,7 +629,12 @@ polypus.ParamExpr`), and since PyO3 0.29 the argument is named in an exception n
 3.10 the argument name is not reported at all. This is accepted, not a
 contract; `test_argument_conversion_error_format` in
 `tests/python/test_native_circuit.py` pins it so the next PyO3 bump cannot
-change it silently.
+change it silently. The exception is a complex value in a real argument or
+settable attribute that #637 lists (not yet an operand of `Param`/`ParamExpr`
+arithmetic): `RealReader` refuses it with its own `TypeError`, which names
+the argument and the value's position in the message on every Python version
+(`params[2]`, `bounds[1]`; `angle` for a gate angle, whose parameter only the
+note names) (#602, #637).
 
 **`Drop` must be panic-free.** No `Drop` impl may panic under any circumstance:
 a panic while another panic is already unwinding aborts the whole process,
@@ -801,9 +811,10 @@ the §2 `pyo3` bans.
 - [ ] If it touches the simulator: statevector normalized, gates unitary, and
       parallel == sequential with tests? (§4)
 - [ ] Deterministic given a seed? (§4)
-- [ ] Any new `unsafe`? Only in `sim/kernels.rs` (with `// SAFETY:` and a
-      benchmark) or the signed-off `pre_exec` exception in
-      `polypus-subprocess-backend`; anything else needs the same sign-off. (§5)
+- [ ] Any new `unsafe`? Only in `sim/kernels.rs` (with `// SAFETY:`, a
+      benchmark and maintainer sign-off; it has none today) or the signed-off
+      `pre_exec` exception in `polypus-subprocess-backend`; anything else needs
+      the same sign-off. (§5)
 - [ ] If it touches circuits: byte-identical round-trip and Qiskit
       compatibility preserved? (§7, contract C-2)
 - [ ] Heavy dependencies behind an opt-in feature? Default build lean? (§6)

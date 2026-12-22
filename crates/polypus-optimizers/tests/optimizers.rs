@@ -10,8 +10,10 @@
 use polypus_optimizers::{
     AlgorithmDifferentialEvolution, AlgorithmDifferentialEvolutionArgs, AlgorithmPSO,
     AlgorithmPSOArgs, AlgorithmQNG, AlgorithmQNGArgs, EvaluationOracle, OptimizationOutcome,
-    Optimizer, OptimizerError, VarianceOracle,
+    Optimizer, OptimizerError, StopReason, VarianceOracle,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Concave test objective: fitness `= -Σ(xᵢ - target)²`, maximised (value 0)
 /// exactly at `xᵢ = target`. The optimizers maximise, so this has a unique,
@@ -84,6 +86,16 @@ struct ConstVariance(f64);
 impl VarianceOracle for ConstVariance {
     fn variance(&self, _theta: &[f64], _param_index: usize) -> f64 {
         self.0
+    }
+}
+
+/// [`Quadratic`] around 1, counting the `evaluate_batch` calls it receives.
+struct CountingOracle(Arc<AtomicUsize>);
+
+impl EvaluationOracle for CountingOracle {
+    fn evaluate_batch(&self, candidates: &[Vec<f64>]) -> Vec<f64> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Quadratic { target: 1.0 }.evaluate_batch(candidates)
     }
 }
 
@@ -565,6 +577,102 @@ fn qng_short_oracle_returns_error_not_panic() {
             })
         ),
         "expected OracleLengthMismatch, got {result:?}"
+    );
+}
+
+/// PSO with `population_size` particles and nothing else out of range, and the
+/// oracle calls it makes.
+fn run_pso_with_population(
+    population_size: u32,
+    tolerance: f64,
+) -> (Result<OptimizationOutcome, OptimizerError>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = AlgorithmPSO.optimize(AlgorithmPSOArgs {
+        oracle: Box::new(CountingOracle(Arc::clone(&calls))),
+        population_size,
+        generations: 5,
+        dimensions: 2,
+        bounds: (-1.0, 2.0),
+        inertia_weight: 0.5,
+        cognitive_weight: 1.0,
+        social_weight: 1.0,
+        tolerance,
+        seed: Some(1),
+        initial_point: None,
+    });
+    (result, calls.load(Ordering::Relaxed))
+}
+
+#[test]
+fn pso_rejects_an_empty_swarm_before_any_oracle_call() {
+    // An empty swarm previously panicked looking up its best particle, after
+    // the oracle had already been called.
+    let (result, calls) = run_pso_with_population(0, 1e-9);
+    let error = result.expect_err("an empty swarm is rejected");
+    assert!(
+        matches!(
+            error,
+            OptimizerError::InvalidConfig {
+                parameter: "population_size",
+                ..
+            }
+        ),
+        "got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .starts_with("invalid population_size: must be at least 1"),
+        "got {error}"
+    );
+    assert_eq!(calls, 0, "the oracle was called");
+}
+
+#[test]
+fn pso_runs_with_a_single_particle() {
+    // The smallest swarm. One particle has no spread, so any positive
+    // tolerance stops it after its first generation (two batches: the initial
+    // one and that generation's); a zero tolerance lets it run them all.
+    let (stopped, calls) = run_pso_with_population(1, 1e-9);
+    let stopped = stopped.expect("one particle is a valid swarm");
+    assert_eq!(stopped.iterations_run, 1);
+    assert_eq!(stopped.stop_reason, StopReason::ParameterTolerance);
+    assert_eq!(calls, 2);
+
+    let (full, calls) = run_pso_with_population(1, 0.0);
+    let full = full.expect("one particle is a valid swarm");
+    assert_eq!(full.iterations_run, 5);
+    assert_eq!(full.stop_reason, StopReason::IterationBudget);
+    assert_eq!(calls, 6);
+}
+
+#[test]
+fn pso_checks_the_population_first() {
+    let empty = |bounds, point: Option<&[f64]>| {
+        let checked = AlgorithmPSO::check_preconditions(0, 2, bounds, point);
+        assert!(
+            matches!(
+                checked,
+                Err(OptimizerError::InvalidConfig {
+                    parameter: "population_size",
+                    ..
+                })
+            ),
+            "bounds {bounds:?}, point {point:?}: got {checked:?}"
+        );
+    };
+    empty((-1.0, 1.0), None);
+    empty((1.0, 0.0), None);
+    empty((-1.0, 1.0), Some(&[0.5]));
+
+    // One particle is enough, and the bounds come before the point.
+    assert_eq!(
+        AlgorithmPSO::check_preconditions(1, 2, (-1.0, 1.0), None),
+        Ok(())
+    );
+    assert_eq!(
+        AlgorithmPSO::check_preconditions(1, 2, (1.0, 0.0), Some(&[0.5])),
+        Err(OptimizerError::InvalidBounds { lb: 1.0, ub: 0.0 })
     );
 }
 

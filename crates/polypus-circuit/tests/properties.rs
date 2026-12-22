@@ -83,6 +83,12 @@ enum Op {
         qubits: Vec<usize>,
         k: Option<usize>,
     },
+    /// `reset q[qubit];`
+    Reset { qubit: usize },
+    /// `measure q[qubit] -> c[cbit];` anywhere in the program.
+    Measure { qubit: usize, cbit: usize },
+    /// `if (cbit == 1) <inner>;`, the inner being a unitary or a declared call.
+    If { cbit: usize, inner: Box<Op> },
 }
 
 /// A finite angle: mostly an ordinary rotation, sometimes any finite binary64
@@ -104,7 +110,8 @@ fn angle() -> impl Strategy<Value = f64> {
     ]
 }
 
-fn op(num_qubits: usize) -> impl Strategy<Value = Op> {
+/// A unitary (mostly) or a call of the declared gate.
+fn gate_op(num_qubits: usize) -> impl Strategy<Value = Op> {
     let qubits = Just((0..num_qubits).collect::<Vec<_>>()).prop_shuffle();
     let unitary = (
         0..UNITARIES.len(),
@@ -116,11 +123,28 @@ fn op(num_qubits: usize) -> impl Strategy<Value = Op> {
             qubits,
             angles,
         });
-    let declared =
-        (qubits.clone(), angle()).prop_map(|(qubits, angle)| Op::Declared { qubits, angle });
+    let declared = (qubits, angle()).prop_map(|(qubits, angle)| Op::Declared { qubits, angle });
+    prop_oneof![8 => unitary, 1 => declared]
+}
+
+fn op(num_qubits: usize) -> impl Strategy<Value = Op> {
+    let qubits = Just((0..num_qubits).collect::<Vec<_>>()).prop_shuffle();
     let barrier = (qubits, prop::option::of(1..=num_qubits))
         .prop_map(|(qubits, k)| Op::Barrier { qubits, k });
-    prop_oneof![8 => unitary, 1 => declared, 1 => barrier]
+    let reset = (0..num_qubits).prop_map(|qubit| Op::Reset { qubit });
+    let measure =
+        (0..num_qubits, 0..num_qubits + 2).prop_map(|(qubit, cbit)| Op::Measure { qubit, cbit });
+    let conditioned = (0..num_qubits + 2, gate_op(num_qubits)).prop_map(|(cbit, inner)| Op::If {
+        cbit,
+        inner: Box::new(inner),
+    });
+    prop_oneof![
+        9 => gate_op(num_qubits),
+        1 => barrier,
+        1 => reset,
+        1 => measure,
+        2 => conditioned,
+    ]
 }
 
 /// How a circuit ends.
@@ -290,36 +314,56 @@ fn unitary(kind: usize, q: &[usize], a: [f64; 4]) -> GateInstruction {
     }
 }
 
-/// The circuit the parts describe. An instruction wider than the register is
-/// skipped, so every drawn sequence builds.
+/// The instruction an op describes, or `None` when it is wider than the
+/// register (so every drawn sequence builds).
+fn instruction(
+    num_qubits: usize,
+    op: &Op,
+    declared: &polypus_circuit::CustomGate,
+) -> Option<GateInstruction> {
+    Some(match op {
+        Op::Unitary {
+            kind,
+            qubits,
+            angles,
+        } => {
+            if UNITARIES[*kind].1 > num_qubits {
+                return None;
+            }
+            unitary(*kind, qubits, *angles)
+        }
+        Op::Declared { qubits, angle } => {
+            if num_qubits < 2 {
+                return None;
+            }
+            let call = declared
+                .with_arguments(vec![GateParam::Fixed(*angle)], qubits[..2].to_vec())
+                .expect("a finite angle is a valid argument");
+            GateInstruction::Custom(call)
+        }
+        Op::Barrier { qubits, k } => match k {
+            Some(k) => GateInstruction::Barrier(qubits[..*k].to_vec()),
+            None => GateInstruction::Barrier(Vec::new()),
+        },
+        Op::Reset { qubit } => GateInstruction::Reset(*qubit),
+        Op::Measure { qubit, cbit } => GateInstruction::Measure {
+            qubit: *qubit,
+            cbit: *cbit,
+        },
+        Op::If { cbit, inner } => GateInstruction::IfBit {
+            cbit: *cbit,
+            gate: Box::new(instruction(num_qubits, inner, declared)?),
+        },
+    })
+}
+
+/// The circuit the parts describe.
 fn build(num_qubits: usize, ops: &[Op], ending: &Ending) -> ParameterizedCircuit {
     let declared = declared_gate();
     let mut c = ParameterizedCircuit::new(num_qubits);
     for op in ops {
-        let gate = match op {
-            Op::Unitary {
-                kind,
-                qubits,
-                angles,
-            } => {
-                if UNITARIES[*kind].1 > num_qubits {
-                    continue;
-                }
-                unitary(*kind, qubits, *angles)
-            }
-            Op::Declared { qubits, angle } => {
-                if num_qubits < 2 {
-                    continue;
-                }
-                let call = declared
-                    .with_arguments(vec![GateParam::Fixed(*angle)], qubits[..2].to_vec())
-                    .expect("a finite angle is a valid argument");
-                GateInstruction::Custom(call)
-            }
-            Op::Barrier { qubits, k } => match k {
-                Some(k) => GateInstruction::Barrier(qubits[..*k].to_vec()),
-                None => GateInstruction::Barrier(Vec::new()),
-            },
+        let Some(gate) = instruction(num_qubits, op, &declared) else {
+            continue;
         };
         c.try_push(gate).expect("a generated instruction is valid");
     }
@@ -415,6 +459,11 @@ proptest! {
 
     #[test]
     fn qasm3_export_is_a_fixed_point((n, ops, end) in circuit_parts()) {
+        // The OpenQASM 3 export writes terminal circuits only.
+        let ops: Vec<Op> = ops
+            .into_iter()
+            .filter(|op| !matches!(op, Op::Reset { .. } | Op::Measure { .. } | Op::If { .. }))
+            .collect();
         let c = build(n, &ops, &end);
         let qasm = c.to_qasm3().unwrap();
         let imported = ParameterizedCircuit::from_qasm3(&qasm)
@@ -480,8 +529,8 @@ fn full_in_order_runs_are_canonical_on_every_width() {
 
 #[test]
 fn generator_covers_the_whole_vocabulary() {
-    // Every unitary kind, a declared-gate call, both barriers and both
-    // measurements: with `MeasureAll`, that is every kind `GateInstruction`
+    // Every unitary kind, a declared-gate call, both barriers, a reset, a
+    // conditioned gate and both measurements: with `MeasureAll`, that is every kind `GateInstruction`
     // numbers, so a new instruction fails here until the generator draws it.
     let ops: Vec<Op> = (0..UNITARIES.len())
         .map(|kind| Op::Unitary {
@@ -497,6 +546,15 @@ fn generator_covers_the_whole_vocabulary() {
             Op::Barrier {
                 qubits: vec![2, 0],
                 k: Some(2),
+            },
+            Op::Reset { qubit: 1 },
+            Op::If {
+                cbit: 2,
+                inner: Box::new(Op::Unitary {
+                    kind: 1,
+                    qubits: vec![3, 0, 1, 2, 4],
+                    angles: [0.0; 4],
+                }),
             },
         ])
         .collect();

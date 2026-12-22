@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyAttributeError, PyOverflowError, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyModule};
 
@@ -19,11 +19,11 @@ use crate::infrastructure::BoundCircuit;
 /// template. A `polypus.Circuit` becomes [`CircuitSource::Native`] (binding
 /// will run GIL-free); any other object is assumed to be a Qiskit
 /// `QuantumCircuit`, preserving the original behaviour.
-pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> CircuitSource {
+pub(super) fn extract_circuit_source(qc: &Bound<'_, PyAny>) -> PyResult<CircuitSource> {
     if let Ok(native) = qc.extract::<PyRef<'_, Circuit>>() {
-        CircuitSource::Native(native.native().clone())
+        Ok(CircuitSource::Native(native.native()?.clone()))
     } else {
-        CircuitSource::Qiskit(qc.clone().unbind())
+        Ok(CircuitSource::Qiskit(qc.clone().unbind()))
     }
 }
 
@@ -62,7 +62,7 @@ const UNBOUND_PARAMETERS: &str = "circuit has unbound parameters and cannot be e
 ///   no backend binds them, and Aer would fail with its own error, issue #308).
 pub(super) fn extract_bound_circuit(qc: &Bound<'_, PyAny>) -> PyResult<BoundCircuit> {
     if let Ok(native) = qc.extract::<PyRef<'_, Circuit>>() {
-        let concrete = native.native().assign_parameters(&[]).map_err(|e| {
+        let concrete = native.native()?.assign_parameters(&[]).map_err(|e| {
             crate::exceptions::configuration_error(format!(
                 "{UNBOUND_PARAMETERS}: {e}. \
                  Bind values first via to_qasm2(params) or use polypus.train"
@@ -201,21 +201,40 @@ pub(super) fn extract_supervised_objective(
 /// `TypeError` (#602). The refusal is a `TypeError` naming the value's
 /// position; a `bool`, Python's or NumPy's, is not complex and reads as 0
 /// or 1. Shared by every native QML reader of `x`, `y` and the cotangent, by
-/// [`extract_labels`], and by `qml.train`/`qml.predict`'s feature rows, which
-/// call [`refuse_complex`](Self::refuse_complex) alone and hand Qiskit the
-/// values as they are.
+/// [`extract_labels`], by `qml.train`/`qml.predict`'s feature rows and by a
+/// gate angle ([`AngleArg`](super::circuit::AngleArg)), which call
+/// [`refuse_complex`](Self::refuse_complex) alone and hand the values on as
+/// they are, and, through [`ReadReal`] and the readers of [`real_arg`], by
+/// the other real arguments and settable real attributes of the binding that
+/// #637 lists (the operands of `Param`/`ParamExpr` arithmetic, read by
+/// `Operand`, are not among them).
 pub(super) struct RealReader<'py> {
-    complex: Bound<'py, PyAny>,
-    real: Bound<'py, PyAny>,
+    py: Python<'py>,
+    /// `numbers.Complex` and `numbers.Real`, looked up the first time a value
+    /// needs them: a float, an int, a `complex` or a NumPy value never does,
+    /// so a reader that meets only those (a gate angle, most often) imports
+    /// nothing.
+    abcs: std::cell::OnceCell<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
 }
 
 impl<'py> RealReader<'py> {
+    /// A reader. It looks nothing up yet, so it cannot fail today; the
+    /// `PyResult` keeps its callers' `?` should it ever need to.
     pub(super) fn new(py: Python<'py>) -> PyResult<Self> {
-        let numbers = py.import("numbers")?;
         Ok(Self {
-            complex: numbers.getattr("Complex")?,
-            real: numbers.getattr("Real")?,
+            py,
+            abcs: std::cell::OnceCell::new(),
         })
+    }
+
+    /// `numbers.Complex` and `numbers.Real`, imported on the first call.
+    fn abcs(&self) -> PyResult<&(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        if let Some(abcs) = self.abcs.get() {
+            return Ok(abcs);
+        }
+        let numbers = self.py.import("numbers")?;
+        let abcs = (numbers.getattr("Complex")?, numbers.getattr("Real")?);
+        Ok(self.abcs.get_or_init(|| abcs))
     }
 
     /// The `TypeError` naming `at` (as `x[0][1]`) when `value` is a complex
@@ -268,7 +287,10 @@ impl<'py> RealReader<'py> {
             // A NumPy scalar or array: its dtype decides. A 0-d array is not
             // registered with `numbers.Complex`, so the ABCs would miss it.
             Some(kind) => Ok(kind == "c"),
-            None => Ok(value.is_instance(&self.complex)? && !value.is_instance(&self.real)?),
+            None => {
+                let (complex, real) = self.abcs()?;
+                Ok(value.is_instance(complex)? && !value.is_instance(real)?)
+            }
         }
     }
 
@@ -318,6 +340,252 @@ impl<'py> RealReader<'py> {
             .map(|(r, row)| self.values(row, &format!("{name}[{r}]"), &pyo3_err))
             .collect()
     }
+
+    /// The one real number `value`, named `name`: refused if complex, else
+    /// read as PyO3 reads an `f64`, whose error (`float()`'s) is returned as
+    /// it is.
+    pub(super) fn value(&self, value: &Bound<'py, PyAny>, name: &str) -> PyResult<f64> {
+        self.refuse_complex(value, || name.to_string())?;
+        value.extract()
+    }
+}
+
+/// A Rust type that a real argument or attribute of the binding is read into
+/// by [`RealReader`]: what PyO3 reads into the same type, with the same
+/// errors for the shape (a `str` or a non-sequence where a sequence goes, a
+/// list or a tuple of another length where a tuple goes, an index that is not
+/// an integer), but with each real number in it refused if complex, named
+/// by its position under the argument's `name`: `name`, `name[i]`,
+/// `name[i][j]`. The values are read in PyO3's order, item by item and slot by
+/// slot, so of two errors the first is still the one PyO3 would raise; an
+/// `Option` is `None` for Python's `None`.
+pub(super) trait ReadReal<'py>: Sized {
+    /// `value` as `Self`, its values named under `name`.
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self>;
+}
+
+impl<'py> ReadReal<'py> for f64 {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        reals.value(value, name)
+    }
+}
+
+impl<'py, T: ReadReal<'py>> ReadReal<'py> for Option<T> {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        if value.is_none() {
+            return Ok(None);
+        }
+        T::read(reals, value, name).map(Some)
+    }
+}
+
+impl<'py> ReadReal<'py> for Vec<f64> {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        reals.values(value, name, |e| e)
+    }
+}
+
+impl<'py> ReadReal<'py> for Vec<Vec<f64>> {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        reals.rows(value, name, |e| e)
+    }
+}
+
+/// A pair such as `bounds`: a tuple of two, `name[0]` and `name[1]`.
+impl<'py> ReadReal<'py> for (f64, f64) {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        let (first, second): (Bound<'py, PyAny>, Bound<'py, PyAny>) = value.extract()?;
+        Ok((
+            reals.value(&first, &format!("{name}[0]"))?,
+            reals.value(&second, &format!("{name}[1]"))?,
+        ))
+    }
+}
+
+/// A sequence of pairs such as `Dataset.scale_features_with`'s `ranges`,
+/// `name[i][0]` and `name[i][1]`.
+impl<'py> ReadReal<'py> for Vec<(f64, f64)> {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        let items: Vec<Bound<'py, PyAny>> = value.extract()?;
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| <(f64, f64)>::read(reals, item, &format!("{name}[{i}]")))
+            .collect()
+    }
+}
+
+/// A tuple with one real slot, `SLOT`, among values of other types: read as
+/// PyO3 reads it (a tuple of its length, its slots in order) with that slot
+/// as the object it is, which [`with_real`](Self::with_real) then reads.
+pub(super) trait RealSlot<'py>: Sized {
+    /// The tuple with its real slot as an object.
+    type Raw: for<'a> FromPyObject<'a, 'py, Error = PyErr>;
+    /// The 0-based position of the real slot, which names it.
+    const SLOT: usize;
+    /// The tuple, with its real slot read by `read`.
+    fn with_real(
+        raw: Self::Raw,
+        read: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<f64>,
+    ) -> PyResult<Self>;
+}
+
+/// `Qubo`'s `linear` and `Ising`'s `fields`: `(index, coefficient)`, the
+/// index read as every builder integer is ([`UnsignedArg`]; contract C-11,
+/// **Builder integers**), its range checked by the observable.
+impl<'py> RealSlot<'py> for (UnsignedArg<usize>, f64) {
+    type Raw = (UnsignedArg<usize>, Bound<'py, PyAny>);
+    const SLOT: usize = 1;
+    fn with_real(
+        (index, value): Self::Raw,
+        read: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<f64>,
+    ) -> PyResult<Self> {
+        Ok((index, read(&value)?))
+    }
+}
+
+/// `Qubo`'s `quadratic` and `Ising`'s `couplings`: `(i, j, weight)`, the
+/// indices read as `(index, coefficient)`'s is.
+impl<'py> RealSlot<'py> for (UnsignedArg<usize>, UnsignedArg<usize>, f64) {
+    type Raw = (UnsignedArg<usize>, UnsignedArg<usize>, Bound<'py, PyAny>);
+    const SLOT: usize = 2;
+    fn with_real(
+        (i, j, value): Self::Raw,
+        read: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<f64>,
+    ) -> PyResult<Self> {
+        Ok((i, j, read(&value)?))
+    }
+}
+
+/// `qml.Observable`'s `terms`: `(coefficient, term)`.
+impl<'py> RealSlot<'py> for (f64, Bound<'py, PyAny>) {
+    type Raw = (Bound<'py, PyAny>, Bound<'py, PyAny>);
+    const SLOT: usize = 0;
+    fn with_real(
+        (value, term): Self::Raw,
+        read: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<f64>,
+    ) -> PyResult<Self> {
+        Ok((read(&value)?, term))
+    }
+}
+
+/// The sequence `value` of [`RealSlot`] tuples, the real slot of the `i`-th
+/// named `name[i][SLOT]`, each tuple read whole before the next.
+fn slotted<'py, T: RealSlot<'py>>(
+    reals: &RealReader<'py>,
+    value: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Vec<T>> {
+    let items: Vec<Bound<'py, PyAny>> = value.extract()?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            T::with_real(item.extract()?, |real| {
+                reals.value(real, &format!("{name}[{i}][{}]", T::SLOT))
+            })
+        })
+        .collect()
+}
+
+impl<'py> ReadReal<'py> for Vec<(UnsignedArg<usize>, f64)> {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        slotted(reals, value, name)
+    }
+}
+
+impl<'py> ReadReal<'py> for Vec<(UnsignedArg<usize>, UnsignedArg<usize>, f64)> {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        slotted(reals, value, name)
+    }
+}
+
+impl<'py> ReadReal<'py> for Vec<(f64, Bound<'py, PyAny>)> {
+    fn read(reals: &RealReader<'py>, value: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        slotted(reals, value, name)
+    }
+}
+
+/// One reader per name of a real argument or settable real attribute of the
+/// binding, for `#[pyo3(from_py_with = real_arg::<name>)]`: the argument read
+/// into its own Rust type by [`ReadReal`], its values named under the
+/// argument's name, so that the `TypeError` for a complex one names it on
+/// every Python version. PyO3 names the argument only in a note
+/// (`while processing '<name>'`), which Python 3.10 does not support. The
+/// Rust type is the parameter's, so the signature, its defaults (which never
+/// pass through a reader) and the field a setter writes stay as they were.
+pub(super) mod real_arg {
+    use super::{ReadReal, RealReader};
+    use pyo3::prelude::*;
+
+    /// A reader named `$name` per name given, reading the argument `$name`.
+    macro_rules! readers {
+        ($($name:ident),* $(,)?) => {$(
+            #[doc = concat!(
+                "The argument or attribute `", stringify!($name),
+                "`, read by [`ReadReal`].",
+            )]
+            pub(in crate::bindings) fn $name<'py, T: ReadReal<'py>>(
+                value: &Bound<'py, PyAny>,
+            ) -> PyResult<T> {
+                T::read(&RealReader::new(value.py())?, value, stringify!($name))
+            }
+        )*};
+    }
+
+    readers!(
+        // Parameters and starting points.
+        params,
+        initial_point,
+        // `qml.Observable`, `qml.Readout` and `qml.Dataset`.
+        terms,
+        threshold,
+        test_fraction,
+        lo,
+        hi,
+        ranges,
+        // `Qubo` and `Ising`.
+        linear,
+        quadratic,
+        fields,
+        couplings,
+        constant,
+        scale,
+        matrix,
+        // The optimizers' settings, as arguments and as attributes.
+        learning_rate,
+        beta1,
+        beta2,
+        epsilon,
+        bounds,
+        tolerance,
+        finite_difference_step,
+        inertia_weight,
+        cognitive_weight,
+        social_weight,
+        tikhonov_reg,
+        mutation_factor,
+        crossover_rate,
+        sigma0,
+        perturbation,
+        target_step,
+        alpha,
+        gamma,
+        stability_constant,
+    );
+}
+
+/// The message for a feature `value` that is `NaN` or infinite, at `position`
+/// (`x[1][0]`, `x_train[1][0]`, `x[1]` for one sample): every reader of rows
+/// names one so, the Qiskit path (C-8) and the native one (C-11, #695).
+pub(super) fn non_finite_feature(position: impl std::fmt::Display, value: f64) -> String {
+    format!("{position} is {value}; every feature must be a finite number")
+}
+
+/// The message for a label `value` that is `NaN` or infinite, at `position`
+/// (`y[1]`): [`extract_labels`] and `qml.Dataset(x, y)` name one so (#695).
+pub(super) fn non_finite_label(position: impl std::fmt::Display, value: f64) -> String {
+    format!("{position} is {value}; labels must be finite numbers")
 }
 
 /// The `dtype.kind` of a NumPy scalar or array (`"f"`, `"c"`, `"b"`, ...), or
@@ -400,8 +668,9 @@ pub(super) fn extract_labels(labels: &Bound<'_, PyAny>, name: &str) -> PyResult<
         match item.extract::<f64>() {
             Ok(value) if value.is_finite() => raw.push(Raw::Float(value)),
             Ok(value) => {
-                return Err(crate::exceptions::configuration_error(format!(
-                    "{name}[{idx}] is {value}; labels must be finite numbers"
+                return Err(crate::exceptions::configuration_error(non_finite_label(
+                    format_args!("{name}[{idx}]"),
+                    value,
                 )));
             }
             Err(_) => {
@@ -519,12 +788,14 @@ pub(super) fn is_numpy_bool(ob: &Bound<'_, PyAny>) -> bool {
 /// point, native (`Model.fit`, `TrainedModel.predict`/`run`, the primitives)
 /// and Qiskit (`run_quantum_circuit`, `train`, `qml.train`, `qml.predict`),
 /// the `dimensions` of `train` and `qml.train`, `polypus.Cunqa`'s `nodes` and
-/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`) and the
-/// `seed` of `Dataset.train_test_split`. The value when it fits in `T`, or the
-/// integer that does not (negative or oversized), kept so that the caller
-/// refuses it at its place in the order of checks, naming the argument,
-/// rather than PyO3's `OverflowError` at the call. A `bool` or any other type
-/// is a `TypeError`.
+/// `cores_per_qpu`, `final_shots`, `External.max_evaluations` (`u64`), the
+/// `seed` of `Dataset.train_test_split`, and the integers of the builders
+/// (contract C-11, **Builder integers**: the optimizers' settings,
+/// `polypus.Circuit`, `Param`, `qft`, `shor_order_finding`, `Qubo`, `Ising`).
+/// The value when it fits in `T`, or the integer that does not (negative or
+/// oversized), kept so that the caller refuses it at its place in the order of
+/// checks, naming the argument, rather than PyO3's `OverflowError` at the
+/// call. A `bool` or any other type is a `TypeError`.
 pub(crate) struct UnsignedArg<T>(Result<T, OutOfRangeCount>);
 
 impl<'a, 'py, T> FromPyObject<'a, 'py> for UnsignedArg<T>
@@ -602,6 +873,102 @@ impl<T: std::fmt::Display> std::fmt::Debug for UnsignedArg<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Builder integers (contract C-11): the integers of the optimizers, of
+// `polypus.Circuit` and its templates, and of `Qubo`/`Ising`, checked against
+// their type only, when they are passed or set.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// What a negative builder integer must be: the bound of its type, since the
+/// binding takes `0` (a setting's own minimum is checked elsewhere, C-5).
+const NON_NEGATIVE_INTEGER: &str = "an integer >= 0";
+
+/// What a negative optimizer `seed` or `CMAES.population_size`, which also
+/// take `None`, must be: the words of the execution `seed`'s refusal.
+const NON_NEGATIVE_INTEGER_OR_NONE: &str = "an integer >= 0 or None";
+
+/// An optimizer's integer setting `name` (`DE.generations`, `Adam.max_iters`,
+/// …) within its type, whose largest value is `max`: otherwise a
+/// `polypus.ConfigurationError`, as for the optimizer's `strategy` or `rule`,
+/// `"{name} must be an integer >= 0, got -1"` or
+/// `"{name} must be at most {max}, got …"`. The constructors and setters
+/// check this much; the setting's own minimum (`max_iters >= 1`…) is a C-5
+/// precondition, checked when `train` starts.
+pub(super) fn setting<T: Copy>(
+    name: &str,
+    value: &UnsignedArg<T>,
+    max: impl std::fmt::Display,
+) -> PyResult<T> {
+    value
+        .in_range(name, NON_NEGATIVE_INTEGER, max)
+        .map_err(crate::exceptions::configuration_error)
+}
+
+/// [`setting`] for a setting that also takes `None` (an optimizer's `seed`,
+/// `CMAES.population_size`): `None` stays `None`, and a negative value is
+/// `"{name} must be an integer >= 0 or None, got -1"`.
+pub(super) fn optional_setting<T: Copy>(
+    name: &str,
+    value: Option<&UnsignedArg<T>>,
+    max: impl std::fmt::Display,
+) -> PyResult<Option<T>> {
+    value
+        .map(|value| value.in_range(name, NON_NEGATIVE_INTEGER_OR_NONE, max))
+        .transpose()
+        .map_err(crate::exceptions::configuration_error)
+}
+
+/// The unsigned type of an optimizer's integer setting, with its largest
+/// value: what [`assign`] and [`assign_optional`] refuse above.
+pub(super) trait SettingInteger: Copy + std::fmt::Display {
+    const LARGEST: Self;
+}
+
+impl SettingInteger for u32 {
+    const LARGEST: Self = u32::MAX;
+}
+
+impl SettingInteger for u64 {
+    const LARGEST: Self = u64::MAX;
+}
+
+/// An optimizer's setter: [`setting`] within the whole of `T`, then the
+/// assignment, so a refused value leaves `field` as it was.
+pub(super) fn assign<T: SettingInteger>(
+    field: &mut T,
+    name: &str,
+    value: &UnsignedArg<T>,
+) -> PyResult<()> {
+    *field = setting(name, value, T::LARGEST)?;
+    Ok(())
+}
+
+/// [`assign`] for a setting that also takes `None`, through
+/// [`optional_setting`].
+pub(super) fn assign_optional<T: SettingInteger>(
+    field: &mut Option<T>,
+    name: &str,
+    value: Option<&UnsignedArg<T>>,
+) -> PyResult<()> {
+    *field = optional_setting(name, value, T::LARGEST)?;
+    Ok(())
+}
+
+/// The integer argument `name` of a circuit or observable builder (a qubit, a
+/// classical bit, `num_vars`, an index of `Qubo`'s `linear`…) within its type,
+/// whose largest value is `max`: otherwise a plain `ValueError`, as the
+/// builders' other checks, `"{name} must be an integer >= 0, got -1"` or
+/// `"{name} must be at most {max}, got …"`.
+pub(super) fn builder_integer<T: Copy>(
+    name: &str,
+    value: &UnsignedArg<T>,
+    max: impl std::fmt::Display,
+) -> PyResult<T> {
+    value
+        .in_range(name, NON_NEGATIVE_INTEGER, max)
+        .map_err(PyValueError::new_err)
 }
 
 /// A Python expression for an object whose only integer protocol is
@@ -686,6 +1053,7 @@ mod tests {
                     inner: polypus_circuit::ParameterizedCircuit::new(1)
                         .x(0)
                         .measure_all(),
+                    block: None,
                 },
             )
             .expect("the pyclass instantiates");
@@ -707,6 +1075,7 @@ mod tests {
                     inner: polypus_circuit::ParameterizedCircuit::new(1)
                         .ry(0, polypus_circuit::GateParam::Param(0))
                         .measure_all(),
+                    block: None,
                 },
             )
             .expect("the pyclass instantiates");
@@ -1140,6 +1509,467 @@ mod tests {
             assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
             let err = as_u64(raising).err().unwrap();
             assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+        });
+    }
+
+    /// An index of `Qubo`/`Ising`, as `observable.rs` reads it.
+    type Index = UnsignedArg<usize>;
+
+    /// A scope for the tests of [`real_arg`]: `Complex64` stands in for
+    /// NumPy's `complex64`, which is not a subclass of `complex`, only
+    /// registered with `numbers.Complex`, and whose `float()` drops the
+    /// imaginary part. NumPy is not installed where the Rust tests run; the
+    /// NumPy types themselves are tested from Python
+    /// (`tests/python/test_complex_arguments.py`).
+    ///
+    /// `collections` is imported first because PyO3 looks up
+    /// `collections.abc` to refuse a value that is not a sequence. On Python
+    /// 3.13 that name exists only once `collections` has started to run, so
+    /// the lookup fails while the thread of another test is still importing
+    /// it. The import waits for that thread to finish.
+    fn reader_scope(py: Python<'_>) -> Bound<'_, PyDict> {
+        let scope = PyDict::new(py);
+        py.run(
+            c"import collections\n\
+              import numbers\n\
+              class Complex64:\n\
+              \x20   def __float__(self):\n\
+              \x20       return 1.0\n\
+              \x20   def __repr__(self):\n\
+              \x20       return 'Complex64(1+2j)'\n\
+              numbers.Complex.register(Complex64)\n",
+            Some(&scope),
+            None,
+        )
+        .expect("the stand-in is defined");
+        scope
+    }
+
+    /// The Python expression `expr`, evaluated in `scope`.
+    fn eval_in<'py>(scope: &Bound<'py, PyDict>, expr: &str) -> Bound<'py, PyAny> {
+        let code = std::ffi::CString::new(expr).expect("no NUL in a test expression");
+        scope
+            .py()
+            .eval(&code, Some(scope), None)
+            .expect("the test expression evaluates")
+    }
+
+    /// The `(class, message)` of the error of `read`.
+    fn error_of<T: std::fmt::Debug>(py: Python<'_>, read: PyResult<T>) -> (String, String) {
+        let err = read.expect_err("the value must be refused");
+        let class = err
+            .get_type(py)
+            .name()
+            .expect("an exception type has a name")
+            .to_string();
+        (class, err.to_string())
+    }
+
+    #[test]
+    fn a_named_reader_refuses_a_complex_value_naming_its_position() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let scope = reader_scope(py);
+            // Every discrepancy, so that one reader's failure does not hide
+            // the next one's.
+            let mut wrong: Vec<String> = Vec::new();
+            // Python's `complex`, even with no imaginary part, and the
+            // stand-in for NumPy's: the type decides, not the value.
+            for (complex, shown) in [("0j", "0j"), ("Complex64()", "Complex64(1+2j)")] {
+                let value = |expr: &str| eval_in(&scope, &expr.replace("{c}", complex));
+                let mut refused = |read: PyResult<()>, at: &str| {
+                    // The stand-in's `float()` is 1.0, so a reader that skips
+                    // the check accepts it: that is a discrepancy too.
+                    if read.is_ok() {
+                        wrong.push(format!("{at}: {shown} accepted"));
+                        return;
+                    }
+                    let (class, message) = error_of(py, read);
+                    let expected = format!(
+                        "TypeError: {at} is {shown}, a complex number; it must be a real \
+                         number (the imaginary part is never dropped, even when it is zero)"
+                    );
+                    if class != "TypeError" || message != expected {
+                        wrong.push(format!("{at}: {message}"));
+                    }
+                };
+                refused(
+                    real_arg::learning_rate::<f64>(&value("{c}")).map(drop),
+                    "learning_rate",
+                );
+                refused(
+                    real_arg::mutation_factor::<Option<f64>>(&value("{c}")).map(drop),
+                    "mutation_factor",
+                );
+                refused(
+                    real_arg::bounds::<(f64, f64)>(&value("(0.5, {c})")).map(drop),
+                    "bounds[1]",
+                );
+                refused(
+                    real_arg::params::<Vec<f64>>(&value("[0.5, 1.5, {c}]")).map(drop),
+                    "params[2]",
+                );
+                refused(
+                    real_arg::initial_point::<Option<Vec<f64>>>(&value("({c},)")).map(drop),
+                    "initial_point[0]",
+                );
+                refused(
+                    real_arg::matrix::<Vec<Vec<f64>>>(&value("[[0.5], [{c}]]")).map(drop),
+                    "matrix[1][0]",
+                );
+                refused(
+                    real_arg::ranges::<Vec<(f64, f64)>>(&value("[(0.0, 1.0), (0.0, {c})]"))
+                        .map(drop),
+                    "ranges[1][1]",
+                );
+                refused(
+                    real_arg::linear::<Vec<(Index, f64)>>(&value("[(0, 0.5), (1, {c})]")).map(drop),
+                    "linear[1][1]",
+                );
+                refused(
+                    real_arg::quadratic::<Vec<(Index, Index, f64)>>(&value("[(0, 1, {c})]"))
+                        .map(drop),
+                    "quadratic[0][2]",
+                );
+                refused(
+                    real_arg::terms::<Vec<(f64, Bound<'_, PyAny>)>>(&value(
+                        "[(0.5, 'Z0'), ({c}, 'Z1')]",
+                    ))
+                    .map(drop),
+                    "terms[1][0]",
+                );
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    #[test]
+    fn a_named_reader_reads_real_values_and_bools_as_pyo3_does() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let scope = reader_scope(py);
+            let index_only = index_only("3");
+            // PyO3's own extraction of the same type is the reference: the
+            // readers only add the refusal of a complex value.
+            for expr in ["0.25", "True", "False", "7", index_only.as_str()] {
+                let value = eval_in(&scope, expr);
+                assert_eq!(
+                    real_arg::learning_rate::<f64>(&value).expect("a real number is read"),
+                    value.extract::<f64>().expect("PyO3 reads it"),
+                    "{expr}"
+                );
+            }
+            assert_eq!(
+                real_arg::learning_rate::<f64>(&eval_in(&scope, "True")).expect("a bool reads"),
+                1.0
+            );
+            for expr in ["None", "0.5", "True"] {
+                let value = eval_in(&scope, expr);
+                assert_eq!(
+                    real_arg::mutation_factor::<Option<f64>>(&value).expect("read"),
+                    value.extract::<Option<f64>>().expect("PyO3 reads it"),
+                    "{expr}"
+                );
+            }
+            for expr in ["(True, 2)", "(-0.5, 1.5)"] {
+                let value = eval_in(&scope, expr);
+                assert_eq!(
+                    real_arg::bounds::<(f64, f64)>(&value).expect("read"),
+                    value.extract::<(f64, f64)>().expect("PyO3 reads it"),
+                    "{expr}"
+                );
+            }
+            assert_eq!(
+                real_arg::bounds::<(f64, f64)>(&eval_in(&scope, "(True, 2)")).expect("read"),
+                (1.0, 2.0)
+            );
+            for expr in ["None", "[0.5, True, 3]", "(0.5,)", "[]", "range(3)"] {
+                let value = eval_in(&scope, expr);
+                assert_eq!(
+                    real_arg::params::<Option<Vec<f64>>>(&value).expect("read"),
+                    value.extract::<Option<Vec<f64>>>().expect("PyO3 reads it"),
+                    "{expr}"
+                );
+            }
+            let value = eval_in(&scope, "[[0.5, True], (2, -1.5)]");
+            assert_eq!(
+                real_arg::matrix::<Vec<Vec<f64>>>(&value).expect("read"),
+                value.extract::<Vec<Vec<f64>>>().expect("PyO3 reads it")
+            );
+            let value = eval_in(&scope, "[(0.0, True), (-1, 2.5)]");
+            assert_eq!(
+                real_arg::ranges::<Vec<(f64, f64)>>(&value).expect("read"),
+                value.extract::<Vec<(f64, f64)>>().expect("PyO3 reads it")
+            );
+            // An index is read as every builder integer is (`UnsignedArg`,
+            // which keeps a negative one for the observable to refuse); it
+            // has no `PartialEq`, so the reads are compared as printed.
+            for expr in ["[(0, True), (1, -2.5)]", "[(-1, 0.5)]"] {
+                let value = eval_in(&scope, expr);
+                assert_eq!(
+                    format!(
+                        "{:?}",
+                        real_arg::fields::<Vec<(Index, f64)>>(&value).expect("read")
+                    ),
+                    format!(
+                        "{:?}",
+                        value.extract::<Vec<(Index, f64)>>().expect("PyO3 reads it")
+                    ),
+                    "{expr}"
+                );
+            }
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    real_arg::fields::<Vec<(Index, f64)>>(&eval_in(&scope, "[(-1, 0.5)]"))
+                        .expect("a negative index is read, for the observable to refuse")
+                ),
+                "[(-1, 0.5)]"
+            );
+            let value = eval_in(&scope, "[(0, 1, False), (1, 0, 4)]");
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    real_arg::couplings::<Vec<(Index, Index, f64)>>(&value).expect("read")
+                ),
+                format!(
+                    "{:?}",
+                    value
+                        .extract::<Vec<(Index, Index, f64)>>()
+                        .expect("PyO3 reads it")
+                )
+            );
+            let value = eval_in(&scope, "[(True, 'Z0'), (-0.5, 'Z1')]");
+            let read: Vec<(f64, String)> = real_arg::terms::<Vec<(f64, Bound<'_, PyAny>)>>(&value)
+                .expect("read")
+                .into_iter()
+                .map(|(c, term)| (c, term.extract::<String>().expect("a str")))
+                .collect();
+            assert_eq!(
+                read,
+                value
+                    .extract::<Vec<(f64, String)>>()
+                    .expect("PyO3 reads it")
+            );
+        });
+    }
+
+    #[test]
+    fn a_named_reader_keeps_pyo3s_errors_for_what_is_not_complex() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let scope = reader_scope(py);
+            // Each shape error, and `float()`'s for a value that is not a
+            // number, is PyO3's own for the same type: same class, same
+            // message. Of two errors, the first in PyO3's order is raised.
+            macro_rules! same_as_pyo3 {
+                ($reader:ident, $ty:ty, [$($expr:expr),* $(,)?]) => {$(
+                    let value = eval_in(&scope, $expr);
+                    assert_eq!(
+                        error_of(py, real_arg::$reader::<$ty>(&value)),
+                        error_of(py, value.extract::<$ty>()),
+                        "{}", $expr
+                    );
+                )*};
+            }
+            same_as_pyo3!(learning_rate, f64, ["'x'", "None", "[0.5]", "(0.5,)"]);
+            same_as_pyo3!(mutation_factor, Option<f64>, ["'x'", "[0.5]"]);
+            same_as_pyo3!(
+                bounds,
+                (f64, f64),
+                [
+                    "[0, 1]",
+                    "(0,)",
+                    "(0, 1, 2)",
+                    "'ab'",
+                    "('a', 1)",
+                    "(0, 'b')",
+                    "None",
+                    "3.0"
+                ]
+            );
+            same_as_pyo3!(
+                params,
+                Vec<f64>,
+                [
+                    "'ab'",
+                    "3.0",
+                    "[1.0, 'x']",
+                    "None",
+                    "[None]",
+                    "[[1.0]]",
+                    "{'a': 1}"
+                ]
+            );
+            same_as_pyo3!(params, Option<Vec<f64>>, ["'ab'", "[1.0, 'x']"]);
+            same_as_pyo3!(
+                matrix,
+                Vec<Vec<f64>>,
+                [
+                    "[[1.0], 'ab']",
+                    "'ab'",
+                    "[1.0, 2.0]",
+                    "[[1.0, 'x'], [0.0, 1.0]]"
+                ]
+            );
+            same_as_pyo3!(
+                ranges,
+                Vec<(f64, f64)>,
+                [
+                    "[(0.0,)]",
+                    "[(0.0, 1.0), 'ab']",
+                    "[[0.0, 1.0]]",
+                    "[(0.0, 'x'), (0,)]"
+                ]
+            );
+            same_as_pyo3!(
+                linear,
+                Vec<(Index, f64)>,
+                [
+                    "[(0,)]",
+                    "[(0, 1.0, 2)]",
+                    "[('a', 1.0)]",
+                    "[('a', 1j)]",
+                    "[(0, 'x')]",
+                    "[(0, 'x'), (0,)]",
+                    "'ab'",
+                    "[0]",
+                    "3.0",
+                    "[(True, 1.0)]",
+                    "[(True, 1j)]",
+                ]
+            );
+            same_as_pyo3!(
+                quadratic,
+                Vec<(Index, Index, f64)>,
+                [
+                    "[(0, 1)]",
+                    "[(0, False, 1.0)]",
+                    "[(0, 1, 'x')]",
+                    "[(0, 'a', 1.0)]",
+                    "[(0, 1, 2.0, 3)]"
+                ]
+            );
+            same_as_pyo3!(
+                terms,
+                Vec<(f64, Bound<'_, PyAny>)>,
+                [
+                    "[(1.0,)]",
+                    "[(1.0, 'Z', 3)]",
+                    "'ab'",
+                    "[('x', 'Z')]",
+                    "[[1.0, 'Z']]",
+                    "[(None, 'Z')]"
+                ]
+            );
+        });
+    }
+
+    /// Contract C-11, **Builder integers**: an optimizer's setting out of its
+    /// type is a `polypus.ConfigurationError`, a circuit's or an observable's
+    /// integer a plain `ValueError`, both naming the argument and showing the
+    /// integer (an `__index__` object's by the integer it returns); `None`
+    /// stays `None` where the setting takes it.
+    #[test]
+    fn a_builder_integer_out_of_its_type_is_refused_by_name_with_its_class() {
+        Python::initialize();
+        Python::attach(|py| {
+            let eval = |source: &str| {
+                py.eval(&std::ffi::CString::new(source).unwrap(), None, None)
+                    .unwrap()
+            };
+            let as_u32 = |source: &str| eval(source).extract::<UnsignedArg<u32>>().unwrap();
+            let as_u64 = |source: &str| eval(source).extract::<UnsignedArg<u64>>().unwrap();
+            let as_usize = |source: &str| eval(source).extract::<UnsignedArg<usize>>().unwrap();
+            let configuration_error = crate::exceptions::configuration_error_type(py).unwrap();
+            let is_configuration_error =
+                |err: &PyErr| err.is_instance(py, configuration_error.as_any());
+            let message = |err: &PyErr| err.value(py).to_string();
+
+            // In range: the value, the whole of each type and `0` included.
+            let index_three = index_only("3");
+            for (source, value) in [("0", 0), ("2**32 - 1", u32::MAX), (index_three.as_str(), 3)] {
+                assert_eq!(
+                    setting("generations", &as_u32(source), u32::MAX).unwrap(),
+                    value
+                );
+            }
+            assert_eq!(
+                optional_setting("seed", Some(&as_u64("2**64 - 1")), u64::MAX).unwrap(),
+                Some(u64::MAX)
+            );
+            assert_eq!(
+                optional_setting::<u64>("seed", None, u64::MAX).unwrap(),
+                None
+            );
+            assert_eq!(
+                builder_integer("qubit", &as_usize(&index_three), usize::MAX).unwrap(),
+                3
+            );
+
+            // A setter assigns what fits and leaves the field as it was
+            // otherwise.
+            let mut generations = 7_u32;
+            assign(&mut generations, "generations", &as_u32("9")).unwrap();
+            assert_eq!(generations, 9);
+            let err = assign(&mut generations, "generations", &as_u32("-1")).unwrap_err();
+            assert!(is_configuration_error(&err), "{err}");
+            assert_eq!(generations, 9);
+            let mut seed = Some(7_u64);
+            assign_optional(&mut seed, "seed", None).unwrap();
+            assert_eq!(seed, None);
+            assign_optional(&mut seed, "seed", Some(&as_u64("5"))).unwrap();
+            assert_eq!(seed, Some(5));
+            let err = assign_optional(&mut seed, "seed", Some(&as_u64("2**64"))).unwrap_err();
+            assert!(is_configuration_error(&err), "{err}");
+            assert_eq!(seed, Some(5));
+
+            // An optimizer's setting: `polypus.ConfigurationError`.
+            let index_minus_one = index_only("-1");
+            for (source, text) in [
+                ("-1", "generations must be an integer >= 0, got -1"),
+                (
+                    index_minus_one.as_str(),
+                    "generations must be an integer >= 0, got -1",
+                ),
+                (
+                    "2**32",
+                    "generations must be at most 4294967295, got 4294967296",
+                ),
+            ] {
+                let err = setting("generations", &as_u32(source), u32::MAX).unwrap_err();
+                assert!(is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
+            for (source, text) in [
+                ("-1", "seed must be an integer >= 0 or None, got -1"),
+                (
+                    "2**64",
+                    "seed must be at most 18446744073709551615, got 18446744073709551616",
+                ),
+            ] {
+                let err = optional_setting("seed", Some(&as_u64(source)), u64::MAX).unwrap_err();
+                assert!(is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
+
+            // A circuit's or an observable's integer: a plain `ValueError`.
+            for (source, text) in [
+                ("-1", "qubit must be an integer >= 0, got -1"),
+                (
+                    index_minus_one.as_str(),
+                    "qubit must be an integer >= 0, got -1",
+                ),
+                (
+                    "2**64",
+                    "qubit must be at most 18446744073709551615, got 18446744073709551616",
+                ),
+            ] {
+                let err = builder_integer("qubit", &as_usize(source), usize::MAX).unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py), "{source}: {err}");
+                assert!(!is_configuration_error(&err), "{source}: {err}");
+                assert_eq!(message(&err), text, "{source}");
+            }
         });
     }
 }
