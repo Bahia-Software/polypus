@@ -190,13 +190,9 @@ result = polypus.train(
     qaoa,
     polypus.DE(generations=100, population_size=50, seed=42),
     shots=1024,
-    n_qpus=1,
-    dimensions=2,
     expectation_function=cut,
     infrastructure="local",
     backend="polypus",
-    nodes=1,
-    cores_per_qpu=1,
     id="maxcut",
 )
 result.best_params, result.best_fitness

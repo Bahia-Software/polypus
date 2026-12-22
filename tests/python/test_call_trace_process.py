@@ -164,7 +164,7 @@ def test_env_mode_writes_one_file_per_run(tmp_path):
             """
         first = train(method("spsa"), id="envrun")
         second = train(method("spsa"), id="envrun")
-        third = polypus.run_quantum_circuit(polypus.Circuit(1).h(0).measure_all(), 10, "local", backend="polypus", seed=1)
+        third = polypus.run_quantum_circuit(polypus.Circuit(1).h(0).measure_all(), shots=10, infrastructure="local", backend="polypus", seed=1)
         print(json.dumps({"pid": os.getpid(), "ids": [first.id, second.id, third.id]}))
         """,
             tmp_path,
@@ -197,7 +197,7 @@ def test_a_file_named_after_the_pid_alone_does_not_stop_the_trace(tmp_path):
         planted = os.path.join(os.environ["POLYPUS_CALL_TRACE"], f"run-{os.getpid()}-0.jsonl")
         with open(planted, "x", encoding="utf-8") as file:
             file.write("planted\\n")
-        result = polypus.run_quantum_circuit(polypus.Circuit(1).h(0).measure_all(), 8, "local", backend="polypus", seed=1)
+        result = polypus.run_quantum_circuit(polypus.Circuit(1).h(0).measure_all(), shots=8, infrastructure="local", backend="polypus", seed=1)
         print(json.dumps({"pid": os.getpid(), "id": result.id}))
         """,
             tmp_path,
@@ -229,7 +229,7 @@ def test_runs_with_the_same_pid_and_count_get_different_names(tmp_path):
         out = _ok(
             _child(
                 """
-            result = polypus.run_quantum_circuit(polypus.Circuit(1).h(0).measure_all(), 8, "local", backend="polypus", seed=1)
+            result = polypus.run_quantum_circuit(polypus.Circuit(1).h(0).measure_all(), shots=8, infrastructure="local", backend="polypus", seed=1)
             print(json.dumps({"pid": os.getpid(), "id": result.id}))
             """,
                 tmp_path,
@@ -413,7 +413,7 @@ def test_trace_contains_only_schema_fields(tmp_path):
         _child(
             """
         train(method("spsa"), initial_point=[0.1234567891, -0.9876543219], final_shots=128)
-        polypus.run_quantum_circuit(polypus.Circuit(2).h(0).cx(0, 1).measure_all(), 64, "local", n_qpus=2, backend="polypus", seed=3)
+        polypus.run_quantum_circuit(polypus.Circuit(2).h(0).cx(0, 1).measure_all(), shots=64, infrastructure="local", n_qpus=2, backend="polypus", seed=3)
         """,
             tmp_path,
             POLYPUS_CALL_TRACE=str(traces),
