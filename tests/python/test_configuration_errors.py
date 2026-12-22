@@ -11,6 +11,7 @@ is also a ``ValueError``.
 """
 
 import functools
+import re
 
 import pytest
 
@@ -94,6 +95,42 @@ class TestNoAllocationForAnInvalidConfiguration:
         fake = FakeCunqa().install(monkeypatch)
         with pytest.raises(polypus.ConfigurationError, match="population_size"):
             ENTRY_POINTS[entry_point](method=polypus.DE(population_size=3))
+        assert fake.calls == []
+
+    @pytest.mark.parametrize(
+        ("method", "match"),
+        [
+            pytest.param(
+                lambda: polypus.PSO(bounds=(-1.7e308, 1.7e308)),
+                "upper - lower must be finite",
+                id="pso-width",
+            ),
+            pytest.param(
+                lambda: polypus.Adam(bounds=(-1.7e308, 1.7e308)),
+                "upper - lower must be finite",
+                id="adam-width",
+            ),
+            pytest.param(
+                lambda: polypus.QNG(lambda theta, a: 1.0, bounds=(-1.7e308, 1.7e308)),
+                "upper - lower must be finite",
+                id="qng-width",
+            ),
+            pytest.param(
+                lambda: polypus.PSO(bounds=(0.0, 1e-323)),
+                re.escape("(upper - lower) * 0.1 must be > 0"),
+                id="pso-velocity",
+            ),
+        ],
+    )
+    def test_bounds_that_cannot_be_sampled_request_nothing(
+        self, monkeypatch, entry_point, method, match
+    ):
+        # Finite and ordered, but the width overflows or, for PSO, a tenth of
+        # it rounds to 0: the sampler used to panic once the backend existed
+        # (#736).
+        fake = FakeCunqa().install(monkeypatch)
+        with pytest.raises(polypus.ConfigurationError, match=match):
+            ENTRY_POINTS[entry_point](method=method())
         assert fake.calls == []
 
     def test_an_invalid_observable_requests_nothing(self, monkeypatch, entry_point):

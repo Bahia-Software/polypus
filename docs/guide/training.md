@@ -223,7 +223,7 @@ Any other `rule` raises `ValueError`.
 | `learning_rate` | Step size, finite and `> 0`. The default `0.1` is sized for rotation angles in radians rather than network weights, so it is larger than deep learning's usual `0.001`. With `"momentum"`, tune it to the scale of the cost |
 | `beta1`, `beta2` | Decay of the running averages of the gradient and of its square, in `[0, 1)`. With `"momentum"`, `beta1` is the momentum and `beta2` is unused |
 | `epsilon` | Added to the denominator for numerical stability, finite and `> 0`. Unused by `"momentum"` |
-| `bounds` | Range the initial parameters are drawn from, finite with `lower < upper`. The run itself is not confined to it, and the parameters are not wrapped into `[0, 2π)` |
+| `bounds` | Range the initial parameters are drawn from, finite with `lower < upper` and a finite width `upper - lower`. The run itself is not confined to it, and the parameters are not wrapped into `[0, 2π)` |
 | `tolerance`, `patience` | The run ends when its best fitness improves by less than `tolerance` over its last `patience` iterations, as with DE. `patience` is at least 1 |
 | `finite_difference_step` | Step of the central difference, in radians, finite and `> 0` |
 | `rule` | `"adam"` or `"momentum"`, above |

@@ -303,6 +303,42 @@ fn empty_or_non_finite_bounds_are_rejected() {
 }
 
 #[test]
+fn bounds_whose_width_overflows_are_rejected() {
+    // Finite and ordered, but `ub - lb` is not finite: the draw of θ panicked
+    // with `NonFinite`.
+    let err = rejected(|a| a.bounds = (-1.7e308, 1.7e308));
+    assert!(
+        matches!(
+            err,
+            OptimizerError::InvalidConfig {
+                parameter: "bounds",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "invalid bounds: upper - lower must be finite, got [-1.7e308, 1.7e308]"
+    );
+}
+
+#[test]
+fn wide_or_narrow_bounds_with_a_finite_width_run() {
+    // Adam has no velocity range: the narrowest interval is drawn from too.
+    for bounds in [(-8e307, 8e307), (0.0, 5e-324)] {
+        let (mut args, _, gradient) = bowl_args(0);
+        args.bounds = bounds;
+        args.max_iters = 3;
+        let outcome = AlgorithmAdam
+            .optimize(args)
+            .unwrap_or_else(|e| panic!("{bounds:?} must run, got {e}"));
+        assert_eq!(outcome.iterations_run, 3, "{bounds:?}");
+        assert_eq!(gradient.calls(), 3, "{bounds:?}");
+    }
+}
+
+#[test]
 fn a_gradient_of_the_wrong_length_is_an_error() {
     let oracle = Recorder::new(bowl);
     let short = ExactGradient::new(|x| bowl_gradient(x)[..2].to_vec());

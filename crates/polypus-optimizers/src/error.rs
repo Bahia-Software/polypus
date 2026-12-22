@@ -95,7 +95,9 @@ pub enum OptimizerError {
     /// report `-inf`), `finite_difference_step` (must be finite and `> 0`),
     /// `tikhonov_reg` (must be finite and `>= 0`) or `learning_rate` (must be
     /// finite); or PSO's `population_size` (≥ 1; an empty swarm has no particle
-    /// to evaluate); or CMA-ES's `dimensions` (≥ 1), `generations` (≥ 1),
+    /// to evaluate); or PSO's, QNG's and Adam's `bounds` (a finite width
+    /// `ub - lb`, and for PSO a velocity range `(ub - lb) * 0.1` that is
+    /// `> 0`); or CMA-ES's `dimensions` (≥ 1), `generations` (≥ 1),
     /// `sigma0` (finite, in `(0, 2π]`), `population_size` (≥ 2 when given) or
     /// `restarts` (the largest population must fit in a `u32`); or Adam's
     /// `max_iters` (≥ 1), `dimensions` (≥ 1), `learning_rate` (finite, `> 0`),
@@ -114,8 +116,10 @@ pub enum OptimizerError {
     /// before any oracle call.
     /// Detected before any RNG draw or oracle call, so a bad config maps to a
     /// `PyValueError` at the seam rather than producing a `NaN`/`inf` result.
-    /// (Empty or non-finite `bounds` keep their own
-    /// [`InvalidBounds`](OptimizerError::InvalidBounds) variant.)
+    /// (Empty `bounds`, or `bounds` with a non-finite end, keep their own
+    /// [`InvalidBounds`](OptimizerError::InvalidBounds) variant; finite,
+    /// ordered `bounds` that cannot be sampled are `InvalidConfig` for
+    /// `bounds`, as above.)
     InvalidConfig {
         /// The offending parameter's name.
         parameter: &'static str,

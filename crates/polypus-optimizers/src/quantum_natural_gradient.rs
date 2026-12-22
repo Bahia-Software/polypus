@@ -5,7 +5,7 @@ use crate::objective::{EvaluationOracle, VarianceOracle};
 use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
-use crate::util::{check_initial_point, check_oracle_len};
+use crate::util::{check_initial_point, check_oracle_len, check_scalar_bounds};
 use rand::{Rng, RngExt};
 
 /// Quantum Natural Gradient optimizer.
@@ -22,7 +22,9 @@ pub struct AlgorithmQNG;
 ///
 /// # Preconditions
 ///
-/// `bounds` must be a non-empty interval (`lb < ub`); the initial `θ` is drawn
+/// `bounds` must be a non-empty interval with finite ends (`lb < ub`, else
+/// [`OptimizerError::InvalidBounds`]) and a finite width `ub - lb`
+/// ([`OptimizerError::InvalidConfig`] for `bounds`); the initial `θ` is drawn
 /// uniformly from it. `initial_point`, when given, holds `dimensions` finite
 /// values.
 pub struct AlgorithmQNGArgs {
@@ -131,9 +133,10 @@ impl AlgorithmQNG {
     /// Check the preconditions of [`AlgorithmQNGArgs`] that
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: `max_iters`,
-    /// `finite_difference_step`, `tikhonov_reg`, `learning_rate`, `bounds`,
-    /// then `initial_point` (`dimensions` finite values, inside `bounds` or
-    /// not). `train` and `qml.train` call it before any backend exists.
+    /// `finite_difference_step`, `tikhonov_reg`, `learning_rate`, `bounds`
+    /// (finite ends with `lb < ub`, then a finite width), then `initial_point`
+    /// (`dimensions` finite values, inside `bounds` or not). `train` and
+    /// `qml.train` call it before any backend exists.
     pub fn check_preconditions(
         max_iters: u32,
         learning_rate: f64,
@@ -172,15 +175,10 @@ impl AlgorithmQNG {
             });
         }
 
-        let (lb, ub) = bounds;
-        // θ is drawn from the half-open interval [lb, ub); reject an empty or
-        // unbounded interval before the sampler sees it. `lb >= ub` covers the
-        // empty case; the finiteness checks reject `NaN` (which fails every
-        // comparison) and an infinite bound (which would make `random_range` draw
-        // from an unbounded interval — a panic in the `Uniform` sampler).
-        if !lb.is_finite() || !ub.is_finite() || lb >= ub {
-            return Err(OptimizerError::InvalidBounds { lb, ub });
-        }
+        // θ is drawn from the half-open interval [lb, ub), which must be
+        // non-empty, with finite ends and a finite width, or the `Uniform`
+        // sampler panics.
+        check_scalar_bounds(bounds.0, bounds.1)?;
         // The bounds only shape the random draw, so the point may lie outside.
         check_initial_point(initial_point, dimensions as usize, None)
     }

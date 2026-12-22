@@ -1314,6 +1314,24 @@ mod tests {
                 Box::new(move || qng(1, (-PI, PI))),
                 outside.clone(),
             ),
+            // No point for the `bounds` that cannot be sampled either: with a
+            // bad one, both would agree on its error even if neither checked
+            // them, and dispatch would never reach the draw that panics.
+            (
+                "PSO, width overflows",
+                Box::new(move || pso((-1.7e308, 1.7e308))),
+                None,
+            ),
+            (
+                "PSO, no velocity range",
+                Box::new(move || pso((0.0, 1e-323))),
+                None,
+            ),
+            (
+                "QNG, width overflows",
+                Box::new(move || qng(1, (-1.7e308, 1.7e308))),
+                None,
+            ),
             (
                 "CMA-ES, sigma0 0",
                 Box::new(move || cmaes(0.0)),
@@ -1334,14 +1352,14 @@ mod tests {
                 short.clone(),
             ),
         ];
-        let adam = |finite_difference_step, learning_rate| {
+        let adam = |finite_difference_step, learning_rate, bounds| {
             Method::Adam(AdamConfig {
                 max_iters: 2,
                 learning_rate,
                 beta1: 0.9,
                 beta2: 0.999,
                 epsilon: 1e-8,
-                bounds: (-PI, PI),
+                bounds,
                 tolerance: 0.0,
                 patience: 10,
                 finite_difference_step,
@@ -1351,17 +1369,17 @@ mod tests {
         let adam_cases: Vec<Case> = vec![
             (
                 "Adam, step 0",
-                Box::new(move || adam(0.0, 0.0)),
+                Box::new(move || adam(0.0, 0.0, (-PI, PI))),
                 short.clone(),
             ),
             (
                 "Adam, rate 0",
-                Box::new(move || adam(0.1, 0.0)),
+                Box::new(move || adam(0.1, 0.0, (-PI, PI))),
                 short.clone(),
             ),
             (
                 "Adam, patience 0",
-                Box::new(move || match adam(0.1, 0.05) {
+                Box::new(move || match adam(0.1, 0.05, (-PI, PI)) {
                     Method::Adam(cfg) => Method::Adam(AdamConfig { patience: 0, ..cfg }),
                     other => other,
                 }),
@@ -1369,13 +1387,18 @@ mod tests {
             ),
             (
                 "Adam, short point",
-                Box::new(move || adam(0.1, 0.05)),
+                Box::new(move || adam(0.1, 0.05, (-PI, PI))),
                 short.clone(),
             ),
             (
                 "Adam, point outside",
-                Box::new(move || adam(0.1, 0.05)),
+                Box::new(move || adam(0.1, 0.05, (-PI, PI))),
                 outside.clone(),
+            ),
+            (
+                "Adam, width overflows",
+                Box::new(move || adam(0.1, 0.05, (-1.7e308, 1.7e308))),
+                None,
             ),
         ];
         cases.extend(adam_cases);
