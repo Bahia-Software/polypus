@@ -90,6 +90,17 @@ pub trait Transpiler: Send + Sync {
     fn is_identity(&self) -> bool {
         false
     }
+
+    /// Whether [`transpile`](Self::transpile) keeps the dynamic instructions of
+    /// a dynamic circuit (`Measure` mid-circuit, `Reset`, `IfBit`; see
+    /// [`ConcreteCircuit::is_dynamic`] and `docs/adr/0011-dynamic-circuits.md`)
+    /// in place: never drops, reorders or no-ops one, and never moves a gate
+    /// out of an `IfBit`. A backend hands a dynamic circuit only to a
+    /// transpiler that says so, and otherwise fails before calling it. Default
+    /// `false` (conservative, like [`is_identity`](Self::is_identity)).
+    fn preserves_dynamic_instructions(&self) -> bool {
+        false
+    }
 }
 
 /// No-op transpiler: returns the circuit unchanged, ignoring `opts`.
@@ -107,6 +118,11 @@ impl Transpiler for IdentityTranspiler {
 
     #[inline]
     fn is_identity(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn preserves_dynamic_instructions(&self) -> bool {
         true
     }
 }
@@ -238,5 +254,24 @@ mod tests {
 
         assert!(IdentityTranspiler.is_identity());
         assert!(!DefaultingPassthrough.is_identity());
+    }
+
+    /// Only the identity keeps dynamic instructions by default: a custom
+    /// strategy must opt in before a backend hands it a dynamic circuit.
+    #[test]
+    fn preserves_dynamic_instructions_is_opt_in() {
+        struct DefaultingPassthrough;
+        impl Transpiler for DefaultingPassthrough {
+            fn transpile(
+                &self,
+                circuit: &ConcreteCircuit,
+                _opts: &TranspileOptions,
+            ) -> ConcreteCircuit {
+                circuit.clone()
+            }
+        }
+
+        assert!(IdentityTranspiler.preserves_dynamic_instructions());
+        assert!(!DefaultingPassthrough.preserves_dynamic_instructions());
     }
 }

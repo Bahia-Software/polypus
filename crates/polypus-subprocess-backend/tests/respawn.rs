@@ -7,7 +7,7 @@ mod common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use polypus_backend::{stream_seed, BackendError, OptLevel, QuantumBackend, RunParams};
 use polypus_subprocess_backend::SubprocessBackend;
@@ -66,6 +66,30 @@ fn is_dead(pid: u32) -> bool {
     }
 }
 
+/// The pids the workers wrote to `log` (`WORKER_PID_LOG`), once there are `n` of
+/// them; fails after 20 s. A line still being written is not read.
+#[cfg(target_os = "linux")]
+fn wait_for_pids(log: &Marker, n: usize) -> Vec<u32> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&log.0).unwrap_or_default();
+        let complete = &text[..text.rfind('\n').map_or(0, |end| end + 1)];
+        let pids: Vec<u32> = complete
+            .lines()
+            .map(|line| line.parse().expect("a pid per line"))
+            .collect();
+        if pids.len() >= n {
+            return pids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} of {n} workers started: {pids:?}",
+            pids.len()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Spawn the reference worker with `env`, run once expecting `Unresponsive`, then
 /// run again and expect counts from a worker with another pid.
 fn fails_once_then_runs_on_a_new_worker(env_key: &str, tag: &str, timeout_ms: u64) {
@@ -88,6 +112,12 @@ fn fails_once_then_runs_on_a_new_worker(env_key: &str, tag: &str, timeout_ms: u6
     assert!(
         matches!(err, BackendError::Unresponsive(_)),
         "expected Unresponsive, got {err:?}"
+    );
+    // The dead worker may already be reaped and its pid reused: none is held.
+    assert_eq!(
+        backend.worker_pid(),
+        0,
+        "the dead worker's pid is still held"
     );
 
     let counts = backend
@@ -273,6 +303,12 @@ fn a_cancel_while_a_replacement_starts_aborts_the_call() {
     let runner = Arc::clone(&backend);
     let call = std::thread::spawn(move || runner.run_circuits(&[common::native(2)], &params()));
     std::thread::sleep(Duration::from_millis(500));
+    // No live worker meanwhile, so the cancel signals no process.
+    assert_eq!(
+        backend.worker_pid(),
+        0,
+        "a pid is held while the replacement starts"
+    );
     backend.cancel();
     let err = call
         .join()
@@ -282,6 +318,102 @@ fn a_cancel_while_a_replacement_starts_aborts_the_call() {
         matches!(err, BackendError::Aborted(_)),
         "expected Aborted, got {err:?}"
     );
+    backend.close();
+}
+
+#[test]
+fn a_cancel_with_no_live_worker_signals_nothing() {
+    let Some(python) = common::resolve_python() else {
+        eprintln!("skipping: no Python interpreter found (set POLYPUS_BRIDGE_PYTHON)");
+        return;
+    };
+    let once = Marker::new("idle-cancel-crash");
+    let backend = SubprocessBackend::spawn(common::config(
+        &python,
+        30_000,
+        &[("WORKER_CRASH_ONCE_FILE", once.path())],
+    ))
+    .expect("worker spawns and handshakes");
+    let first_pid = backend.worker_pid();
+    backend
+        .run_circuits(&[common::native(2)], &params())
+        .expect_err("the first call crashes the worker");
+    assert_eq!(backend.worker_pid(), 0);
+    // A late cancel of the crashed call. Signalling pid 0 would be `kill(0, SIGINT)`,
+    // which interrupts this whole process group, the test included.
+    backend.cancel();
+    backend
+        .run_circuits(&[common::native(2)], &params())
+        .expect("the next call clears the cancel and runs on a replacement");
+    assert_ne!(backend.worker_pid(), first_pid);
+    backend.close();
+}
+
+/// Two calls that find the worker dead each start a replacement: one takes its
+/// place, and the other, the spare, is torn down before its call goes on to run
+/// on the one kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_calls_replacing_a_dead_worker_at_once_keep_one_replacement() {
+    let Some(python) = common::resolve_python() else {
+        eprintln!("skipping: no Python interpreter found (set POLYPUS_BRIDGE_PYTHON)");
+        return;
+    };
+    let once = Marker::new("race-crash");
+    let gate = Marker::new("race-gate");
+    let log = Marker::new("race-pids");
+    let backend = Arc::new(
+        SubprocessBackend::spawn(common::config(
+            &python,
+            30_000,
+            &[
+                ("WORKER_CRASH_ONCE_FILE", once.path()),
+                ("WORKER_START_GATE_FILE", gate.path()),
+                ("WORKER_PID_LOG", log.path()),
+            ],
+        ))
+        .expect("worker spawns and handshakes"),
+    );
+    let first_pid = backend.worker_pid();
+    backend
+        .run_circuits(&[common::native(2)], &params())
+        .expect_err("the first call crashes the worker");
+
+    // The replacements wait at the gate until both have started, so neither call
+    // can take the slot before the other has found the worker dead.
+    gate.create();
+    let calls: Vec<_> = (0..2)
+        .map(|_| {
+            let runner = Arc::clone(&backend);
+            std::thread::spawn(move || runner.run_circuits(&[common::native(2)], &params()))
+        })
+        .collect();
+    let started = wait_for_pids(&log, 3);
+    gate.remove();
+    for call in calls {
+        call.join()
+            .expect("the call does not panic")
+            .expect("both calls run");
+    }
+
+    assert_eq!(started[0], first_pid);
+    let kept = backend.worker_pid();
+    assert!(
+        started[1..].contains(&kept),
+        "the worker in use, {kept}, is neither replacement: {started:?}"
+    );
+    let spare = if started[1] == kept {
+        started[2]
+    } else {
+        started[1]
+    };
+    assert!(is_dead(spare), "the spare worker {spare} outlived its call");
+    // One replacement only: a further call runs on it and starts no other worker.
+    backend
+        .run_circuits(&[common::native(1)], &params())
+        .expect("the replacement keeps running calls");
+    assert_eq!(backend.worker_pid(), kept);
+    assert_eq!(wait_for_pids(&log, 3).len(), 3, "a further worker started");
     backend.close();
 }
 

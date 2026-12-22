@@ -47,13 +47,14 @@ pub enum SimError {
     /// A gate angle resolved to a non-finite value (`NaN` or infinity), which
     /// would corrupt the statevector.
     NonFiniteAmplitude,
-    /// A gate acts on a qubit that was already measured, violating the
-    /// terminal-measurement model (contract C-4). This can only happen for a
-    /// manually assembled circuit; the builder and QASM importer reject it at
-    /// construction time.
-    GateAfterMeasure {
-        /// The qubit that was operated on after being measured.
-        qubit: usize,
+    /// The circuit is dynamic (a reset, an `IfBit`, or a gate after a
+    /// measurement of one of its qubits; see
+    /// [`polypus_circuit::is_dynamic`] and `docs/adr/0011-dynamic-circuits.md`),
+    /// and the operation needs one final state. Rejected before any
+    /// allocation.
+    DynamicCircuit {
+        /// The operation that refused the circuit.
+        operation: &'static str,
     },
     /// A gate references a qubit index outside the circuit's register
     /// (`qubit >= num_qubits`). The fluent builder rejects this at construction,
@@ -174,9 +175,9 @@ impl fmt::Display for SimError {
             SimError::NonFiniteAmplitude => {
                 write!(f, "a gate angle resolved to a non-finite value (NaN or infinity)")
             }
-            SimError::GateAfterMeasure { qubit } => write!(
+            SimError::DynamicCircuit { operation } => write!(
                 f,
-                "gate acts on qubit {qubit} after it was measured; Polypus circuits use terminal measurement (contract C-4)"
+                "{operation} does not support dynamic circuits (a mid-circuit measurement, reset or IfBit); see docs/adr/0011-dynamic-circuits.md"
             ),
             SimError::QubitIndexOutOfRange { qubit, num_qubits } => write!(
                 f,

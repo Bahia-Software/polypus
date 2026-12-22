@@ -78,6 +78,7 @@ mod adjoint;
 // and only compiled — when the `parallel` feature provides a path to calibrate.
 #[cfg(feature = "parallel")]
 mod calibration;
+mod dynamic;
 mod error;
 mod gates;
 mod kernels;
@@ -91,6 +92,7 @@ pub use calibration::{
     calibrate_and_cache, calibrate_parallel_threshold, resolved_fallback_reason,
     CalibrationOutcome, CalibrationResult, FallbackReason,
 };
+pub use dynamic::engine::{live_statevectors, statevectors_per_circuit};
 pub use error::SimError;
 /// Re-exported from `polypus-circuit`, where the workspace's generator is
 /// defined: the shot sampler's stream ([`Statevector::sample`]).
@@ -98,7 +100,7 @@ pub use polypus_circuit::rng::SplitMix64;
 /// Re-exported from `polypus-circuit`, where gates and their angles are
 /// defined: the argument of [`StatevectorSimulator::adjoint_gradient`].
 pub use polypus_circuit::AngleRef;
-pub use simulator::{sample_projected, Simulator, StatevectorSimulator};
+pub use simulator::{reject_dynamic, sample_projected, Simulator, StatevectorSimulator};
 pub use statevector::Statevector;
 
 /// Maximum number of qubits the statevector backend will allocate: its

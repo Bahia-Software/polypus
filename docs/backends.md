@@ -181,13 +181,17 @@ widest circuit), override `capabilities_for` instead and leave `capabilities()`
 alone — it is a frozen seam paired against planners up front.
 
 The built-in native and local backends do exactly that with
-`max_statevector_concurrency(widest_qubits, threads)` / `wave_concurrency`, which
-read the **active memory budget**: `POLYPUS_MEM_BUDGET` when valid (a byte count
+`max_statevector_concurrency(widest_qubits, threads, statevectors_per_circuit)` /
+`wave_concurrency`, which read the **active memory budget**: `POLYPUS_MEM_BUDGET` when valid (a byte count
 with an optional base-1024 `K`/`M`/`G`/`T` suffix — `32G`, `512M`), else the
 detected `MemAvailable`/cgroup limit minus a reserve, else a 16 GiB fallback
 (`mem_budget::active_budget()` reports the value and its `BudgetSource`). The cap
 throttles only; refusing a statevector that cannot fit even alone is
-`check_statevector_fits` (see `InsufficientMemory` above). Who refuses what, among
+`check_statevector_fits` (see `InsufficientMemory` above). `statevectors_per_circuit`
+is 1 for a terminal circuit; a dynamic one (ADR 0011) holds up to
+`polypus_sim::statevectors_per_circuit` statevectors, and when they do not fit the
+native backend recomputes branches instead of refusing, with the same counts. Who
+refuses what, among
 the built-in backends: native, `polypus.statevector` and Aer with
 `sim_method="statevector"` refuse in Rust on the `16 · 2^n` model; Aer with any
 other method receives the known budget as `max_memory_mb` and refuses by itself
@@ -582,7 +586,9 @@ working directory at that moment. A call that fails as `Unresponsive` takes no
 seed index, so the next call gets the index it had (contract C-7). A cancel that
 arrives while the replacement starts aborts the call, and a closed backend starts
 no worker (its calls fail with "the backend is closed").
-`SubprocessBackend::worker_pid` returns the current worker's pid.
+`SubprocessBackend::worker_pid` returns the current worker's pid, or `0` from the
+moment the bridge finds the worker dead until a replacement takes its place; a
+cancel in that time signals no process.
 
 ### Retrying a call that stopped responding
 
@@ -872,9 +878,10 @@ CUNQA 3.0.0 family with `tests/python/test_cunqa_real.py`.
 
 ### Which backend can run a circuit: `polypus.backend_compatibility`
 
-The native backend runs terminal-measurement circuits only (contract C-4,
-[ADR 0001](adr/0001-terminal-measurements.md)); Aer also runs dynamic ones (`reset`,
-mid-circuit measurement, `if`), and only Aer runs a Qiskit `QuantumCircuit`. Aer does
+The native backend runs a dynamic `polypus.Circuit` (a mid-circuit measurement, a
+`reset` or an `if_bit`; contract C-4, [ADR 0011](adr/0011-dynamic-circuits.md)), but
+not yet the same program as OpenQASM 2.0 text; Aer runs dynamic Qiskit circuits, and
+only Aer runs a Qiskit `QuantumCircuit`. Aer does
 not unroll instructions outside its basis (`ch`, `u0`, `rccx`, declared gates, …), but
 the local backend lowers them with `qiskit.transpile` before running, so they are
 not a reason to prefer one backend. `polypus.backend_compatibility`
@@ -889,15 +896,16 @@ include "qelib1.inc";
 qreg q[1];
 creg c[1];
 x q[0];
-reset q[0];
+measure q[0] -> c[0];
+if (c == 0) x q[0];
 measure q[0] -> c[0];
 """
 report = polypus.backend_compatibility(qasm)
 # {"aer": [],
-#  "polypus": ["native backend could not parse OpenQASM 2.0: ... 'reset' is not supported ..."],
-#  "cunqa": [],  # with CUNQA installed
+#  "polypus": ["native backend could not parse OpenQASM 2.0: ... only `== 1` is supported ..."],
+#  "cunqa": ['infrastructure="cunqa" does not run dynamic circuits ...'],
 #  "qmio": ["the 'qmio' infrastructure requires compiling polypus with --features qmio",
-#           "could not build a circuit for QMIO: ... 'reset' is not supported ..."]}
+#           "could not build a circuit for QMIO: QMIO runs terminal circuits only ..."]}
 backend = "polypus" if not report["polypus"] else "aer"
 result = polypus.run_quantum_circuit(
     qasm, shots=1000, infrastructure="local", backend=backend
@@ -926,22 +934,25 @@ the same in the check and the run. A circuit with free parameters, a `polypus.Ci
 or a Qiskit `QuantumCircuit`, is rejected by the run with a `ValueError` ("unbound
 parameters") before any backend sees it, and every entry gives that message first.
 
-The CUNQA entry (issue #254) follows the CUNQA path up to the point where it would send
-the circuit: the seal prepares it as a run does (parsed, lowered into what CUNQA
+The CUNQA entry (issue #254) rejects a dynamic circuit, in any form, with the
+`polypus.CunqaError` message its entry points raise before `qraise`: CUNQA's dynamic
+executor drops conditions and resets without an error (ADR 0011), so the CUNQA path
+refuses them until its opt-in real test passes. Otherwise it follows the CUNQA path up
+to the point where it would send the circuit: the seal prepares it as a run does (parsed, lowered into what CUNQA
 converts, read out in full when it measures nothing) and hands it to CUNQA's own
 converter (`cunqa.circuit.ir.to_ir`, CUNQA 3.x), as CUNQA's `run` does first, so a
-rejection is the error the run would raise: CUNQA 3.0.0 takes an `if` only with
-condition value 1 and no `else`, for instance. If CUNQA cannot be imported (it is a
+rejection is the error the run would raise. If CUNQA cannot be imported (it is a
 site-installed dependency, see `POLYPUS_CUNQA_PATH`), that is the reason. No QPU is
 raised, so a QPU's size is not checked.
 
 The QMIO entry reports what the QMIO path refuses before it sends a program: every
 circuit in a build without the `qmio` feature (the default wheel), a Qiskit
-`QuantumCircuit`, and a program that cannot be built as a terminal-measurement circuit
-(`reset`, `if`, a gate after a measurement, a syntax error), with the message the QIR
-program formats raise. QMIO targets the QIR Base Profile (ADR 0001); the default
-OpenQASM format forwards OpenQASM text as it is, so with it such a program reaches
-QMIO's compiler without this check.
+`QuantumCircuit`, a dynamic circuit (a `polypus.Circuit`, or a program with `reset`,
+`if` or a gate after a measurement), and a program that does not parse. QMIO targets
+the QIR Base Profile, so every program format refuses a dynamic circuit before it is
+sent, with the same message as this entry. The default OpenQASM format forwards other
+OpenQASM text as it is, so a program with a syntax error reaches QMIO's compiler
+without this check.
 
 The check runs and connects to nothing. By default it is **structural**, so an accepted
 circuit can still fail for lack of resources. With `resources=True`, a circuit the

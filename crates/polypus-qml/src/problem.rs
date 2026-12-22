@@ -2455,6 +2455,21 @@ mod tests {
         use std::collections::BTreeSet;
         use GateInstruction as G;
         let mut seen = [false; GateInstruction::KINDS];
+        // The dynamic kinds (ADR 0011) stay unclassified, so `untie` rejects
+        // them: a QML problem never runs a dynamic circuit.
+        for gate in [
+            G::Reset(0),
+            G::IfBit {
+                cbit: 0,
+                gate: Box::new(G::Rx {
+                    qubit: 0,
+                    theta: GateParam::Param(0),
+                }),
+            },
+        ] {
+            seen[gate.kind_index()] = true;
+            assert!(matches!(classify(&gate), GateClass::Unknown), "{gate:?}");
+        }
         let mut by_class: HashMap<&'static str, BTreeSet<usize>> = HashMap::new();
         for gate in one_instruction_of_every_kind() {
             seen[gate.kind_index()] = true;

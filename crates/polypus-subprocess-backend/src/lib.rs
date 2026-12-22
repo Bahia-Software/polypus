@@ -716,7 +716,10 @@ pub struct SubprocessBackend {
     /// single worker services one call at a time.
     slot: Mutex<Slot>,
     /// The current worker's PID, copied out so [`cancel`](Self::cancel) can signal
-    /// it **without taking the pipe lock** (which an in-flight call holds).
+    /// it **without taking the pipe lock** (which an in-flight call holds). `0`
+    /// from the moment the bridge finds the worker dead until a replacement takes
+    /// its place: a dead worker may already be reaped, and the kernel is then free
+    /// to give its pid to another process. Only written under the slot lock.
     pid: AtomicU32,
     /// Whether a cancellation signal was already sent (so a repeated `cancel` is a
     /// no-op rather than a second SIGINT).
@@ -769,7 +772,8 @@ impl SubprocessBackend {
     }
 
     /// The pid of the current worker process: another one once a dead worker has
-    /// been replaced.
+    /// been replaced, and `0` while there is none (the bridge has found the worker
+    /// dead and not yet replaced it).
     pub fn worker_pid(&self) -> u32 {
         self.pid.load(Ordering::SeqCst)
     }
@@ -820,6 +824,9 @@ impl SubprocessBackend {
                 if !slot.worker.dead && !slot.worker.exited_while_idle() {
                     return Ok(slot);
                 }
+                // Under the lock, so it cannot overwrite the pid of a replacement
+                // another call has just stored.
+                self.pid.store(0, Ordering::SeqCst);
             }
             let fresh =
                 Worker::start(&self.config, self.expected_parent).map_err(replacement_failed)?;
@@ -1032,27 +1039,35 @@ impl SubprocessBackend {
         let worker = &mut slot.worker;
         // Under the lock, so the seeds follow the order of the requests.
         let seed = self.seeds.next(params.seed);
-        worker.send(&Request::Run {
-            id: params.id.clone(),
-            circuits,
-            shots: params.shots,
-            seed,
-        })?;
-        match worker.recv_timeout(self.config.recv_timeout) {
-            Ok(Response::Result { counts, .. }) => Ok(counts),
-            Ok(Response::Aborted { .. }) => Err(BridgeError::Aborted.into()),
-            Ok(Response::Error { message, .. }) => Err(BridgeError::Worker(message).into()),
-            Ok(Response::Ready { .. }) => {
-                Err(BridgeError::Protocol("unexpected 'ready' during a run".to_string()).into())
-            }
-            Err(e @ BridgeError::Timeout { .. }) => {
-                // A hung worker leaves the stream desynced: kill it so a later call
-                // starts a replacement rather than reading a stale late reply.
-                worker.kill_and_mark_dead();
-                Err(e.into())
-            }
-            Err(e) => Err(e.into()),
+        let outcome = worker
+            .send(&Request::Run {
+                id: params.id.clone(),
+                circuits,
+                shots: params.shots,
+                seed,
+            })
+            .and_then(|()| match worker.recv_timeout(self.config.recv_timeout) {
+                Ok(Response::Result { counts, .. }) => Ok(counts),
+                Ok(Response::Aborted { .. }) => Err(BridgeError::Aborted),
+                Ok(Response::Error { message, .. }) => Err(BridgeError::Worker(message)),
+                Ok(Response::Ready { .. }) => Err(BridgeError::Protocol(
+                    "unexpected 'ready' during a run".to_string(),
+                )),
+                Err(e @ BridgeError::Timeout { .. }) => {
+                    // A hung worker leaves the stream desynced: kill it so a later
+                    // call starts a replacement rather than reading a stale late reply.
+                    worker.kill_and_mark_dead();
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            });
+        if slot.worker.dead {
+            // This call found the worker dead (and, after a crash, reaped it): its
+            // pid is no longer ours to signal, so a cancel that arrives before the
+            // call returns must not reach whatever process reuses it.
+            self.pid.store(0, Ordering::SeqCst);
         }
+        outcome.map_err(BackendError::from)
     }
 }
 
@@ -1095,6 +1110,13 @@ impl QuantumBackend for SubprocessBackend {
             // std can only `Child::kill()` (SIGKILL, and via `&mut`), which does not
             // fit here.
             let pid = self.worker_pid();
+            if pid == 0 {
+                // No live worker to signal (it is dead, or its replacement is
+                // starting): the call checks `cancel_sent` before it sends a
+                // request. Required, not an optimisation: `kill(0, SIGINT)` would
+                // signal this process's whole process group.
+                return;
+            }
             if let Err(errno) = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid as i32),
                 nix::sys::signal::Signal::SIGINT,

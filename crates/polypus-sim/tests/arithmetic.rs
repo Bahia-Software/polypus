@@ -6,9 +6,15 @@ use polypus_circuit::templates::arithmetic::{
     controlled_modular_multiplication, controlled_modular_multiplier, modular_phase_adder,
     phase_adder,
 };
-use polypus_circuit::templates::{qft_with_options, shor_order_finding};
+use polypus_circuit::templates::{
+    qft_with_options, shor_order_finding, shor_order_finding_semiclassical,
+};
 use polypus_circuit::{GateInstruction as G, ParameterizedCircuit};
 use polypus_sim::{Simulator, StatevectorSimulator};
+use std::collections::HashMap;
+
+mod common;
+use common::gamma_q;
 
 /// The basis state `qc` maps `|input⟩` to: prepare `input` with X gates, run
 /// `qc` after them, and require a single amplitude of probability `1`.
@@ -211,5 +217,73 @@ fn shor_order_finding_peaks_at_multiples_of_two_to_the_t_over_r() {
                 "a = {a}: P({value}) = {probability}, expected {expected}"
             );
         }
+    }
+}
+
+/// Two-sample chi-squared p-value that equal-sized `x` and `y` come from one
+/// distribution. Outcomes with fewer than 10 counts in both samples together
+/// are pooled into one cell.
+fn two_sample_p_value(x: &HashMap<usize, u64>, y: &HashMap<usize, u64>) -> f64 {
+    assert_eq!(x.values().sum::<u64>(), y.values().sum::<u64>());
+    let mut keys: Vec<usize> = x.keys().chain(y.keys()).copied().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut cells = Vec::new();
+    let mut pooled = (0.0, 0.0);
+    for key in keys {
+        let o = (
+            x.get(&key).copied().unwrap_or(0) as f64,
+            y.get(&key).copied().unwrap_or(0) as f64,
+        );
+        if o.0 + o.1 < 10.0 {
+            pooled = (pooled.0 + o.0, pooled.1 + o.1);
+        } else {
+            cells.push(o);
+        }
+    }
+    if pooled.0 + pooled.1 > 0.0 {
+        cells.push(pooled);
+    }
+    let stat: f64 = cells.iter().map(|(a, b)| (a - b).powi(2) / (a + b)).sum();
+    let df = cells.len() - 1;
+    eprintln!("chi2 = {stat:.3}, df = {df}");
+    if df == 0 {
+        return 1.0;
+    }
+    gamma_q(df as f64 / 2.0, stat / 2.0)
+}
+
+#[test]
+fn semiclassical_matches_textbook_n15_n21() {
+    // Both templates, read as the integer y with clbit j its bit 2^j, sample
+    // the same distribution; a bit-reversed y fails the test. N = 15 with
+    // a = 7 has peaks at 0, 4, 8 and 12 of 16; N = 21 with a = 2 (order 6)
+    // spreads over all 16. Four rounds keep the debug run short.
+    const SHOTS: usize = 8192;
+    let sim = StatevectorSimulator::new();
+    for (a, modulus, t) in [(7, 15, 4), (2, 21, 4)] {
+        let textbook = (0..t).fold(shor_order_finding(a, modulus, Some(t)).unwrap(), |qc, k| {
+            qc.measure(k, k)
+        });
+        let semiclassical = shor_order_finding_semiclassical(a, modulus, Some(t)).unwrap();
+        let counts = |qc: &ParameterizedCircuit, seed| {
+            sim.run_and_sample(&qc.assign_parameters(&[]).unwrap(), SHOTS, seed)
+                .unwrap()
+        };
+        let reference = counts(&textbook, 7);
+        let sampled = counts(&semiclassical, 11);
+        let p = two_sample_p_value(&reference, &sampled);
+        assert!(
+            p > 1e-6,
+            "N = {modulus}, a = {a}: p = {p}\ntextbook {reference:?}\nsemiclassical {sampled:?}"
+        );
+        let reversed: HashMap<usize, u64> = sampled
+            .iter()
+            .map(|(&y, &n)| (y.reverse_bits() >> (usize::BITS as usize - t), n))
+            .collect();
+        assert!(
+            two_sample_p_value(&reference, &reversed) < 1e-6,
+            "N = {modulus}: the test cannot tell a bit-reversed y apart"
+        );
     }
 }

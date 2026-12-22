@@ -55,7 +55,7 @@ pub enum OptimizerError {
         /// The smallest accepted `population_size` (4).
         min: usize,
     },
-    /// PSO/QNG bounds `(lb, ub)` must be a non-empty interval (`lb < ub`);
+    /// PSO/QNG/Adam bounds `(lb, ub)` must be a non-empty interval (`lb < ub`);
     /// positions are drawn uniformly from `[lb, ub)`, which is empty (and
     /// panics inside the sampler) when `lb >= ub`. A non-finite bound (`NaN`)
     /// is rejected here too, since it can never satisfy `lb < ub`.
@@ -94,7 +94,8 @@ pub enum OptimizerError {
     /// `max_iters` (must be ≥ 1; `0` never evaluates the objective and would
     /// report `-inf`), `finite_difference_step` (must be finite and `> 0`),
     /// `tikhonov_reg` (must be finite and `>= 0`) or `learning_rate` (must be
-    /// finite); or CMA-ES's `dimensions` (≥ 1), `generations` (≥ 1),
+    /// finite); or PSO's `population_size` (≥ 1; an empty swarm has no particle
+    /// to evaluate); or CMA-ES's `dimensions` (≥ 1), `generations` (≥ 1),
     /// `sigma0` (finite, in `(0, 2π]`), `population_size` (≥ 2 when given) or
     /// `restarts` (the largest population must fit in a `u32`); or Adam's
     /// `max_iters` (≥ 1), `dimensions` (≥ 1), `learning_rate` (finite, `> 0`),

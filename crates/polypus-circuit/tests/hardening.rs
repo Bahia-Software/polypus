@@ -20,7 +20,7 @@ const HEADER: &str = "OPENQASM 2.0;\nqreg q[1];\n";
 
 fn parse_err(src: &str) -> (usize, String) {
     match ParameterizedCircuit::from_qasm2(src) {
-        Err(CircuitError::Parse { line, message }) => (line, message),
+        Err(CircuitError::Parse { line, message, .. }) => (line, message),
         other => panic!("expected Parse error, got {other:?}"),
     }
 }
@@ -143,12 +143,12 @@ fn integer_literals_beyond_usize_are_numbers_not_lexer_errors() {
     );
 
     // QASMBench's `cc_n151` compares a classical register with such a value:
-    // the error names the unsupported `if`, not the literal.
+    // the error names the unsupported `if` form, not the literal.
     let src = format!("{HEADER}creg c[1];\nif(c=={huge}) x q[0];\n");
     let (line, message) = parse_err(&src);
     assert_eq!(line, 4);
     assert!(
-        message.contains("'if' statements are not supported"),
+        message.contains("this 'if' form is not supported"),
         "{message}"
     );
 

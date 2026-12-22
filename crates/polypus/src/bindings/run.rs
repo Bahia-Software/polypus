@@ -168,6 +168,9 @@ pub fn run_quantum_circuit<'py>(
     // cannot read a Qiskit QuantumCircuit, whose gates are only accessible via
     // Python.
     prepare::reject_foreign_circuit(Entry::Run, &selection, bound_qc.is_foreign())?;
+    prepare::reject_dynamic_on_cunqa(&selection, || {
+        super::compatibility::sends_a_dynamic_circuit(&qc, &bound_qc)
+    })?;
     // An explicit seed within a `u64` (C-11), checked before `qmio` refuses one.
     let seed = checked_seed(seed.as_ref(), configuration_error)?;
     // Resolve the shot-sampling seed. Every simulated backend (native, Aer,

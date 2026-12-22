@@ -72,9 +72,9 @@ pub use polypus_orchestration::OracleErrorSlot;
 ///   Python object — requires the GIL for every candidate.
 /// - [`Native`](CircuitSource::Native): binding + OpenQASM 2.0 generation run
 ///   in pure Rust — **no GIL**, so candidates can be bound without holding the
-///   interpreter lock (binding itself is still sequential today, not
-///   parallel — see `VqcOracle::try_evaluate`) and the only remaining Python
-///   touchpoint is the simulator call itself.
+///   interpreter lock (in parallel, for a batch large enough to pay for it —
+///   see `VqcOracle::bind_all`) and the only remaining Python touchpoint is
+///   the simulator call itself.
 #[derive(Debug)]
 pub enum CircuitSource {
     /// A Qiskit `QuantumCircuit` with unbound `Parameter`s.

@@ -392,11 +392,13 @@ impl fmt::Display for ValidationError {
             ),
             ValidationError::NonFiniteFeature { sample, index } => write!(
                 f,
-                "non-finite feature at sample {sample}, index {index}"
+                "rows[{sample}][{index}] is not a finite number; every feature must be a finite \
+                 number"
             ),
-            ValidationError::NonFiniteLabel { sample } => {
-                write!(f, "non-finite label at sample {sample}")
-            }
+            ValidationError::NonFiniteLabel { sample } => write!(
+                f,
+                "labels[{sample}] is not a finite number; every label must be a finite number"
+            ),
             ValidationError::InvalidTestFraction { fraction } => write!(
                 f,
                 "test_fraction must lie in the open interval (0.0, 1.0), got {fraction}"
@@ -942,6 +944,25 @@ mod tests {
         }
         .to_string();
         assert!(s.contains("params[2] is NaN"), "{s}");
+    }
+
+    #[test]
+    fn non_finite_data_name_the_value_as_an_argument_of_from_rows() {
+        // Named as `NonFiniteParam` names `params[i]`, through the arguments of
+        // `Dataset::from_rows(rows, labels)`; the variants hold no value, so
+        // the message gives none (#695).
+        assert_eq!(
+            ValidationError::NonFiniteFeature {
+                sample: 1,
+                index: 0
+            }
+            .to_string(),
+            "rows[1][0] is not a finite number; every feature must be a finite number"
+        );
+        assert_eq!(
+            ValidationError::NonFiniteLabel { sample: 1 }.to_string(),
+            "labels[1] is not a finite number; every label must be a finite number"
+        );
     }
 
     #[test]
