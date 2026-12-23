@@ -107,8 +107,17 @@ pub enum PhysicsError {
         message: String,
     },
     /// An electron sector `(N↑, N↓)` does not exist for the system: more
-    /// electrons of one spin than spatial orbitals.
+    /// electrons of one spin than spatial orbitals, or a charge and
+    /// multiplicity that give no sector (a negative electron count, a
+    /// multiplicity of zero, of the wrong parity, or above `N + 1`).
     InvalidSector {
+        /// Human-readable description of the problem.
+        message: String,
+    },
+    /// A molecule's geometry is unusable: no atoms, a coordinate that is not
+    /// finite, two nuclei at the same position, or two so close that their
+    /// repulsion is not finite.
+    InvalidMolecule {
         /// Human-readable description of the problem.
         message: String,
     },
@@ -175,6 +184,9 @@ impl fmt::Display for PhysicsError {
             } => write!(f, "invalid FCIDUMP: {message}"),
             PhysicsError::InvalidSector { message } => {
                 write!(f, "invalid electron sector: {message}")
+            }
+            PhysicsError::InvalidMolecule { message } => {
+                write!(f, "invalid molecule: {message}")
             }
         }
     }
