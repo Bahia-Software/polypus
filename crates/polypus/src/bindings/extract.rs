@@ -572,6 +572,9 @@ pub(super) mod real_arg {
         alpha,
         gamma,
         stability_constant,
+        // `StopCriteria`.
+        fitness_tolerance,
+        parameter_tolerance,
     );
 }
 

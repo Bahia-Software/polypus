@@ -24,6 +24,7 @@ use super::options::OptionsArg;
 use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{counts_to_pylist, finish_optimization, log_training_start, RunResult};
 use super::seeds::{method_seed, resolve_optimizer_seed, seed_or_entropy, unique_id};
+use super::stop::validate_stop;
 use super::{python_log, qml};
 use crate::evaluation::{OracleErrorSlot, QmlObjective, QmlOracleFactory, QmlSource};
 use crate::exceptions::configuration_error;
@@ -288,10 +289,10 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 /// `ConfigurationError`. Without `target`, `infrastructure` defaults to
 /// `"local"`.
 ///
-/// `bounds` and `bounds_mode` confine the search to a box of
-/// the ansatz weights, as in [`train`].
+/// `bounds` and `bounds_mode` confine the search to a box of the ansatz
+/// weights, and `stop` and `minimize` act, as in [`train`].
 // `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, bounds=None, bounds_mode="wrap"), text_signature = "(feature_map, ansatz, x_train, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, bounds=None, bounds_mode=\"wrap\")")]
+#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, bounds=None, bounds_mode="wrap", stop=None, minimize=false), text_signature = "(feature_map, ansatz, x_train, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, bounds=None, bounds_mode=\"wrap\", stop=None, minimize=False)")]
 pub fn qml_train<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
@@ -318,6 +319,8 @@ pub fn qml_train<'py>(
     target: Option<Bound<'py, PyAny>>,
     #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<Vec<Vec<f64>>>,
     bounds_mode: &str,
+    stop: Option<Bound<'py, PyAny>>,
+    minimize: bool,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(feature_map.py());
@@ -370,6 +373,7 @@ pub fn qml_train<'py>(
     )?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
+    let stop = validate_stop(stop.as_ref())?;
     // Type-checked before any circuit is composed; the count is checked once
     // `x_train` has been read (contract C-8).
     let labels = y_train
@@ -469,6 +473,10 @@ pub fn qml_train<'py>(
         None => QmlObjective::Unsupervised(extract_cost_observable(&expectation_function)?),
     };
     let method_enum = method_from_pyclass(&method, dimensions, &errors, &effective_id)?;
+    if let Some(stop) = &stop {
+        stop.check_method(&method_enum)
+            .map_err(|e| configuration_error(e.to_string()))?;
+    }
     // As in `train`: the device selector string is the manifest value, not the
     // constructed backend object.
     log_training_start(
@@ -497,6 +505,8 @@ pub fn qml_train<'py>(
         observer: training_observer(callback, &errors, &effective_id),
         errors: errors.clone(),
         trace: None,
+        stop,
+        minimize,
     };
     // Release the GIL for the optimization (see `train` and docs/ENGINEERING.md
     // §3): the Qiskit binding + Aer calls re-acquire it, and the run token's

@@ -20,6 +20,7 @@ use super::options::OptionsArg;
 use super::prepare::{self, CircuitKind, Entry, TargetArgs};
 use super::results::{finish_optimization, log_training_start};
 use super::seeds::{method_seed, resolve_optimizer_seed, unique_id};
+use super::stop::validate_stop;
 use super::{call_trace, python_log, python_version};
 use crate::evaluation::{OracleErrorSlot, VqcOracleFactory};
 use crate::exceptions::configuration_error;
@@ -88,7 +89,7 @@ use crate::orchestration::TrainFlow;
 /// optimizer has stopped, in one more batch with that many shots per circuit:
 /// `best_params` and, for DE, PSO, CMA-ES and `External`, the four best other
 /// distinct candidates they scored. `TrainResult.final_params` is the one with the
-/// highest re-evaluated value (`best_params` on a tie) and `final_fitness`
+/// highest re-evaluated value (the lowest with `minimize=True`; `best_params` on a tie) and `final_fitness`
 /// that value; both are `None` without it, and `best_params`, `best_fitness`
 /// and `fitness_history` are the same with and without it, seeded runs
 /// included (contract C-5). It must be an integer from 1 to 4294967295,
@@ -200,8 +201,19 @@ use crate::orchestration::TrainFlow;
 /// next to a `bounds` set on `PSO`, `QNG` or `Adam` raises
 /// `polypus.ConfigurationError` before anything runs. Without `bounds`, runs
 /// are unchanged.
+///
+/// `stop` (default `None`) is a `polypus.StopCriteria`: a
+/// fitness or parameter tolerance over `patience` iterations, or an
+/// evaluation budget, checked after every iteration on top of the
+/// optimizer's own rule. The first criterion met stops the run and is its
+/// `stop_reason`. `minimize=True` minimises the fitness: every
+/// optimizer maximises, so it is handed the negated fitness, and the result,
+/// the callback and the trace show every value in the caller's sign. A
+/// `stop` that is not a `StopCriteria` or `None` raises `TypeError`, and a
+/// tolerance with `SPSA` and a `patience` below its `eval_interval`
+/// `ConfigurationError`, before anything runs. Without them, runs are unchanged.
 // `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(signature = (qc, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap"), text_signature = "(qc, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode=\"wrap\")")]
+#[pyfunction(signature = (qc, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap", stop=None, minimize=false), text_signature = "(qc, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode=\"wrap\", stop=None, minimize=False)")]
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
@@ -227,6 +239,8 @@ pub fn train<'py>(
     target: Option<Bound<'py, PyAny>>,
     #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<Vec<Vec<f64>>>,
     bounds_mode: &str,
+    stop: Option<Bound<'py, PyAny>>,
+    minimize: bool,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
@@ -271,6 +285,7 @@ pub fn train<'py>(
     )?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
+    let stop = validate_stop(stop.as_ref())?;
     // `backend="auto"` is chosen by the template; then the native statevector
     // backend, which runs pure-Rust circuits only, and QMIO, which serialises
     // GIL-free, refuse a Qiskit template, which only the interpreter can read.
@@ -326,6 +341,10 @@ pub fn train<'py>(
     // it requests a SLURM allocation (issue #418).
     let observable = extract_cost_observable(&expectation_function)?;
     let method_enum = method_from_pyclass(&method, dimensions, &errors, &effective_id)?;
+    if let Some(stop) = &stop {
+        stop.check_method(&method_enum)
+            .map_err(|e| configuration_error(e.to_string()))?;
+    }
     // The `&str` device selector is what belongs in the manifest record, not
     // the constructed backend object.
     log_training_start(
@@ -372,6 +391,8 @@ pub fn train<'py>(
         observer: training_observer(callback, &errors, &effective_id),
         errors: errors.clone(),
         trace: tracer.clone(),
+        stop,
+        minimize,
     };
     // Release the GIL for the whole optimization: parameter binding and native
     // simulation are GIL-free, so holding it would stall every other Python
