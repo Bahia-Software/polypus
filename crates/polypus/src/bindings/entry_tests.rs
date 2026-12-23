@@ -201,6 +201,7 @@ fn train_case<'py>(
         callback,
         None,
         None,
+        "raise",
     )
 }
 
@@ -241,6 +242,7 @@ fn qml_train_case<'py>(
         None,
         None,
         None,
+        "raise",
     )
 }
 
@@ -794,6 +796,7 @@ fn qml_rejects_qmio_before_reading_the_model() {
             None,
             None,
             None,
+            "raise",
         )
         .expect_err("qmio is rejected");
         let predict_err = qml_predict(

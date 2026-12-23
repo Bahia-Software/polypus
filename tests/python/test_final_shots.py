@@ -493,7 +493,8 @@ class TestFinalBatch:
     @pytest.mark.parametrize("entry", ENTRY_POINTS)
     def test_an_interrupt_during_the_final_batch_raises(self, monkeypatch, entry):
         # Ctrl+C while the final batch runs: the run raises KeyboardInterrupt,
-        # as a failing final batch raises its error, and returns no result.
+        # as a failing final batch raises its error, with the optimizer's
+        # result as its partial_result.
         import polypus_python
 
         run = ENTRY_POINTS[entry][0]
@@ -506,8 +507,12 @@ class TestFinalBatch:
             return [{"0": kwargs["shots"]} for _ in kwargs["qcs"]]
 
         monkeypatch.setattr(polypus_python, "run_qcs", interrupted_at_the_end)
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt) as info:
             run(_method("rand1bin"), final_shots=FINAL_SHOTS)
+        partial = info.value.partial_result
+        assert partial.stop_reason == "interrupted"
+        assert partial.final_params is None
+        assert len(partial.fitness_history) == partial.iterations_run > 0
         # The whole run, then the final batch, cut at its first call.
         assert len(shots) > 1
         assert shots[:-1] == [SHOTS] * (len(shots) - 1)

@@ -25,6 +25,7 @@ pub mod logging;
 pub mod observable;
 mod optimizer;
 mod options;
+mod partial;
 mod prepare;
 pub mod pso;
 mod python_log;

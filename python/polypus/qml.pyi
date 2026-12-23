@@ -33,6 +33,7 @@ from . import (
     TrainResult,
     _FloatVector,
     _Method,
+    _OnFailure,
     _Options,
     _Target,
     _TrainCallback,
@@ -555,6 +556,7 @@ def train(
     final_shots: Optional[SupportsIndex] = None,
     callback: Optional[_TrainCallback] = None,
     target: Optional[_Target] = None,
+    on_failure: _OnFailure = "raise",
 ) -> TrainResult: ...
 def predict(
     feature_map: QuantumCircuit,
