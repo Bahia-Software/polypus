@@ -125,11 +125,14 @@ direct caller keeps Aer's default. An experiment Aer then refuses for
 lack of memory is raised as `polypus.InsufficientMemoryError` (see Failure modes).
 
 `qpu_offset` is where the call's circuits start among the CUNQA family's QPUs:
-circuit `i` runs on QPU `qpu_offset + i`. It is `0` except when a shot split
-across the QPUs is uneven, which the Rust side sends as one call per batch size,
-each with its first replica's index. The seal reads it with a default of `0`.
-`seeds` holds, for circuit `i`, the seed QPU `qpu_offset + i` runs with, derived
-on the Rust side (C-7) and forwarded as is; the seal refuses a `seeds` whose
+circuit `i` runs on QPU `(qpu_offset + i) % n`, `n` the family's QPU count. It
+is `0` except when a shot split across the QPUs is uneven, which the Rust side
+sends as one call per batch size, each with its first replica's index. The seal
+reads it with a default of `0`. A call holds up to `circuits_per_qpu * n`
+circuits (`polypus.Cunqa(circuits_per_qpu=2)`, #437): a vQPU runs the jobs it
+gets one at a time, in order, and `gather` reads them in that order.
+`seeds` holds, for circuit `i`, the seed it runs with, derived on the Rust side
+(C-7) and forwarded as is; the seal refuses a `seeds` whose
 length is not the number of circuits (`ValueError`), and an unseeded run sends
 none.
 
@@ -2206,7 +2209,7 @@ Terminal circuits keep their counts for a given seed. Enforced by
 A run (one entry-point call) sends its circuits to one backend in one or more
 calls: a `train` sends the initial population and one batch per generation,
 each split into waves when it exceeds the backend's concurrency (CUNQA:
-`n_qpus`) or the memory budget, and `qml.train` also windows its candidates by
+`circuits_per_qpu * n_qpus`) or the memory budget, and `qml.train` also windows its candidates by
 the host's cores, and `qml.expval`/`qml.jacobian`/`qml.vjp` their rows by the
 same rule
 (C-11); the `final_shots` batch is the last call. **Every call gets
@@ -2222,9 +2225,12 @@ share shot noise, and the same seed replays the whole sequence:
   map (`polypus_backend::{stream_seed, CallSeeds}`). Calls are numbered in the
   order the backend receives them, which is the run's: the planners call a
   backend sequentially. Every `run_circuits` call counts, and so does a
-  `run_shots_distributed` call on CUNQA, which overrides it; Aer and the
-  bridge make one `run_circuits` call per shot group, so an uneven shot split
-  is several calls there. On the bridge a call that reaches no worker (the
+  `run_shots_distributed` call on CUNQA, which overrides it. A CUNQA
+  `run_circuits` call of more than `n_qpus` circuits (a wave of
+  `circuits_per_qpu * n_qpus`, #437) counts as one call per `n_qpus` of
+  them, so its seeds are those of the waves of `n_qpus` it replaces and do not
+  depend on `circuits_per_qpu`. Aer and the bridge make one `run_circuits`
+  call per shot group, so an uneven shot split is several calls there. On the bridge a call that reaches no worker (the
   backend is closed) takes no index, and a call that fails as `Unresponsive`
   (its worker died or hung, or a replacement worker did not start) gives back
   the indices it took, so a planner's retry of it gets the same seeds and the
@@ -3145,9 +3151,9 @@ holds, is the same `ValueError` at the call.
 `TrainedModel.predict`/`run`, `qml.expval`, `qml.jacobian`, `qml.vjp` and
 `qml.kernel_matrix`, and of the Qiskit entry points `run_quantum_circuit`,
 `polypus.train`, `polypus.qml.train` and `polypus.qml.predict`, with
-`dimensions` (unsigned 32-bit) of `train` and `qml.train`, and the `nodes`
-and `cores_per_qpu` of `polypus.Cunqa` when it is built, follow the rule of
-the counts, at the entry point:
+`dimensions` (unsigned 32-bit) of `train` and `qml.train`, and the `nodes`,
+`cores_per_qpu` and `circuits_per_qpu` of `polypus.Cunqa` when it is built,
+follow the rule of the counts, at the entry point:
 
 - a negative one, or one larger than its type holds (4294967295;
   18446744073709551615 for `seed`), is a `polypus.ConfigurationError` naming
@@ -3202,10 +3208,12 @@ the counts, at the entry point:
   - `qml.predict`: the selection, `shots` to `walltime`, the native QML
     pieces and the rule on the native backend and QMIO refused, then
     `params`, the rows and an empty `x` (C-8), then `seed`'s range;
-  - `polypus.Cunqa(nodes, cores_per_qpu, walltime)`: `nodes`'s range, then
-    its `>= 1`, then the same for `cores_per_qpu`, then `walltime`, all
-    with the messages of `cunqa` above, as the `_target_of` test helper
-    checks its own `infrastructure`.
+  - `polypus.Cunqa(nodes, cores_per_qpu, walltime, sim_method,
+    circuits_per_qpu)`: `nodes`'s range, then its `>= 1`, then the same for
+    `cores_per_qpu`, then `walltime`, all with the messages of `cunqa` above,
+    as the `_target_of` test helper checks its own `infrastructure`; then
+    `circuits_per_qpu`, `circuits_per_qpu must be an integer >= 1, got …` for
+    `0` and a negative one.
 
   With `target=`, a `nodes` or `cores_per_qpu` given at all, even out of
   range, is the conflict with `target=` (C-1), never its range.

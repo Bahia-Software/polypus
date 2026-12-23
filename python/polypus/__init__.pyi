@@ -615,6 +615,7 @@ class Cunqa:
         cores_per_qpu: int = 2,
         walltime: Optional[str] = None,
         sim_method: str = "automatic",
+        circuits_per_qpu: int = 2,
     ) -> Cunqa: ...
     @property
     def nodes(self) -> int: ...
@@ -624,6 +625,8 @@ class Cunqa:
     def walltime(self) -> Optional[str]: ...
     @property
     def sim_method(self) -> str: ...
+    @property
+    def circuits_per_qpu(self) -> int: ...
 
 @final
 class Qmio:

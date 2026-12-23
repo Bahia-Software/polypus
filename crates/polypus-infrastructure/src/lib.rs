@@ -55,7 +55,8 @@ pub use attach::{
 };
 pub use circuit::{as_qiskit, seam_error, to_py_object, QiskitCircuit};
 pub use cunqa::{
-    validate_walltime, CunqaBackend, InvalidWalltime, CUNQA_REJECTS_DYNAMIC, DEFAULT_WALLTIME,
+    validate_walltime, CunqaBackend, InvalidWalltime, CUNQA_REJECTS_DYNAMIC,
+    DEFAULT_CIRCUITS_PER_QPU, DEFAULT_WALLTIME,
 };
 pub use error::{EntropyError, SeedOutOfRange};
 pub use execution_config::{
@@ -180,12 +181,14 @@ impl Infrastructure {
                 sim_method,
                 nodes,
                 cores_per_qpu,
+                circuits_per_qpu,
                 walltime,
             } => Ok(Arc::new(CunqaBackend::new(
                 config.n_qpus,
                 *nodes,
                 &config.id,
                 *cores_per_qpu,
+                *circuits_per_qpu,
                 walltime,
                 sim_method.clone(),
             )?)),

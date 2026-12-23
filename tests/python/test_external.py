@@ -729,9 +729,9 @@ class TestBatches:
         assert second.best_params in optimizer.asked[2] + optimizer.asked[3]
 
     def test_each_batch_is_spread_over_the_qpus(self, monkeypatch):
-        # Over a fake CUNQA family of two QPUs, a batch of five is three waves
-        # (QPUs 0 and 1, 0 and 1, then 0) and the next batch starts again at
-        # QPU 0: one ask, one batch.
+        # Over a fake CUNQA family of two QPUs taking two circuits each, a
+        # batch of five is two waves (QPUs 0, 1, 0 and 1, then 0) and the next
+        # batch, one wave of three, starts again at QPU 0: one ask, one batch.
         pytest.importorskip("qiskit_aer")
         from fake_cunqa import FakeCunqa
 
@@ -739,7 +739,7 @@ class TestBatches:
         optimizer = RandomSearch(DIMENSIONS, sizes=(5, 3), batches=2)
         result = _train(_external(optimizer), infrastructure="cunqa", n_qpus=2)
         assert [run["qpu"].index for run in fake.runs] == [0, 1, 0, 1, 0, 0, 1, 0]
-        assert fake.names().count("gather") == 3 + 2
+        assert fake.names().count("gather") == 2 + 1
         assert all(run["qpu"].family == result.id for run in fake.runs)
         assert result.iterations_run == 2
 

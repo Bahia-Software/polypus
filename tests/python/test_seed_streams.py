@@ -87,19 +87,24 @@ class TestAer:
         assert seeds == [5]
 
 
-def _call_seeds(fake):
-    """The seed of each QPU, grouped by ``run_qcs`` call: a call runs one job
-    per circuit, then gathers them."""
-    calls, current = [], []
+def _call_seeds(fake, n_qpus=2):
+    """The seed of each QPU, grouped by call. A ``run_qcs`` call runs one job
+    per circuit, then gathers them; its wave of ``k * n_qpus`` circuits counts
+    as ``k`` calls of ``n_qpus`` (C-7)."""
+    waves, current = [], []
     runs = iter(fake.runs)
     for name, _ in fake.calls:
         if name == "run":
             run = next(runs)
             current.append((run["qpu"].index, run["options"]["seed"]))
         elif name == "gather" and current:
-            calls.append(current)
+            waves.append(current)
             current = []
-    return calls
+    return [
+        wave[first : first + n_qpus]
+        for wave in waves
+        for first in range(0, len(wave), n_qpus)
+    ]
 
 
 @pytest.mark.integration
