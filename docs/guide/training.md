@@ -615,7 +615,7 @@ result = polypus.train(
 Some optimizers need more of the box:
 
 - `Rotosolve`'s parameters have period 2π, so under `"wrap"` every interval must span a multiple of 2π, such as `(-π, π)`; any other width raises `ConfigurationError`. Use `"clip"` to keep it within part of the circle.
-- Under `"wrap"`, keep `finite_difference_step` (QNG, Adam) and SPSA's `perturbation` well below half of every interval's width: at half the width the two probes are the same point and the gradient is zero.
+- Under `"wrap"`, keep `finite_difference_step` (QNG, Adam) and SPSA's `perturbation` well below half of every interval's width: at half the width the two probes are the same point and the gradient is zero, and past it the gradient can point the wrong way. For QNG and Adam, an interval at most two steps wide (0.4 with Adam's default step) is logged as a [warning](running.md#logging), and the run goes on. If the parameter is not an angle, use `"clip"`.
 - CMA-ES's `sigma0` is in the parameters' units and does not adapt to the box. Under `"clip"`, a `sigma0` wider than an interval puts many candidates on its edges, so size it to the box.
 
 Without `bounds` every optimizer runs exactly as before, and a seeded run reproduces bit for bit. A run with a box reproduces with the same seed, box and mode. `PSO`, `QNG` and `Adam` also have a scalar `bounds`, one range for every parameter; it reads `(-π, π)` unless set. The per-parameter `bounds` replace it, so passing both raises `ConfigurationError`. A box of the wrong length, `lower >= upper`, a `NaN` or infinite end, a width `upper − lower` that overflows, a pair that is not two values, an unknown `bounds_mode`, and `bounds_mode="clip"` without `bounds` raise `ConfigurationError` before anything runs.

@@ -1117,15 +1117,25 @@ and `tests/python/test_backend_compatibility.py`, `test_cunqa_run_flow.py` and
     probes' actual spacing, so it is one-sided at a bound. Under `Wrap` an
     `initial_point` is wrapped into the box. `External` scores each asked
     candidate brought into the box and tells the library the batch it
-    asked. An exact `GradientOracle` (`qml.Model.fit`, which takes no
-    `bounds`) chooses its own circuits. Without a box (`None`, the default)
+    asked. An exact `GradientOracle` chooses its own circuits, and the box
+    does not confine them: in Python that is `qml.Model.fit`, which takes no
+    `bounds`; from Rust, an Adam `TrainFlow` with `bounds: Some(..)` whose
+    factory provides one. A `PauliSumOracleFactory` does when its template
+    passes `check_single_frequency`, and Adam then takes the parameter shift,
+    which scores θ ± π/2 even outside the box; a `QmlOracleFactory` over a
+    native source provides one too. Without a box (`None`, the default)
     every optimizer is bit for bit what it was before.
+  - Under `Wrap`, an interval at most `2·finite_difference_step` wide gives
+    QNG, and Adam's finite difference, a gradient that is zero or can point
+    the wrong way. It is not refused: one `warn` record per run names the
+    first such interval.
   - Enforced by `crates/polypus-optimizers/tests/bounds.rs` (every candidate
     in the box for every optimizer, both modes and several seeds, a start on
     a `Clip` bound, a box of width 1e-6, the rejections before any oracle
-    call, a wrapped point, one-sided differences at a bound, Rotosolve's
-    constrained step and its whole periods under `Wrap`, External's scored
-    and told batches), the unit tests of
+    call, a wrapped point, also one whose distance to the box overflows,
+    one-sided differences at a bound, Rotosolve's constrained step and its
+    whole periods under `Wrap`, External's scored and told batches),
+    `tests/narrow_box_warning.rs` there (the warning), the unit tests of
     `src/bounds.rs`, `bounds_reach_every_optimizer` and
     `check_preconditions_agrees_with_dispatch_on_bounds` in
     `crates/polypus-orchestration/src/flow.rs`, and

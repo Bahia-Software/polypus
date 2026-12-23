@@ -259,6 +259,9 @@ impl AlgorithmQNG {
             initial_point.as_deref(),
             parameter_bounds.as_ref(),
         )?;
+        if let Some(b) = &parameter_bounds {
+            b.warn_if_too_narrow_for_step(finite_difference_step);
+        }
         let (lb, ub) = bounds;
 
         // Initialise θ uniformly in [lb, ub), or in the box, or at the

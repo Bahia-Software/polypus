@@ -180,7 +180,15 @@ impl Bounds {
                 if lo <= x && x < hi {
                     return x;
                 }
-                let wrapped = lo + (x - lo).rem_euclid(hi - lo);
+                let width = hi - lo;
+                let mut offset = x - lo;
+                if !offset.is_finite() {
+                    // Too far apart to subtract. Each is reduced first, which
+                    // is exact up to one rounding and leaves their difference
+                    // within one width.
+                    offset = x.rem_euclid(width) - lo.rem_euclid(width);
+                }
+                let wrapped = lo + offset.rem_euclid(width);
                 // The sum can round up to `upper`, the same point as `lower`.
                 if wrapped >= hi {
                     lo
@@ -269,6 +277,32 @@ impl Bounds {
                     "every value must lie within bounds [{lo}, {hi}], got {value} at index {index}"
                 ),
             }),
+        }
+    }
+
+    /// Log a warning when a central finite difference of step `h`
+    /// (`finite_difference_step`) gives no usable slope in this box: under
+    /// [`Wrap`](BoundsMode::Wrap), the probes of an interval at most `2h`
+    /// wide (up to a relative 1e-9) meet or pass each other. Names the first
+    /// such interval. Called once per run, not once per gradient.
+    pub(crate) fn warn_if_too_narrow_for_step(&self, h: f64) {
+        if self.mode != BoundsMode::Wrap {
+            return;
+        }
+        let limit = 2.0 * h * (1.0 + 1e-9);
+        let narrow = self
+            .lower
+            .iter()
+            .zip(&self.upper)
+            .enumerate()
+            .find(|(_, (lo, hi))| *hi - *lo <= limit);
+        if let Some((index, (lo, hi))) = narrow {
+            log::warn!(
+                "finite_difference_step {h} is at least half the width of the bounds interval \
+                 [{lo}, {hi}] at index {index}: under wrap the two probes of a finite difference \
+                 meet or pass each other there, so that gradient is zero or can point the wrong \
+                 way; use a smaller step, or clip if the parameter is not periodic"
+            );
         }
     }
 
@@ -406,6 +440,27 @@ mod tests {
         .unwrap();
         for v in [6.134189761958937e-4, 0.1, -3.0, 1e-300, 2.5] {
             assert_eq!(b.apply_coordinate(0, v).to_bits(), v.to_bits(), "{v}");
+        }
+    }
+
+    /// `x − lower` overflows for a point this far from the box, although both
+    /// ends, the width and the point are finite.
+    #[test]
+    fn wrap_brings_in_a_point_whose_offset_from_lower_overflows() {
+        for (lo, hi, x, wrapped) in [
+            // A whole number of widths away: the lower end itself.
+            (-1e308, 0.0, 1e308, -1e308),
+            (0.0, 1e308, -1.5e308, 0.5e308),
+            (-1.5e308, -0.5e308, 1e308, -1e308),
+            (0.5e308, 1.5e308, -1.5e308, 0.5e308),
+        ] {
+            let b = Bounds::new(vec![lo], vec![hi], BoundsMode::Wrap).unwrap();
+            let got = b.apply_coordinate(0, x);
+            assert!(lo <= got && got < hi, "[{lo:e}, {hi:e}]: {x:e} -> {got:e}");
+            assert!(
+                (got - wrapped).abs() <= 1e-15 * (hi - lo),
+                "[{lo:e}, {hi:e}]: {x:e} -> {got:e}, not {wrapped:e}"
+            );
         }
     }
 

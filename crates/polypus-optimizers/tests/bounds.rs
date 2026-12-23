@@ -401,6 +401,20 @@ fn a_point_outside_a_wrap_box_is_wrapped() {
     }
 }
 
+/// A finite point so far away that its distance to the box overflows.
+#[test]
+fn a_point_whose_offset_overflows_is_wrapped() {
+    let b = Bounds::new(vec![-1e308], vec![0.0], BoundsMode::Wrap).unwrap();
+    for name in ["rand1bin", "shade", "lshade", "pso", "adam"] {
+        let start = Some(vec![1e308]);
+        let (result, batches) = run_sized(name, |_| 0.0, Some(b.clone()), start, 1, 1, 2);
+        result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        for c in candidates(&batches) {
+            assert!(inside(&b, &c), "{name}: {c:?}");
+        }
+    }
+}
+
 #[test]
 fn clip_searches_up_to_the_edges() {
     for name in ["rand1bin", "pso", "cmaes"] {
