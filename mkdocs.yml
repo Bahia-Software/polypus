@@ -92,7 +92,7 @@ validation:
 extra:
   # Workspace version of the commit the site is built from, and the last
   # release; both are set by the release steps in docs/RELEASING.md.
-  version: 0.9.0
+  version: 0.10.0-dev
   released: 0.9.0
   generator: false
   social:
