@@ -74,8 +74,11 @@ impl<O: EvaluationOracle> FiniteDifferenceGradient<O> {
     /// probes' own spacing, so it is one-sided at a bound (`0` if neither
     /// probe can move); under [`Wrap`](crate::BoundsMode::Wrap) by `2h`, as
     /// without bounds. Give it the box of the optimizer it feeds, whose `θ`
-    /// then never needs moving.
+    /// then never needs moving. A wrapped interval at most `2h` wide, where
+    /// the component is zero or can point the wrong way, is logged as a
+    /// warning.
     pub fn with_bounds(self, bounds: Bounds) -> Self {
+        bounds.warn_if_too_narrow_for_step(self.step);
         FiniteDifferenceGradient {
             bounds: Some(bounds),
             ..self
