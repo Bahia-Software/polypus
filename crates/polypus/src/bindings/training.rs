@@ -6,6 +6,7 @@ use std::time::Instant;
 use pyo3::prelude::*;
 
 use super::backend_config::{checked_seed, resolved_dimensions};
+use super::bounds::{check_scalar_bounds, parse_bounds};
 use super::callback::validate_callback;
 use super::extract::{
     circuit_parameter_count, extract_circuit_source, extract_cost_observable, real_arg, UnsignedArg,
@@ -184,8 +185,23 @@ use crate::orchestration::TrainFlow;
 /// all, or `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` defaults to
 /// `"local"`.
+///
+/// `bounds` (default `None`) confines every optimizer to a box:
+/// one `(lower, upper)` pair per dimension, in the parameters' own units
+/// (radians for rotation angles), as a sequence or a `(dimensions, 2)` NumPy
+/// array. Every candidate the optimizer sends lies in it, finite-difference
+/// and SPSA probes included; θ₀ is drawn from it. `bounds_mode`
+/// says what happens at an edge: `"wrap"` (the default) treats each interval
+/// as one period, as for angles, and `"clip"` clamps to the nearer end, where
+/// differences become one-sided. Under `"clip"` an `initial_point` must lie in
+/// the box; under `"wrap"` it is wrapped into it. A pair that is not two
+/// values, `lower >= upper`, a non-finite end, a box of another length, an
+/// unknown `bounds_mode`, `bounds_mode="clip"` without `bounds`, or `bounds`
+/// next to a `bounds` set on `PSO`, `QNG` or `Adam` raises
+/// `polypus.ConfigurationError` before anything runs. Without `bounds`, runs
+/// are unchanged.
 // `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(signature = (qc, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None), text_signature = "(qc, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None)")]
+#[pyfunction(signature = (qc, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode="wrap"), text_signature = "(qc, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, fusion=None, options=None, walltime=None, initial_point=None, final_shots=None, callback=None, trace=None, target=None, bounds=None, bounds_mode=\"wrap\")")]
 pub fn train<'py>(
     qc: Bound<'py, PyAny>,
     method: Bound<'py, PyAny>,
@@ -209,6 +225,8 @@ pub fn train<'py>(
     callback: Option<Bound<'py, PyAny>>,
     trace: Option<PathBuf>,
     target: Option<Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<Vec<Vec<f64>>>,
+    bounds_mode: &str,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(qc.py());
@@ -243,7 +261,14 @@ pub fn train<'py>(
     let dimensions = resolved_dimensions(dimensions.as_ref(), "circuit", || {
         circuit_parameter_count(&qc, &circuit_source)
     })?;
-    validate_method(&method, dimensions, initial_point.as_deref())?;
+    let bounds = parse_bounds(bounds, bounds_mode)?;
+    check_scalar_bounds(&method, bounds.as_ref())?;
+    validate_method(
+        &method,
+        dimensions,
+        initial_point.as_deref(),
+        bounds.as_ref(),
+    )?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
     // `backend="auto"` is chosen by the template; then the native statevector
@@ -342,6 +367,7 @@ pub fn train<'py>(
         dimensions,
         seed: effective_seed,
         initial_point,
+        bounds,
         final_shots,
         observer: training_observer(callback, &errors, &effective_id),
         errors: errors.clone(),

@@ -29,6 +29,7 @@
 //! the budget runs out, so it spends the budget in more, smaller generations
 //! than `generations` full ones.
 
+use crate::bounds::Bounds;
 use crate::differential_evolution::{
     AlgorithmDifferentialEvolution, AlgorithmDifferentialEvolutionArgs, DeStrategy,
 };
@@ -358,10 +359,17 @@ struct Donors<'a> {
 
 /// One trial: current-to-pbest/1, `parent + F·(pbest − parent) + F·(x1 −
 /// x2)` with every difference the shortest arc and the result wrapped into
-/// `[0, 2π)`, then binomial crossover with the parent at rate `cr`, keeping
+/// `[0, 2π)`, or with `bounds` each difference and the result taken in the
+/// box, then binomial crossover with the parent at rate `cr`, keeping
 /// the mutant at one coordinate `j_rand` drawn uniformly. Draws `j_rand`, then
 /// one uniform per coordinate (the one at `j_rand` included).
-fn trial<R: Rng>(rng: &mut R, donors: &Donors<'_>, cr: f64, f: f64) -> Vec<f64> {
+fn trial<R: Rng>(
+    rng: &mut R,
+    donors: &Donors<'_>,
+    cr: f64,
+    f: f64,
+    bounds: Option<&Bounds>,
+) -> Vec<f64> {
     let Donors {
         parent,
         pbest,
@@ -377,12 +385,20 @@ fn trial<R: Rng>(rng: &mut R, donors: &Donors<'_>, cr: f64, f: f64) -> Vec<f64> 
     (0..dims)
         .map(|j| {
             if rng.random::<f64>() < cr || j == j_rand {
-                // Angles live on a circle: each difference is the shortest arc.
-                wrap_angle(
-                    parent[j]
-                        + f * wrap_difference(pbest[j] - parent[j])
-                        + f * wrap_difference(x1[j] - x2[j]),
-                )
+                match bounds {
+                    // Angles live on a circle: each difference is the shortest arc.
+                    None => wrap_angle(
+                        parent[j]
+                            + f * wrap_difference(pbest[j] - parent[j])
+                            + f * wrap_difference(x1[j] - x2[j]),
+                    ),
+                    Some(b) => b.apply_coordinate(
+                        j,
+                        parent[j]
+                            + f * b.difference(j, pbest[j] - parent[j])
+                            + f * b.difference(j, x1[j] - x2[j]),
+                    ),
+                }
             } else {
                 parent[j]
             }
@@ -448,6 +464,7 @@ pub(crate) fn run_with_rng<R: Rng>(
         initial_point,
         mutation_factor,
         crossover_rate,
+        parameter_bounds,
     } = args;
 
     let initial = population_size as usize;
@@ -463,16 +480,27 @@ pub(crate) fn run_with_rng<R: Rng>(
         crossover_rate,
         patience,
         initial_point.as_deref(),
+        parameter_bounds.as_ref(),
     )?;
     let patience = patience as usize;
 
     // The same draws, in the same order, as DE/rand/1/bin's initialisation, and
     // the same replacement of the first member by the caller's point.
     let mut population: Vec<Vec<f64>> = (0..initial)
-        .map(|_| (0..dims).map(|_| rng.random_range(0.0..TAU)).collect())
+        .map(|_| match &parameter_bounds {
+            None => (0..dims).map(|_| rng.random_range(0.0..TAU)).collect(),
+            Some(bounds) => bounds.sample(rng),
+        })
         .collect();
     if let (Some(point), Some(first)) = (initial_point, population.first_mut()) {
-        *first = point.into_iter().map(wrap_angle).collect();
+        *first = match &parameter_bounds {
+            None => point.into_iter().map(wrap_angle).collect(),
+            Some(bounds) => {
+                let mut point = point;
+                bounds.apply(&mut point);
+                point
+            }
+        };
     }
     let mut fitness = oracle.evaluate_batch(&population);
     check_oracle_len(population.len(), fitness.len())?;
@@ -525,7 +553,7 @@ pub(crate) fn run_with_rng<R: Rng>(
                 x2,
             };
             controls.push((cr, f));
-            trials.push(trial(rng, &donors, cr, f));
+            trials.push(trial(rng, &donors, cr, f, parameter_bounds.as_ref()));
         }
 
         let trial_fitness = oracle.evaluate_batch(&trials);
@@ -714,7 +742,7 @@ mod tests {
             // CR = 0: exactly one coordinate is the mutant's, drawn uniformly.
             let mut forced = [0usize; 5];
             for _ in 0..2_500 {
-                let t = trial(rng, &donors, 0.0, 0.5);
+                let t = trial(rng, &donors, 0.0, 0.5, None);
                 let changed: Vec<usize> = (0..5).filter(|&j| t[j] != parent[j]).collect();
                 assert_eq!(changed.len(), 1, "{t:?}");
                 let j = changed[0];
@@ -723,12 +751,12 @@ mod tests {
             }
             assert!(forced.iter().all(|&n| n > 400), "{forced:?}");
             // CR = 1: every coordinate is the mutant's.
-            let t = trial(rng, &donors, 1.0, 0.5);
+            let t = trial(rng, &donors, 1.0, 0.5, None);
             assert!((0..5).all(|j| close(t[j], mutant(j))), "{t:?}");
             // CR = 0.5: about half, plus the forced one.
             let mutated: usize = (0..2_000)
                 .map(|_| {
-                    let t = trial(rng, &donors, 0.5, 0.5);
+                    let t = trial(rng, &donors, 0.5, 0.5, None);
                     (0..5).filter(|&j| t[j] != parent[j]).count()
                 })
                 .sum();
@@ -747,7 +775,7 @@ mod tests {
             x1: &[0.15],
             x2: &[TAU - 0.15],
         };
-        let t = with_seeded_rng(Some(1), |rng| trial(rng, &donors, 1.0, 1.0));
+        let t = with_seeded_rng(Some(1), |rng| trial(rng, &donors, 1.0, 1.0, None));
         assert!((t[0] - 0.2).abs() < 1e-12, "{t:?}");
         // Below 0 the result wraps to just under 2π.
         let donors = Donors {
@@ -756,7 +784,7 @@ mod tests {
             x1: &[0.0],
             x2: &[0.0],
         };
-        let t = with_seeded_rng(Some(1), |rng| trial(rng, &donors, 1.0, 1.0));
+        let t = with_seeded_rng(Some(1), |rng| trial(rng, &donors, 1.0, 1.0, None));
         assert!((t[0] - (TAU - 0.2)).abs() < 1e-12, "{t:?}");
         // No coordinates, no draws to fail on.
         let empty = Donors {
@@ -765,7 +793,7 @@ mod tests {
             x1: &[],
             x2: &[],
         };
-        assert!(with_seeded_rng(Some(1), |rng| trial(rng, &empty, 0.5, 0.5)).is_empty());
+        assert!(with_seeded_rng(Some(1), |rng| trial(rng, &empty, 0.5, 0.5, None)).is_empty());
     }
 
     #[test]

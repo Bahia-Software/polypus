@@ -147,6 +147,7 @@ fn run(
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             };
             match observer {
                 Some(o) => AlgorithmDifferentialEvolution
@@ -170,6 +171,7 @@ fn run(
                 tolerance: if converging { 100.0 } else { 1e-12 },
                 seed: Some(7),
                 initial_point: None,
+                parameter_bounds: None,
             },
             observer,
         ),
@@ -186,6 +188,7 @@ fn run(
                 tikhonov_reg: 0.05,
                 seed: Some(7),
                 initial_point: None,
+                parameter_bounds: None,
             },
             observer,
         ),
@@ -202,6 +205,7 @@ fn run(
                 restarts: 0,
                 seed: Some(7),
                 initial_point: None,
+                parameter_bounds: None,
             },
             observer,
         ),
@@ -226,6 +230,7 @@ fn run(
                     rule: AdamRule::Adam,
                     seed: Some(7),
                     initial_point: None,
+                    parameter_bounds: None,
                 },
                 observer,
             )
@@ -245,6 +250,7 @@ fn run(
                 dimensions: 3,
                 seed: Some(7),
                 initial_point: None,
+                parameter_bounds: None,
             },
             observer,
         ),
@@ -259,6 +265,7 @@ fn run(
                 dimensions: 3,
                 seed: Some(7),
                 initial_point: None,
+                parameter_bounds: None,
             },
             observer,
         ),
@@ -274,6 +281,7 @@ fn run(
                 }),
                 max_evaluations: if converging { 1_000 } else { 12 },
                 dimensions: 3,
+                parameter_bounds: None,
             },
             observer,
         ),
@@ -378,6 +386,7 @@ fn cmaes_with_restarts(generations: u32) -> OptimizationOutcome {
             restarts: 5,
             seed: Some(7),
             initial_point: None,
+            parameter_bounds: None,
         })
         .expect("valid arguments optimize successfully")
 }
@@ -415,6 +424,7 @@ fn a_zero_generation_de_run_reports_its_budget() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         })
         .expect("valid arguments optimize successfully");
     assert_eq!(outcome.iterations_run, 0);
@@ -433,6 +443,7 @@ fn an_external_batch_past_the_budget_is_an_evaluation_budget_stop() {
             }),
             max_evaluations: 10,
             dimensions: 3,
+            parameter_bounds: None,
         })
         .expect("valid arguments optimize successfully");
     assert_eq!(outcome.iterations_run, 2);
@@ -455,6 +466,7 @@ fn a_collapsed_cmaes_distribution_is_degenerate() {
             restarts: 0,
             seed: Some(7),
             initial_point: Some(vec![1.0; 3]),
+            parameter_bounds: None,
         })
         .expect("valid arguments optimize successfully");
     assert!(outcome.iterations_run < 5_000, "the budget ran out first");

@@ -1,11 +1,12 @@
 //! Quantum Natural Gradient (QNG) optimizer.
 
+use crate::bounds::{slope, Bounds};
 use crate::error::OptimizerError;
 use crate::objective::{EvaluationOracle, VarianceOracle};
 use crate::observer::{IterationObserver, IterationReport};
 use crate::outcome::{OptimizationOutcome, Optimizer, StopReason};
 use crate::rng::with_seeded_rng;
-use crate::util::{check_initial_point, check_oracle_len};
+use crate::util::{check_oracle_len, check_start};
 use rand::{Rng, RngExt};
 
 /// Quantum Natural Gradient optimizer.
@@ -23,8 +24,9 @@ pub struct AlgorithmQNG;
 /// # Preconditions
 ///
 /// `bounds` must be a non-empty interval (`lb < ub`); the initial `θ` is drawn
-/// uniformly from it. `initial_point`, when given, holds `dimensions` finite
-/// values.
+/// uniformly from it. `parameter_bounds`, when given, has one interval per
+/// dimension. `initial_point`, when given, holds `dimensions` finite values,
+/// inside the box when `parameter_bounds` clips.
 pub struct AlgorithmQNGArgs {
     /// Oracle that maps parameter vectors → fitness values (used for gradient + energy eval).
     pub oracle: Box<dyn EvaluationOracle>,
@@ -45,6 +47,13 @@ pub struct AlgorithmQNGArgs {
     /// The first gradient batch is the finite-difference stencil around it.
     /// `None` draws `θ` uniformly from `bounds`.
     pub initial_point: Option<Vec<f64>>,
+    /// Optional per-parameter box (see [`Bounds`]) that replaces `bounds`:
+    /// `θ` is drawn from it, brought back into it after every step, and the
+    /// finite-difference stencil is brought into it too, one-sided at a bound
+    /// under [`Clip`](crate::BoundsMode::Clip). `initial_point` is wrapped into
+    /// it, or must lie in it under `Clip`. `bounds` is still checked. `None`
+    /// runs exactly as before: `θ` drawn from `bounds` and never moved back.
+    pub parameter_bounds: Option<Bounds>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -65,12 +74,27 @@ pub struct AlgorithmQNGArgs {
 /// Returns [`OptimizerError::OracleLengthMismatch`] if the oracle does not
 /// return exactly one value per shifted candidate (2·dims), since the assembly
 /// below indexes the result positionally.
+///
+/// With `bounds`, the stencil comes from [`Bounds::stencil`] and each
+/// component divides by its probes' spacing.
 fn central_difference_gradient(
     oracle: &dyn EvaluationOracle,
     theta: &[f64],
     h: f64,
+    bounds: Option<&Bounds>,
 ) -> Result<Vec<f64>, OptimizerError> {
     let dims = theta.len();
+    if let Some(bounds) = bounds {
+        let (candidates, spacing) = bounds.stencil(theta, 0..dims, h);
+        let expectations = oracle.evaluate_batch(&candidates);
+        check_oracle_len(candidates.len(), expectations.len())?;
+        // ∇(−E), as below.
+        return Ok(expectations
+            .chunks_exact(2)
+            .zip(spacing)
+            .map(|(pair, spacing)| slope(pair[1], pair[0], spacing))
+            .collect());
+    }
     // Layout: [θ+h·e₀, θ−h·e₀, θ+h·e₁, θ−h·e₁, …]
     let candidates: Vec<Vec<f64>> = (0..dims)
         .flat_map(|i| {
@@ -132,8 +156,10 @@ impl AlgorithmQNG {
     /// [`optimize`](Optimizer::optimize) checks before any RNG draw or oracle
     /// call, in the same order, without running anything: `max_iters`,
     /// `finite_difference_step`, `tikhonov_reg`, `learning_rate`, `bounds`,
-    /// then `initial_point` (`dimensions` finite values, inside `bounds` or
-    /// not). `train` and `qml.train` call it before any backend exists.
+    /// `parameter_bounds` (one interval per dimension), then `initial_point`
+    /// (`dimensions` finite values, inside `bounds` or not, but inside a
+    /// clipping box). `train` and `qml.train` call it before any backend
+    /// exists.
     pub fn check_preconditions(
         max_iters: u32,
         learning_rate: f64,
@@ -142,6 +168,7 @@ impl AlgorithmQNG {
         tikhonov_reg: f64,
         dimensions: u32,
         initial_point: Option<&[f64]>,
+        parameter_bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         // The scalar configuration first, so a bad config surfaces a typed
         // error at the seam instead of a silent `-inf` outcome, a `NaN`/`inf`
@@ -182,7 +209,7 @@ impl AlgorithmQNG {
             return Err(OptimizerError::InvalidBounds { lb, ub });
         }
         // The bounds only shape the random draw, so the point may lie outside.
-        check_initial_point(initial_point, dimensions as usize, None)
+        check_start(initial_point, dimensions as usize, parameter_bounds, None)
     }
 
     /// The optimizer's human-readable name.
@@ -215,6 +242,7 @@ impl AlgorithmQNG {
             tikhonov_reg,
             seed: _,
             initial_point,
+            parameter_bounds,
         } = args;
 
         let dims = dimensions as usize;
@@ -229,13 +257,21 @@ impl AlgorithmQNG {
             tikhonov_reg,
             dimensions,
             initial_point.as_deref(),
+            parameter_bounds.as_ref(),
         )?;
         let (lb, ub) = bounds;
 
-        // Initialise θ uniformly in [lb, ub), or at the caller's point: θ is
-        // drawn either way, so the RNG stream does not depend on it.
-        let drawn: Vec<f64> = (0..dims).map(|_| rng.random_range(lb..ub)).collect();
+        // Initialise θ uniformly in [lb, ub), or in the box, or at the
+        // caller's point: θ is drawn either way, so the RNG stream does not
+        // depend on it.
+        let drawn: Vec<f64> = match &parameter_bounds {
+            None => (0..dims).map(|_| rng.random_range(lb..ub)).collect(),
+            Some(b) => b.sample(rng),
+        };
         let mut theta = initial_point.unwrap_or(drawn);
+        if let Some(b) = &parameter_bounds {
+            b.apply(&mut theta);
+        }
         let mut best_energy = f64::NEG_INFINITY;
         let mut best_theta = theta.clone();
         let mut iterations_run = 0usize;
@@ -248,8 +284,12 @@ impl AlgorithmQNG {
             iterations_run = iteration + 1;
 
             // ── 1. Gradient of −E via central finite differences ─────────────
-            let grad =
-                central_difference_gradient(oracle.as_ref(), &theta, finite_difference_step)?;
+            let grad = central_difference_gradient(
+                oracle.as_ref(),
+                &theta,
+                finite_difference_step,
+                parameter_bounds.as_ref(),
+            )?;
 
             // ── 2. Diagonal QFIM with Tikhonov regularisation ────────────────
             let qfim_diag =
@@ -259,6 +299,9 @@ impl AlgorithmQNG {
             //    Equivalent to θ ← θ + η · G⁻¹ · ∇E  (maximise expectation)
             for i in 0..dims {
                 theta[i] -= learning_rate * grad[i] / qfim_diag[i];
+            }
+            if let Some(b) = &parameter_bounds {
+                b.apply(&mut theta);
             }
 
             // ── 4. Evaluate energy and track best solution ────────────────────

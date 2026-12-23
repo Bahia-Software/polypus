@@ -168,20 +168,20 @@ class TestOptimizerSettings:
 
 
 # The signatures of `main` before #681, printed by `inspect.signature`: the
-# integers' defaults are still literals, never `...` (`bounds` and `sigma0`
-# were not literals before either).
+# integers' defaults are still literals, never `...` (`sigma0` was not a
+# literal before either; `bounds` has been `None` since #431).
 OPTIMIZER_SIGNATURES = {
     polypus.DE: "(generations=100, population_size=50, tolerance=0.01, patience=20, "
     "seed=None, strategy='rand1bin', mutation_factor=None, crossover_rate=None)",
-    polypus.PSO: "(generations=100, population_size=50, bounds=Ellipsis, "
+    polypus.PSO: "(generations=100, population_size=50, bounds=None, "
     "inertia_weight=0.5, cognitive_weight=1.0, social_weight=1.0, tolerance=0.01, "
     "seed=None)",
-    polypus.QNG: "(variance_function, max_iters=100, bounds=Ellipsis, learning_rate=0.1, "
+    polypus.QNG: "(variance_function, max_iters=100, bounds=None, learning_rate=0.1, "
     "finite_difference_step=0.1, tikhonov_reg=0.05, seed=None)",
     polypus.CMAES: "(generations=100, population_size=None, sigma0=Ellipsis, "
     "tolerance=0.01, patience=20, restarts=0, seed=None)",
     polypus.Adam: "(max_iters=100, learning_rate=0.1, beta1=0.9, beta2=0.999, "
-    "epsilon=1e-08, bounds=Ellipsis, tolerance=0.01, patience=20, "
+    "epsilon=1e-08, bounds=None, tolerance=0.01, patience=20, "
     "finite_difference_step=0.2, rule='adam', seed=None)",
     polypus.SPSA: "(max_iters=300, resamplings=1, perturbation=0.1, target_step=0.63, "
     "alpha=0.602, gamma=0.101, eval_interval=20, seed=None, stability_constant=0.0)",

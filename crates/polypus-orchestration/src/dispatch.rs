@@ -32,7 +32,7 @@ use polypus_optimizers::{
 use polypus_optimizers::{AlgorithmExternal, AlgorithmExternalArgs, AskTell};
 use polypus_optimizers::{AlgorithmRotosolve, AlgorithmRotosolveArgs};
 use polypus_optimizers::{AlgorithmSPSA, AlgorithmSPSAArgs};
-use polypus_optimizers::{IterationObserver, Unobserved};
+use polypus_optimizers::{Bounds, IterationObserver, Unobserved};
 use std::error::Error;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -242,7 +242,7 @@ impl Method {
 
     /// Check every precondition the optimizer checks before any RNG draw or
     /// oracle call, in its order, without running anything: its configuration
-    /// first, then `initial_point` (contract C-5). Each arm calls the
+    /// first, then `bounds` and `initial_point` (contract C-5). Each arm calls the
     /// optimizer's own `check_preconditions`, so the error is the one
     /// [`dispatch_optimizer`] would return as [`OracleError::Config`] for the
     /// same arguments. `train` and `qml.train` call it before any backend, and
@@ -251,6 +251,7 @@ impl Method {
         &self,
         dimensions: u32,
         initial_point: Option<&[f64]>,
+        bounds: Option<&Bounds>,
     ) -> Result<(), OptimizerError> {
         match self {
             Method::De(cfg) => AlgorithmDifferentialEvolution::check_preconditions(
@@ -261,12 +262,14 @@ impl Method {
                 cfg.crossover_rate,
                 cfg.patience,
                 initial_point,
+                bounds,
             ),
             Method::Pso(cfg) => AlgorithmPSO::check_preconditions(
                 cfg.population_size,
                 dimensions,
                 cfg.bounds,
                 initial_point,
+                bounds,
             ),
             Method::Qng(cfg, _) => AlgorithmQNG::check_preconditions(
                 cfg.max_iters,
@@ -276,6 +279,7 @@ impl Method {
                 cfg.tikhonov_reg,
                 dimensions,
                 initial_point,
+                bounds,
             ),
             Method::Cmaes(cfg) => AlgorithmCmaEs::check_preconditions(
                 dimensions,
@@ -285,6 +289,7 @@ impl Method {
                 cfg.restarts,
                 cfg.patience,
                 initial_point,
+                bounds,
             ),
             Method::Spsa(cfg) => AlgorithmSPSA::check_preconditions(
                 cfg.max_iters,
@@ -297,6 +302,7 @@ impl Method {
                 cfg.eval_interval,
                 dimensions,
                 initial_point,
+                bounds,
             ),
             Method::Rotosolve(cfg) => AlgorithmRotosolve::check_preconditions(
                 cfg.sweeps,
@@ -305,6 +311,7 @@ impl Method {
                 cfg.patience,
                 dimensions,
                 initial_point,
+                bounds,
             ),
             // The step first, as dispatch checks it: before it builds the
             // finite difference that every `train` and `qml.train` run uses,
@@ -321,12 +328,13 @@ impl Method {
                     cfg.bounds,
                     dimensions,
                     initial_point,
+                    bounds,
                 )
             }
             // The library chooses its own start, so after the configuration
             // any point is refused.
             Method::External(cfg, _) => {
-                AlgorithmExternal::check_preconditions(cfg.max_evaluations, dimensions)?;
+                AlgorithmExternal::check_preconditions(cfg.max_evaluations, dimensions, bounds)?;
                 refuse_external_initial_point(initial_point)
             }
         }
@@ -462,6 +470,9 @@ fn describe(err: &BoxedError) -> String {
 /// [`InvalidConfig`](OptimizerError::InvalidConfig) for `initial_point`, after
 /// External's configuration is checked and before any `ask()`. It ignores
 /// `seed` too (contract C-7: the library owns its seed).
+///
+/// The run has no per-parameter bounds: [`dispatch_optimizer_observed`] takes
+/// them.
 pub fn dispatch_optimizer(
     method: Method,
     oracles: impl Into<Oracles>,
@@ -477,6 +488,7 @@ pub fn dispatch_optimizer(
         errors,
         seed,
         initial_point,
+        None,
         None,
     )
 }
@@ -494,6 +506,11 @@ pub fn dispatch_optimizer(
 /// returns the outcome the run has reached; a failure it records in `errors`
 /// is the run's error, like an oracle's. `None` runs exactly as
 /// [`dispatch_optimizer`] always has.
+///
+/// `bounds`, when given, is every optimizer's `parameter_bounds`: each keeps
+/// the candidates it scores in the box, Adam's finite difference included
+/// ([`FiniteDifferenceGradient::with_bounds`]); an exact gradient chooses its
+/// own circuits. `None` runs as before.
 pub fn dispatch_optimizer_observed(
     method: Method,
     oracles: impl Into<Oracles>,
@@ -501,6 +518,7 @@ pub fn dispatch_optimizer_observed(
     errors: &OracleErrorSlot,
     seed: u64,
     initial_point: Option<Vec<f64>>,
+    bounds: Option<Bounds>,
     observer: Option<&mut dyn TrainObserver>,
 ) -> Result<OptimizationOutcome, OracleError> {
     let mut oracles = oracles.into();
@@ -535,6 +553,7 @@ pub fn dispatch_optimizer_observed(
             dimensions,
             seed,
             initial_point,
+            bounds,
             observer,
         ),
         Method::De(cfg) => AlgorithmDifferentialEvolution.optimize_with_strategy_observed(
@@ -550,6 +569,7 @@ pub fn dispatch_optimizer_observed(
                 initial_point,
                 mutation_factor: cfg.mutation_factor,
                 crossover_rate: cfg.crossover_rate,
+                parameter_bounds: bounds,
             },
             observer,
         ),
@@ -566,6 +586,7 @@ pub fn dispatch_optimizer_observed(
                 tolerance: cfg.tolerance,
                 seed: Some(seed),
                 initial_point,
+                parameter_bounds: bounds,
             },
             observer,
         ),
@@ -581,6 +602,7 @@ pub fn dispatch_optimizer_observed(
                 tikhonov_reg: cfg.tikhonov_reg,
                 seed: Some(seed),
                 initial_point,
+                parameter_bounds: bounds,
             },
             observer,
         ),
@@ -596,6 +618,7 @@ pub fn dispatch_optimizer_observed(
                 restarts: cfg.restarts,
                 seed: Some(seed),
                 initial_point,
+                parameter_bounds: bounds,
             },
             observer,
         ),
@@ -613,6 +636,7 @@ pub fn dispatch_optimizer_observed(
                 dimensions,
                 seed: Some(seed),
                 initial_point,
+                parameter_bounds: bounds,
             },
             observer,
         ),
@@ -626,12 +650,13 @@ pub fn dispatch_optimizer_observed(
                 dimensions,
                 seed: Some(seed),
                 initial_point,
+                parameter_bounds: bounds,
             },
             observer,
         ),
         // As every optimizer: the configuration, then the point.
         Method::External(cfg, optimizer) => {
-            AlgorithmExternal::check_preconditions(cfg.max_evaluations, dimensions)
+            AlgorithmExternal::check_preconditions(cfg.max_evaluations, dimensions, bounds.as_ref())
                 .and_then(|()| refuse_external_initial_point(initial_point.as_deref()))
                 .and_then(|()| {
                     AlgorithmExternal.optimize_observed(
@@ -640,6 +665,7 @@ pub fn dispatch_optimizer_observed(
                             optimizer,
                             max_evaluations: cfg.max_evaluations,
                             dimensions,
+                            parameter_bounds: bounds,
                         },
                         observer,
                     )
@@ -684,6 +710,7 @@ fn dispatch_adam(
     dimensions: u32,
     seed: u64,
     initial_point: Option<Vec<f64>>,
+    bounds: Option<Bounds>,
     observer: &mut dyn IterationObserver,
 ) -> Result<OptimizationOutcome, OptimizerError> {
     // Checked even when an exact gradient leaves it unused, so a bad step is
@@ -699,6 +726,11 @@ fn dispatch_adam(
                     Arc::clone(&evaluation),
                     cfg.finite_difference_step,
                 )?;
+                // Its stencil stays in the box, as Adam's θ does.
+                let difference = match &bounds {
+                    Some(bounds) => difference.with_bounds(bounds.clone()),
+                    None => difference,
+                };
                 match full {
                     // The stencil scores θ on the minibatch, and Adam must
                     // report its own oracle's value (C-5), so it scores θ on
@@ -727,6 +759,7 @@ fn dispatch_adam(
             rule: cfg.rule,
             seed: Some(seed),
             initial_point,
+            parameter_bounds: bounds,
         },
         observer,
     )
@@ -1059,6 +1092,7 @@ mod tests {
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             })
             .expect("a valid DE configuration runs");
         assert_eq!(dispatched, direct);
@@ -1491,7 +1525,7 @@ mod tests {
             ));
         }
         for (name, method, point) in cases {
-            let checked = method().check_preconditions(2, point.as_deref());
+            let checked = method().check_preconditions(2, point.as_deref(), None);
             let oracle = Box::new(FirstCandidate(Arc::default()));
             let dispatched =
                 dispatch_optimizer(method(), oracle, 2, &OracleErrorSlot::new(), 5, point);
@@ -1645,7 +1679,7 @@ mod tests {
             other => other,
         };
         let checked = method
-            .check_preconditions(3, None)
+            .check_preconditions(3, None, None)
             .expect_err("check_preconditions refuses the step");
         match dispatch_optimizer(method, oracles, 3, &OracleErrorSlot::new(), 1, None) {
             Err(OracleError::Config(dispatched)) => {
@@ -1782,6 +1816,7 @@ mod tests {
                     rule,
                     seed: Some(1),
                     initial_point: None,
+                    parameter_bounds: None,
                 })
                 .expect("a valid Adam configuration runs")
         };
@@ -1863,6 +1898,7 @@ mod tests {
                 dimensions: 3,
                 seed: Some(4),
                 initial_point: None,
+                parameter_bounds: None,
             })
             .expect("a valid SPSA configuration runs");
         assert_eq!(dispatched, direct);
@@ -1926,6 +1962,7 @@ mod tests {
                 dimensions: 3,
                 seed: Some(4),
                 initial_point: None,
+                parameter_bounds: None,
             })
             .expect("a valid Rotosolve configuration runs");
         assert_eq!(dispatched, direct);
@@ -2043,6 +2080,7 @@ mod tests {
                 optimizer: Box::new(Scripted::new(external_batches())),
                 max_evaluations: 7,
                 dimensions: 2,
+                parameter_bounds: None,
             })
             .expect("a valid External configuration runs");
         assert_eq!(outcomes[0], direct);
@@ -2161,8 +2199,16 @@ mod tests {
             seen.push(progress.evaluations);
             std::ops::ControlFlow::Continue(())
         };
-        let result =
-            dispatch_optimizer_observed(method, oracles, 3, errors, 5, None, Some(&mut observer));
+        let result = dispatch_optimizer_observed(
+            method,
+            oracles,
+            3,
+            errors,
+            5,
+            None,
+            None,
+            Some(&mut observer),
+        );
         (result, seen)
     }
 
@@ -2369,6 +2415,7 @@ mod tests {
             &errors,
             5,
             None,
+            None,
             Some(&mut observer),
         );
         match result {
@@ -2400,6 +2447,7 @@ mod tests {
             3,
             &errors,
             5,
+            None,
             None,
             Some(&mut observer),
         );

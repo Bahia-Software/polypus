@@ -8,6 +8,7 @@ pub mod adam;
 mod backend_config;
 #[cfg(test)]
 mod backend_lifecycle_tests;
+mod bounds;
 pub mod calibration;
 mod call_trace;
 pub mod callback;

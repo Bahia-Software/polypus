@@ -918,7 +918,7 @@ SIGNATURES = {
     "Adam": (
         polypus.Adam,
         "(max_iters=100, learning_rate=0.1, beta1=0.9, beta2=0.999, epsilon=1e-08, "
-        "bounds=Ellipsis, tolerance=0.01, patience=20, finite_difference_step=0.2, "
+        "bounds=None, tolerance=0.01, patience=20, finite_difference_step=0.2, "
         "rule='adam', seed=None)",
     ),
     "DE": (

@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict};
 
 use super::backend_config::{checked_seed, resolved_dimensions};
+use super::bounds::{check_scalar_bounds, parse_bounds};
 use super::callback::validate_callback;
 use super::extract::{
     extract_cost_observable, extract_labels, extract_supervised_objective, non_finite_feature,
@@ -286,8 +287,11 @@ fn is_not_a_float(py: Python<'_>, err: &PyErr) -> bool {
 /// `backend` or `sim_method` with a non-default value, raises
 /// `ConfigurationError`. Without `target`, `infrastructure` defaults to
 /// `"local"`.
+///
+/// `bounds` and `bounds_mode` confine the search to a box of
+/// the ansatz weights, as in [`train`].
 // `infrastructure`/`nodes`/`cores_per_qpu`: see `run_quantum_circuit`.
-#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None), text_signature = "(feature_map, ansatz, x_train, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None)")]
+#[pyfunction(name = "train", signature = (feature_map, ansatz, x_train, method, *, shots, n_qpus=UnsignedArg::of(1), dimensions=None, expectation_function, infrastructure=None, nodes=None, cores_per_qpu=None, id, sim_method="automatic", noise_model=None, backend="aer", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, bounds=None, bounds_mode="wrap"), text_signature = "(feature_map, ansatz, x_train, method, *, shots, n_qpus=1, dimensions=None, expectation_function, infrastructure=\"local\", nodes=1, cores_per_qpu=2, id, sim_method=\"automatic\", noise_model=None, backend=\"aer\", seed=None, options=None, walltime=None, y_train=None, initial_point=None, final_shots=None, callback=None, target=None, bounds=None, bounds_mode=\"wrap\")")]
 pub fn qml_train<'py>(
     feature_map: Bound<'py, PyAny>,
     ansatz: Bound<'py, PyAny>,
@@ -312,6 +316,8 @@ pub fn qml_train<'py>(
     final_shots: Option<UnsignedArg<u32>>,
     callback: Option<Bound<'py, PyAny>>,
     target: Option<Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<Vec<Vec<f64>>>,
+    bounds_mode: &str,
 ) -> PyResult<Py<PyAny>> {
     // Read Python's log levels before the GIL is released below (`python_log`).
     python_log::refresh_levels(feature_map.py());
@@ -354,7 +360,14 @@ pub fn qml_train<'py>(
     let dimensions = resolved_dimensions(dimensions.as_ref(), "ansatz", || {
         ansatz.getattr("parameters")?.len()
     })?;
-    validate_method(&method, dimensions, initial_point.as_deref())?;
+    let bounds = parse_bounds(bounds, bounds_mode)?;
+    check_scalar_bounds(&method, bounds.as_ref())?;
+    validate_method(
+        &method,
+        dimensions,
+        initial_point.as_deref(),
+        bounds.as_ref(),
+    )?;
     let final_shots = validate_final_shots(final_shots.as_ref())?;
     let callback = validate_callback(callback.as_ref())?;
     // Type-checked before any circuit is composed; the count is checked once
@@ -479,6 +492,7 @@ pub fn qml_train<'py>(
         dimensions,
         seed: effective_seed,
         initial_point,
+        bounds,
         final_shots,
         observer: training_observer(callback, &errors, &effective_id),
         errors: errors.clone(),

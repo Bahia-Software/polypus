@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 
+use super::bounds::DEFAULT_SCALAR_BOUNDS;
 use super::extract::{assign, assign_optional, optional_setting, real_arg, setting, UnsignedArg};
 
 /// Quantum Natural Gradient optimizer configuration.
@@ -17,8 +18,8 @@ pub struct QNG {
     /// `train` starts.
     #[pyo3(get)]
     pub max_iters: u32,
-    #[pyo3(get)]
-    pub bounds: (f64, f64),
+    /// The scalar bounds, `None` until set (see the `bounds` property).
+    pub bounds: Option<(f64, f64)>,
     #[pyo3(get)]
     pub learning_rate: f64,
     #[pyo3(get)]
@@ -40,13 +41,13 @@ pub struct QNG {
 impl QNG {
     #[new]
     #[pyo3(
-        signature = (variance_function, max_iters = UnsignedArg::of(100), bounds = (-std::f64::consts::PI, std::f64::consts::PI), learning_rate = 0.1, finite_difference_step = 0.1, tikhonov_reg = 0.05, seed = None),
-        text_signature = "(variance_function, max_iters=100, bounds=..., learning_rate=0.1, finite_difference_step=0.1, tikhonov_reg=0.05, seed=None)"
+        signature = (variance_function, max_iters = UnsignedArg::of(100), bounds = None, learning_rate = 0.1, finite_difference_step = 0.1, tikhonov_reg = 0.05, seed = None),
+        text_signature = "(variance_function, max_iters=100, bounds=None, learning_rate=0.1, finite_difference_step=0.1, tikhonov_reg=0.05, seed=None)"
     )]
     pub(crate) fn new(
         variance_function: Py<PyAny>,
         max_iters: UnsignedArg<u32>,
-        #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64),
+        #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<(f64, f64)>,
         #[pyo3(from_py_with = real_arg::learning_rate)] learning_rate: f64,
         #[pyo3(from_py_with = real_arg::finite_difference_step)] finite_difference_step: f64,
         #[pyo3(from_py_with = real_arg::tikhonov_reg)] tikhonov_reg: f64,
@@ -76,11 +77,6 @@ impl QNG {
     }
 
     #[setter]
-    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64)) {
-        self.bounds = bounds;
-    }
-
-    #[setter]
     fn set_learning_rate(
         &mut self,
         #[pyo3(from_py_with = real_arg::learning_rate)] learning_rate: f64,
@@ -102,5 +98,20 @@ impl QNG {
         #[pyo3(from_py_with = real_arg::tikhonov_reg)] tikhonov_reg: f64,
     ) {
         self.tikhonov_reg = tikhonov_reg;
+    }
+
+    /// Range θ₀ is drawn from, `(lower, upper)` with `lower < upper`; θ is
+    /// not confined to it. Reads `(-π, π)` when unset (the default). Setting
+    /// it, or passing it, makes it explicit: `train(bounds=...)` and
+    /// `qml.train(bounds=...)` then refuse it, since their per-parameter
+    /// bounds replace it.
+    #[getter]
+    fn bounds(&self) -> (f64, f64) {
+        self.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS)
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<(f64, f64)>) {
+        self.bounds = bounds;
     }
 }

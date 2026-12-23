@@ -117,6 +117,7 @@ fn de_converges_to_known_optimum() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         })
         .expect("valid DE args optimize successfully");
 
@@ -145,6 +146,7 @@ fn pso_converges_to_known_optimum() {
             tolerance: 1e-9,
             seed: Some(42),
             initial_point: None,
+            parameter_bounds: None,
         })
         .expect("valid PSO args optimize successfully");
 
@@ -172,6 +174,7 @@ fn qng_converges_to_known_optimum() {
             tikhonov_reg: 0.05,
             seed: Some(42),
             initial_point: None,
+            parameter_bounds: None,
         })
         .expect("valid QNG args optimize successfully");
 
@@ -207,6 +210,7 @@ fn de_is_deterministic_for_a_fixed_seed() {
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             })
             .expect("valid DE args optimize successfully")
     };
@@ -230,6 +234,7 @@ fn pso_is_deterministic_for_a_fixed_seed() {
                 tolerance: 1e-9,
                 seed: Some(123),
                 initial_point: None,
+                parameter_bounds: None,
             })
             .expect("valid PSO args optimize successfully")
     };
@@ -263,6 +268,7 @@ fn de_early_stops_on_fitness_stagnation() {
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             })
             .expect("valid DE args optimize successfully")
     };
@@ -314,6 +320,7 @@ fn de_large_patience_never_stops_early() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         })
         .expect("valid DE args optimize successfully");
     assert!(!outcome.converged, "large patience must prevent early stop");
@@ -344,6 +351,7 @@ fn pso_early_stops_on_collapse_with_symmetric_bounds() {
                 tolerance: 0.05,
                 seed: Some(42),
                 initial_point: None,
+                parameter_bounds: None,
             })
             .expect("valid PSO args optimize successfully")
     };
@@ -379,6 +387,7 @@ fn de_handles_zero_dimensions() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         })
         .expect("valid DE args optimize successfully");
     assert!(outcome.best_params.is_empty());
@@ -399,6 +408,7 @@ fn de_handles_minimum_population() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         })
         .expect("valid DE args optimize successfully");
     assert_eq!(outcome.best_params.len(), 2);
@@ -421,6 +431,7 @@ fn de_rejects_population_below_four() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         });
         assert!(
             matches!(
@@ -446,6 +457,7 @@ fn de_nan_fitness_does_not_panic() {
             initial_point: None,
             mutation_factor: None,
             crossover_rate: None,
+            parameter_bounds: None,
         })
         .expect("valid DE args optimize successfully");
     assert_eq!(outcome.best_params.len(), 2);
@@ -467,6 +479,7 @@ fn de_short_oracle_returns_error_not_panic() {
         initial_point: None,
         mutation_factor: None,
         crossover_rate: None,
+        parameter_bounds: None,
     });
     assert!(
         matches!(
@@ -495,6 +508,7 @@ fn pso_nan_fitness_does_not_panic() {
             tolerance: 1e-9,
             seed: Some(1),
             initial_point: None,
+            parameter_bounds: None,
         })
         .expect("valid PSO args optimize successfully");
     assert_eq!(outcome.best_params.len(), 2);
@@ -514,6 +528,7 @@ fn pso_short_oracle_returns_error_not_panic() {
         tolerance: 1e-9,
         seed: Some(1),
         initial_point: None,
+        parameter_bounds: None,
     });
     assert!(
         matches!(
@@ -544,6 +559,7 @@ fn qng_tikhonov_avoids_division_blowup_when_qfim_is_zero() {
             tikhonov_reg: 0.05,
             seed: Some(1),
             initial_point: None,
+            parameter_bounds: None,
         })
         .expect("valid QNG args optimize successfully");
     for x in &outcome.best_params {
@@ -567,6 +583,7 @@ fn qng_short_oracle_returns_error_not_panic() {
         tikhonov_reg: 0.05,
         seed: Some(1),
         initial_point: None,
+        parameter_bounds: None,
     });
     assert!(
         matches!(
@@ -599,6 +616,7 @@ fn run_pso_with_population(
         tolerance,
         seed: Some(1),
         initial_point: None,
+        parameter_bounds: None,
     });
     (result, calls.load(Ordering::Relaxed))
 }
@@ -649,7 +667,7 @@ fn pso_runs_with_a_single_particle() {
 #[test]
 fn pso_checks_the_population_first() {
     let empty = |bounds, point: Option<&[f64]>| {
-        let checked = AlgorithmPSO::check_preconditions(0, 2, bounds, point);
+        let checked = AlgorithmPSO::check_preconditions(0, 2, bounds, point, None);
         assert!(
             matches!(
                 checked,
@@ -667,11 +685,11 @@ fn pso_checks_the_population_first() {
 
     // One particle is enough, and the bounds come before the point.
     assert_eq!(
-        AlgorithmPSO::check_preconditions(1, 2, (-1.0, 1.0), None),
+        AlgorithmPSO::check_preconditions(1, 2, (-1.0, 1.0), None, None),
         Ok(())
     );
     assert_eq!(
-        AlgorithmPSO::check_preconditions(1, 2, (1.0, 0.0), Some(&[0.5])),
+        AlgorithmPSO::check_preconditions(1, 2, (1.0, 0.0), Some(&[0.5]), None),
         Err(OptimizerError::InvalidBounds { lb: 1.0, ub: 0.0 })
     );
 }
@@ -694,6 +712,7 @@ fn pso_rejects_empty_bounds() {
             tolerance: 1e-9,
             seed: Some(1),
             initial_point: None,
+            parameter_bounds: None,
         });
         assert!(
             matches!(result, Err(OptimizerError::InvalidBounds { .. })),
@@ -725,6 +744,7 @@ fn pso_rejects_non_finite_bounds() {
             tolerance: 1e-9,
             seed: Some(1),
             initial_point: None,
+            parameter_bounds: None,
         });
         assert!(
             matches!(result, Err(OptimizerError::InvalidBounds { .. })),
@@ -748,6 +768,7 @@ fn qng_rejects_empty_bounds() {
         tikhonov_reg: 0.05,
         seed: Some(1),
         initial_point: None,
+        parameter_bounds: None,
     });
     assert!(
         matches!(result, Err(OptimizerError::InvalidBounds { .. })),
@@ -803,6 +824,7 @@ fn de_best_params_fitness_invariant_holds_across_seeds() {
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             })
             .expect("valid DE args optimize successfully");
         assert_reported_fitness_matches_params(
@@ -824,6 +846,7 @@ fn de_best_params_fitness_invariant_holds_across_seeds() {
                 initial_point: None,
                 mutation_factor: None,
                 crossover_rate: None,
+                parameter_bounds: None,
             })
             .expect("valid DE args optimize successfully");
         assert_reported_fitness_matches_params(
@@ -855,6 +878,7 @@ fn pso_best_params_fitness_invariant_holds_across_seeds() {
                 tolerance: 1e-9,
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             })
             .expect("valid PSO args optimize successfully");
         assert_reported_fitness_matches_params(
@@ -883,6 +907,7 @@ fn qng_best_params_fitness_invariant_holds_across_seeds() {
                 tikhonov_reg: 0.05,
                 seed: Some(seed),
                 initial_point: None,
+                parameter_bounds: None,
             })
             .expect("valid QNG args optimize successfully");
         assert_reported_fitness_matches_params(

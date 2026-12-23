@@ -1,6 +1,7 @@
 use polypus_optimizers::{AdamRule, OptimizerError};
 use pyo3::prelude::*;
 
+use super::bounds::DEFAULT_SCALAR_BOUNDS;
 use super::extract::{assign, assign_optional, optional_setting, real_arg, setting, UnsignedArg};
 
 /// Adam optimizer configuration: Kingma and Ba's Adam with bias correction,
@@ -47,10 +48,8 @@ pub struct Adam {
     /// Defaults to `1e-8`. Unused by `rule="momentum"`.
     #[pyo3(get)]
     pub epsilon: f64,
-    /// Range the initial parameters are drawn from, finite with
-    /// `lower < upper`. Defaults to `(-π, π)`. The run is not confined to it.
-    #[pyo3(get)]
-    pub bounds: (f64, f64),
+    /// The scalar bounds, `None` until set (see the `bounds` property).
+    pub bounds: Option<(f64, f64)>,
     /// Minimum improvement of the best fitness over the last `patience`
     /// iterations below which the run ends (DE's rule, contract C-5).
     #[pyo3(get)]
@@ -91,8 +90,8 @@ fn parse_rule(name: &str) -> PyResult<AdamRule> {
 impl Adam {
     #[new]
     #[pyo3(
-        signature = (max_iters = UnsignedArg::of(100), learning_rate = 0.1, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8, bounds = (-std::f64::consts::PI, std::f64::consts::PI), tolerance = 0.01, patience = UnsignedArg::of(20), finite_difference_step = 0.2, rule = "adam", seed = None),
-        text_signature = "(max_iters=100, learning_rate=0.1, beta1=0.9, beta2=0.999, epsilon=1e-8, bounds=..., tolerance=0.01, patience=20, finite_difference_step=0.2, rule=\"adam\", seed=None)"
+        signature = (max_iters = UnsignedArg::of(100), learning_rate = 0.1, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8, bounds = None, tolerance = 0.01, patience = UnsignedArg::of(20), finite_difference_step = 0.2, rule = "adam", seed = None),
+        text_signature = "(max_iters=100, learning_rate=0.1, beta1=0.9, beta2=0.999, epsilon=1e-8, bounds=None, tolerance=0.01, patience=20, finite_difference_step=0.2, rule=\"adam\", seed=None)"
     )]
     pub(crate) fn new(
         max_iters: UnsignedArg<u32>,
@@ -100,7 +99,7 @@ impl Adam {
         #[pyo3(from_py_with = real_arg::beta1)] beta1: f64,
         #[pyo3(from_py_with = real_arg::beta2)] beta2: f64,
         #[pyo3(from_py_with = real_arg::epsilon)] epsilon: f64,
-        #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64),
+        #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<(f64, f64)>,
         #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64,
         patience: UnsignedArg<u32>,
         #[pyo3(from_py_with = real_arg::finite_difference_step)] finite_difference_step: f64,
@@ -188,11 +187,6 @@ impl Adam {
     }
 
     #[setter]
-    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64)) {
-        self.bounds = bounds;
-    }
-
-    #[setter]
     fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
         self.tolerance = tolerance;
     }
@@ -203,5 +197,20 @@ impl Adam {
         #[pyo3(from_py_with = real_arg::finite_difference_step)] finite_difference_step: f64,
     ) {
         self.finite_difference_step = finite_difference_step;
+    }
+
+    /// Range the initial parameters are drawn from, finite with
+    /// `lower < upper`; the run is not confined to it. Reads `(-π, π)` when
+    /// unset (the default). Setting it, or passing it, makes it explicit:
+    /// `train(bounds=...)` and `qml.train(bounds=...)` then refuse it, since
+    /// their per-parameter bounds replace it.
+    #[getter]
+    fn bounds(&self) -> (f64, f64) {
+        self.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS)
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<(f64, f64)>) {
+        self.bounds = bounds;
     }
 }

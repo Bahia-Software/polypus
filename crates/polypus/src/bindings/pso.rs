@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 
+use super::bounds::DEFAULT_SCALAR_BOUNDS;
 use super::extract::{assign, assign_optional, optional_setting, real_arg, setting, UnsignedArg};
 
 /// Particle Swarm Optimization configuration.
@@ -20,8 +21,8 @@ pub struct PSO {
     /// when `train` starts.
     #[pyo3(get)]
     pub population_size: u32,
-    #[pyo3(get)]
-    pub bounds: (f64, f64),
+    /// The scalar bounds, `None` until set (see the `bounds` property).
+    pub bounds: Option<(f64, f64)>,
     #[pyo3(get)]
     pub inertia_weight: f64,
     #[pyo3(get)]
@@ -43,13 +44,13 @@ pub struct PSO {
 impl PSO {
     #[new]
     #[pyo3(
-        signature = (generations = UnsignedArg::of(100), population_size = UnsignedArg::of(50), bounds = (-std::f64::consts::PI, std::f64::consts::PI), inertia_weight = 0.5, cognitive_weight = 1.0, social_weight = 1.0, tolerance = 0.01, seed = None),
-        text_signature = "(generations=100, population_size=50, bounds=..., inertia_weight=0.5, cognitive_weight=1.0, social_weight=1.0, tolerance=0.01, seed=None)"
+        signature = (generations = UnsignedArg::of(100), population_size = UnsignedArg::of(50), bounds = None, inertia_weight = 0.5, cognitive_weight = 1.0, social_weight = 1.0, tolerance = 0.01, seed = None),
+        text_signature = "(generations=100, population_size=50, bounds=None, inertia_weight=0.5, cognitive_weight=1.0, social_weight=1.0, tolerance=0.01, seed=None)"
     )]
     pub(crate) fn new(
         generations: UnsignedArg<u32>,
         population_size: UnsignedArg<u32>,
-        #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64),
+        #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<(f64, f64)>,
         #[pyo3(from_py_with = real_arg::inertia_weight)] inertia_weight: f64,
         #[pyo3(from_py_with = real_arg::cognitive_weight)] cognitive_weight: f64,
         #[pyo3(from_py_with = real_arg::social_weight)] social_weight: f64,
@@ -91,11 +92,6 @@ impl PSO {
     }
 
     #[setter]
-    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: (f64, f64)) {
-        self.bounds = bounds;
-    }
-
-    #[setter]
     fn set_inertia_weight(
         &mut self,
         #[pyo3(from_py_with = real_arg::inertia_weight)] inertia_weight: f64,
@@ -122,5 +118,20 @@ impl PSO {
     #[setter]
     fn set_tolerance(&mut self, #[pyo3(from_py_with = real_arg::tolerance)] tolerance: f64) {
         self.tolerance = tolerance;
+    }
+
+    /// Range the initial positions are drawn from and every position is
+    /// clamped to, `(lower, upper)` with `lower < upper`. Reads `(-π, π)`
+    /// when unset (the default). Setting it, or passing it, makes it explicit:
+    /// `train(bounds=...)` and `qml.train(bounds=...)` then refuse it, since
+    /// their per-parameter bounds replace it.
+    #[getter]
+    fn bounds(&self) -> (f64, f64) {
+        self.bounds.unwrap_or(DEFAULT_SCALAR_BOUNDS)
+    }
+
+    #[setter]
+    fn set_bounds(&mut self, #[pyo3(from_py_with = real_arg::bounds)] bounds: Option<(f64, f64)>) {
+        self.bounds = bounds;
     }
 }
