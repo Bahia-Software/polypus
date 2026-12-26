@@ -1,3 +1,25 @@
+//! CUNQA distributed QPU backend: [`CunqaBackend`] runs circuits on simulated
+//! QPUs raised through CUNQA on a SLURM-managed cluster.
+//!
+//! Construction reserves the QPU allocation through the `polypus_python` seam
+//! (`connect_to_infrastructure("cunqa", …)`), and [`QuantumBackend::close`] or
+//! `Drop` releases it (`disconnect_from_infrastructure`) exactly once. A failed
+//! release is logged and counted in the process-wide cleanup-failure counter
+//! instead of panicking from `Drop`. A call dispatches at most one circuit per
+//! QPU; QPU `k` runs with its own seed derived from the call's seed (contract
+//! C-7): the call's seed itself on QPU 0 and a SplitMix64-derived seed for the
+//! others, both masked to the 63 bits Aer accepts.
+//!
+//! CUNQA's simulated QPUs run on Qiskit Aer, so an explicit seed at or above
+//! [`AER_SEED_LIMIT`] is rejected by
+//! [`BackendConfig::check_seed`](crate::BackendConfig::check_seed).
+//! [`validate_walltime`] and [`parse_walltime`] define the accepted SLURM
+//! `HH:MM:SS` walltime ([`DEFAULT_WALLTIME`] when the caller omits one).
+//! Dynamic circuits are refused with [`CUNQA_REJECTS_DYNAMIC`] at submission,
+//! and the Python entry points apply the same check before raising QPUs, so a
+//! dynamic run never reserves a cluster allocation; CUNQA's dynamic executor
+//! would otherwise drop conditions and resets silently (ADR 0011).
+
 use crate::attach::{attach_for_cleanup, attach_or, InterpreterUnavailable};
 use crate::error::BackendError;
 use crate::execution_config::AER_SEED_LIMIT;
@@ -343,6 +365,35 @@ impl Drop for CunqaBackend {
 }
 
 impl CunqaBackend {
+    /// Reserve a CUNQA QPU allocation and create a backend that submits to it.
+    ///
+    /// Requests `n_qpus` simulated QPUs from CUNQA through the `polypus_python`
+    /// seam (`connect_to_infrastructure("cunqa", …)`) on `nodes` SLURM nodes with
+    /// `cores_per_qpu` cores per QPU, using `id` as the SLURM family name and
+    /// `walltime` as the SLURM walltime (`HH:MM:SS`; [`validate_walltime`] is the
+    /// rule the Python edge enforces on caller input). `sim_method` is forwarded
+    /// to Aer on every submission. The allocation is released exactly once by
+    /// [`QuantumBackend::close`] or `Drop`.
+    ///
+    /// The backend starts with the no-op [`IdentityTranspiler`] and a fresh
+    /// [`CallSeeds`] counter (contract C-7). The constructor does not validate
+    /// `walltime`: it parses it only to fill the value reported by
+    /// [`QuantumBackend::walltime`] for the overrun warning, and an unparseable
+    /// value leaves that `None` rather than failing construction.
+    ///
+    /// # Errors
+    ///
+    /// - [`BackendError::External`] holding [`InterpreterUnavailable`] when the
+    ///   interpreter cannot be attached to during construction, so no QPU is
+    ///   requested.
+    /// - [`BackendError::External`] holding a
+    ///   [`DisplaySafePyErr`](crate::DisplaySafePyErr) when importing
+    ///   `polypus_python` or calling `connect_to_infrastructure` raises, e.g. the
+    ///   allocation is refused or rejected by CUNQA/SLURM.
+    /// - [`BackendError::Cunqa`] when the returned family handle cannot be
+    ///   extracted.
+    /// - [`BackendError::Conversion`] when building the seam keyword arguments
+    ///   fails.
     pub fn new(
         n_qpus: u32,
         nodes: u32,

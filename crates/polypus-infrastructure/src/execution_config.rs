@@ -1,3 +1,19 @@
+//! Construction-time execution configuration: [`ExecutionConfig`], the
+//! provider-specific [`BackendConfig`] selected within it, and the OS-entropy
+//! helpers used to draw a default seed or the random bytes of a run id.
+//!
+//! [`ExecutionConfig::run_params`] projects the per-call [`RunParams`] view a
+//! backend reads; the construction-only fields never reach execution. This
+//! module also owns the seed limit and dynamic-circuit rules shared with the
+//! backends and the FFI edge: [`AER_SEED_LIMIT`] and
+//! [`BackendConfig::check_seed`] reject an explicit seed Aer cannot represent
+//! (contract C-7), and [`QMIO_REJECTS_DYNAMIC`] / [`qmio_rejects_as_dynamic`]
+//! decide whether QMIO refuses a circuit as dynamic before serialising it (ADR
+//! 0011).
+//!
+//! [`random_seed`] and [`random_id_bytes`] draw from OS entropy and return
+//! [`EntropyError`] instead of panicking when the source is unavailable.
+
 use std::collections::HashMap;
 
 use pyo3::prelude::*;

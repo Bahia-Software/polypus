@@ -1,3 +1,26 @@
+//! Local Qiskit Aer backend: [`LocalBackend`] runs circuits on the local machine
+//! through the Qiskit Aer simulator behind the `polypus_python` seam.
+//!
+//! Each call attaches to the interpreter with [`attach_or`],
+//! opens a `local` connection (`connect_to_infrastructure("local")`) and submits
+//! the batch with `polypus_python.run_qcs`. The simulation method, optional
+//! Qiskit noise model and the call's seed (below
+//! [`AER_SEED_LIMIT`](crate::execution_config::AER_SEED_LIMIT), contract C-7)
+//! are forwarded to Aer unchanged, so `seed_simulator` receives the seed the run
+//! reports; a missing seed is omitted rather than sent as `None`. Native circuits
+//! are transpiled and written as OpenQASM 2.0 before attaching, while Qiskit
+//! circuits pass through untouched and Aer transpiles them internally. A dynamic
+//! native circuit is refused before conversion when the transpiler does not
+//! declare it preserves dynamic instructions (ADR 0011).
+//!
+//! Before submission, a `"statevector"` batch whose widest circuit uses `n`
+//! qubits is checked against the statevector memory budget (issue #215); every
+//! method gets `max_parallel_experiments` capped by that budget, and a known
+//! budget is also handed to Aer as `max_memory_mb` for its own per-experiment
+//! validation. [`QuantumBackend::capabilities_for`] reports the matching wave
+//! size so the planner can split an oversized batch and check for signals
+//! between waves.
+
 use crate::attach::{attach_or, InterpreterUnavailable};
 use crate::error::BackendError;
 use crate::transpiler::{IdentityTranspiler, TranspileOptions, Transpiler};
@@ -26,6 +49,19 @@ pub struct LocalBackend {
 }
 
 impl LocalBackend {
+    /// Create a backend that submits circuits to the local Qiskit Aer simulator.
+    ///
+    /// `sim_method` is forwarded verbatim to Aer through the `polypus_python`
+    /// seam (for example `"automatic"`, `"statevector"` or
+    /// `"matrix_product_state"`). `noise_model`, when `Some`, is a Qiskit
+    /// `NoiseModel` that must belong to the interpreter the run uses; it is
+    /// forwarded on every call. Construction does not attach to the interpreter
+    /// or validate either value: any failure surfaces from
+    /// [`run_circuits`](QuantumBackend::run_circuits).
+    ///
+    /// The backend starts with the no-op [`IdentityTranspiler`] and a fresh
+    /// [`CallSeeds`] counter, so its first call uses the seed it is given and
+    /// later calls get their own derived seed (contract C-7).
     pub fn new(sim_method: String, noise_model: Option<Py<PyAny>>) -> Self {
         LocalBackend {
             sim_method,

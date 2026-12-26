@@ -22,6 +22,8 @@
 //!   the carrier for a Python exception that may be formatted while detached
 //!   (see [`attach`]).
 
+#![warn(missing_docs)]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -125,7 +127,11 @@ pub fn register_builtin_backends() {
 /// Supported quantum execution infrastructures.
 #[derive(Debug)]
 pub enum Infrastructure {
+    /// Local Qiskit Aer simulation (the `"local"` infrastructure; see
+    /// [`LocalBackend`]).
     Local,
+    /// CUNQA distributed QPU platform on SLURM-managed HPC (the `"cunqa"`
+    /// infrastructure; see [`CunqaBackend`]).
     Cunqa,
     /// CESGA QMIO real QPU (see `QmioBackend`). The variant always exists so
     /// that selecting `"qmio"` produces a clear "requires `--features qmio`"
@@ -135,6 +141,13 @@ pub enum Infrastructure {
 }
 
 impl Infrastructure {
+    /// Parse an infrastructure name: `"local"`, `"cunqa"` or `"qmio"`.
+    ///
+    /// The match is exact and case-sensitive. Any other name is
+    /// [`BackendError::UnknownInfrastructure`], carrying the rejected string.
+    ///
+    /// [`create_backend`](Self::create_backend) does not dispatch on this enum:
+    /// it selects the backend from [`ExecutionConfig::backend_config`].
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self, BackendError> {
         match s {
