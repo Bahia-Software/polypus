@@ -212,15 +212,26 @@ pub enum QmioError {
     /// The reply did not match an expected results schema.
     Schema(String),
     /// Could not establish the ZMQ connection.
-    Connect { endpoint: String, source: String },
+    Connect {
+        /// The QMIO ZeroMQ endpoint the backend tried to connect to.
+        endpoint: String,
+        /// The connection error, or the `connect timed out after N ms` message
+        /// when a connect attempt exceeded its timeout.
+        source: String,
+    },
     /// Sending the request failed.
     Send(String),
     /// Receiving the reply failed.
     Recv(String),
     /// No reply within the configured timeout, after all retries.
     Timeout {
+        /// The QMIO ZeroMQ endpoint that did not answer.
         endpoint: String,
+        /// The number of attempts made before giving up.
         attempts: usize,
+        /// The timeout that expired, in milliseconds: the per-operation timeout
+        /// for a single connect/send/receive step, or the global request
+        /// deadline once it is exhausted.
         millis: u128,
     },
     /// The request was successfully sent but no reply was received (a receive
@@ -230,12 +241,19 @@ pub enum QmioError {
     /// retry would risk a double execution. Surfaced as a distinct terminal
     /// error so the caller can decide whether re-submitting is safe.
     ResultUnknown {
+        /// The QMIO ZeroMQ endpoint that received the request.
         endpoint: String,
-        /// What went wrong on receive (a timeout, or the underlying error).
+        /// The receive failure text, or `no reply within N ms` on a receive
+        /// timeout.
         detail: String,
     },
     /// The reply exceeded [`QmioBackend::max_reply_bytes`].
-    ResponseTooLarge { bytes: usize, limit: usize },
+    ResponseTooLarge {
+        /// Total size in bytes of all frames in the reply.
+        bytes: usize,
+        /// The configured reply-size limit, in bytes.
+        limit: usize,
+    },
     /// The dedicated Tokio runtime could not be built at construction time.
     Runtime(String),
     /// An internal invariant of the request loop did not hold (e.g. the socket
